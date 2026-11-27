@@ -72,7 +72,7 @@ Non-`ram` Engram modes use `io_uring_setup`, which requires `--security-opt secc
 
 ### End-to-end serving
 
-Hardware: 4x NVIDIA CMP 170HX (SM80, PCIe Gen3 x4, flat root-complex PHB), NUMA node pinned, TP4+EP4, DeepSeek-V4.1-Flash (`MXFP8` linear + `MXFP4` MoE), DSpark 5-token speculative decoding (`enable_adaptive_verification=false`), `HDLAB_ENGRAM_MODE=hybrid`, `HDLAB_PCIE_AR_IMPL=ce-int8`, upstream vLLM Marlin SM80 kernels (`MarlinMxfp8LinearKernel` + `MarlinExperts` + SM80 Triton Sparse MLA Split-K + fused mHC).
+Hardware: 4x NVIDIA CMP 170HX (SM80, 80 GiB, PCIe Gen4 x16, single-NUMA `NODE` topology), NUMA-pinned, TP4+EP4, DeepSeek-V4.1-Flash (`MXFP8` linear + `MXFP4` MoE), DSpark 5-token speculative decoding (`enable_adaptive_verification=false`), `HDLAB_ENGRAM_MODE=hybrid`, `HDLAB_PCIE_AR_IMPL=ce-int8`, upstream vLLM Marlin SM80 kernels (`MarlinMxfp8LinearKernel` + `MarlinExperts` + SM80 Triton Sparse MLA Split-K + fused mHC).
 
 | Metric | Value | Notes |
 | :--- | :--- | :--- |
@@ -89,7 +89,7 @@ At `c=16`, `c=32`, and long prefill, throughput on this baseline is limited by u
 
 ### 4-GPU PCIe AllReduce microbenchmark
 
-Run with `tests/test_pcie_hier.py` on 4x CMP 170HX (PCIe Gen3 x4, flat PHB), hidden size 5120, BF16 input/output, CUDA Graph replay:
+Run with `tests/test_pcie_hier.py` on 4x CMP 170HX (80 GiB, PCIe Gen4 x16, single-NUMA `NODE`), hidden size 5120, BF16 input/output, CUDA Graph replay:
 
 | Mode | 48 rows | 96 rows | 192 rows | 256 rows | Cross-rank `bit_diff` | `graph_diff` | Relative error |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
