@@ -93,8 +93,8 @@ Run with `tests/test_pcie_hier.py` on 4x CMP 170HX (PCIe Gen3 x4, flat PHB), hid
 
 | Mode | 48 rows | 96 rows | 192 rows | 256 rows | Cross-rank `bit_diff` | `graph_diff` | Relative error |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `ce-int8` | 96.3 us | 123.9 us | 174.2 us | 205.4 us | 0 | 0 | 0.00745 |
-| `ce-int8-hier` | 114.0 us | 149.4 us | 208.0 us | 254.2 us | 0 | 0 | 0.00584 |
+| `ce-int8` | 96.3 µs | 123.9 µs | 174.2 µs | 205.4 µs | 0 | 0 | 0.00745 |
+| `ce-int8-hier` | 114.0 µs | 149.4 µs | 208.0 µs | 254.2 µs | 0 | 0 | 0.00584 |
 
 `ce-int8` is faster on flat root-complex or single-PEX hosts. `ce-int8-hier` keeps stage 1 and stage 3 inside local PEX pairs `(0,1)` and `(2,3)` in BF16 and exchanges only half-tensors in INT8 across `(0,2)` and `(1,3)`, reducing cross-root-complex traffic by 4x relative to BF16 and 33% relative to flat `ce-int8`.
 
