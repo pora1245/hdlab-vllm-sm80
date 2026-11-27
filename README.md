@@ -18,6 +18,7 @@ This branch adds scheduler preemption (`patches/pm-exclusive.patch`, `patches/pa
 ```bash
 MODEL_DIR=/path/to/DeepSeek-V4.1-Flash \
 GPU_DEVICES=0,1,2,3 \
+PORT=18000 \
 HDLAB_ENGRAM_MODE=hybrid \
 HDLAB_PCIE_AR_IMPL=ce-int8 \
 HDLAB_PRIORITY_EXCLUSIVE=1 \
@@ -25,7 +26,15 @@ HDLAB_PRIORITY_MAX_EXCLUSIVE_S=15 \
 ./scripts/run-hdlab.sh
 ```
 
-See [docs/PM_EXCLUSIVE.md](docs/PM_EXCLUSIVE.md) for patch details, proxy setup, and test scripts (`tests/test_pm_exclusive.py`, `tests/test_pm_kv_pin.py`).
+To expose both lanes from a single OpenAI-compatible URL (`deepseek-v4.1-flash` for normal batch requests and `deepseek-v4.1-flash-priority` for the exclusive interactive lane), run `tools/pm_proxy.py` in front of vLLM:
+
+```bash
+PM_PROXY_PORT=8000 PM_UPSTREAM_PORT=18000 python3 tools/pm_proxy.py
+```
+
+`GET /v1/models` returns both `deepseek-v4.1-flash` and `deepseek-v4.1-flash-priority`. Requests targeting `-priority` have the suffix stripped and `"priority": -10` injected automatically; requests targeting the base name pass through untouched. Set `PM_PROXY_MODE=port` for legacy dedicated-port routing.
+
+See [docs/PM_EXCLUSIVE.md](docs/PM_EXCLUSIVE.md) for patch details, proxy environment variables, and test scripts (`tests/test_pm_proxy.py`, `tests/test_pm_exclusive.py`, `tests/test_pm_kv_pin.py`).
 
 ---
 
