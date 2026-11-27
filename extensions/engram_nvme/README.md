@@ -1,30 +1,41 @@
-# Module 1: 5-Mode Engram Offloading (`engram_nvme`)
+# Engram NVMe Offloading (`engram_nvme`)
 
-**GPU- & Quantization-Agnostic** (works on SM80 Ampere, Ada, Hopper, Blackwell, MXFP4/MXFP8, FP8, EXL3).
+Host RAM / NVMe tiering for DeepSeek-V4.1 Engram tables. Independent of GPU architecture and linear/MoE quantization format.
 
-## What It Solves
-DeepSeek-V4.1 Engram tables consume ~190 GiB of host RAM across 2 layers (L1, L14) — or ~256 GiB with PyTorch power-of-2 pinned allocation rounding. This module replaces blind host pinning with exact `cudaHostAllocMapped` allocation, `MADV_DONTNEED` streaming load, and 5 selectable RAM/NVMe tiers backed by `O_DIRECT + io_uring` + `cuLaunchHostFunc` CUDA Graph Host Nodes + TP4 Head Interleaving.
+## Overview
 
-## Standalone Build
+DeepSeek-V4.1 Engram tables occupy ~190 GiB across layers 1 and 14 (up to ~256 GiB under PyTorch's power-of-2 pinned caching allocator). This extension provides:
+
+- Exact-size pinned host allocation via `cudaHostAlloc(..., cudaHostAllocMapped)`.
+- Chunked weight loading with `madvise(..., MADV_DONTNEED)` to keep OS page cache bounded during startup.
+- Five storage modes (`ram`, `hybrid`, `balanced`, `nvme-cache`, `nvme`) using `O_DIRECT` + `io_uring`, optional in-RAM scale tables (`scale_ram=1`), demand-paged row caching, and `cuLaunchHostFunc` host nodes for `FULL` and `PIECEWISE` CUDA Graph capture.
+- Software-prefetched host-node gather (`VLLM_DSV41_ENGRAM_RAM_HOST_GATHER=1`) for RAM-resident shards during decode.
+- TP4 head interleaving (`VLLM_DSV41_ENGRAM_NVME_INTERLEAVE=auto`) to equalize 2/3/4-gram Zipf miss rates across TP ranks on uniform NVMe layers.
+
+## Build
+
+Requires `liburing-dev` (MIT):
+
 ```bash
-# Requires liburing-dev (MIT license)
 make
-# Produces ./libengram_nvme.so
 ```
 
-## Integration into Any vLLM Build
+## Integration
+
 ```bash
+mkdir -p /opt/engram-nvme
 cp libengram_nvme.so /opt/engram-nvme/
 python3 ../../patches/patch_engram_v41.py
 ```
 
-## Modes (`VLLM_DSV41_ENGRAM_MODE`)
-| Mode | L1 Storage | L14 Storage | Engram RAM | Typical Container RAM | Notes |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `ram` | Pinned RAM + Host Gather | Pinned RAM + Host Gather | ~190 GiB | ~205 GiB | Max speed (256+ GB host RAM) |
-| `hybrid` | Pinned RAM + Host Gather | NVMe + 1 GiB/rank Cache | ~98 GiB | ~113 GiB | **Recommended** (~95 GiB saved) |
-| `balanced` | R2-3 RAM / R0-1 NVMe+Cache | NVMe + 2 GiB/rank Cache | ~58 GiB | ~108 GiB | ~131 GiB saved |
-| `nvme-cache` | NVMe + 2 GiB/rank Cache | NVMe + 2 GiB/rank Cache | ~13-22 GiB | ~63 GiB | TP4 Head Interleaving (~175 GiB saved) |
-| `nvme` | Pure NVMe (`cache=0`) | Pure NVMe (`cache=0`) | ~5.7 GiB | ~57 GiB | Runs on 64 GB RAM servers |
+## Storage modes (`VLLM_DSV41_ENGRAM_MODE`)
 
-> Note: Non-`ram` modes require `io_uring_setup` syscall permission (`--security-opt seccomp=unconfined` in Docker).
+| Mode | Layer 1 | Layer 14 | Engram RAM | Typical container RSS |
+| :--- | :--- | :--- | :---: | :---: |
+| `ram` | Pinned RAM | Pinned RAM | ~190 GiB | ~205 GiB |
+| `hybrid` | Pinned RAM | NVMe + 1 GiB/rank cache | ~98 GiB | ~113 GiB |
+| `balanced` | Ranks 2-3 RAM, 0-1 NVMe + cache | NVMe + 2 GiB/rank cache | ~58 GiB | ~108 GiB |
+| `nvme-cache` | NVMe + 2 GiB/rank cache | NVMe + 2 GiB/rank cache | ~13-22 GiB | ~63 GiB |
+| `nvme` | Pure NVMe (`cache=0`) | Pure NVMe (`cache=0`) | ~5.7 GiB | ~57 GiB |
+
+Non-`ram` modes call `io_uring_setup` and require `--security-opt seccomp=unconfined` (or a custom seccomp profile permitting `io_uring_*` syscalls) when running inside Docker.

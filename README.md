@@ -1,83 +1,103 @@
-# HDLAB — Modular PCIe Multi-GPU & Host RAM Tiering Extensions for vLLM
+# HDLAB
 
-**HDLAB** is a 100% permissive open-source (**Apache-2.0 / MIT**) collection of **independent,
-composable ("Lego-block") extensions** built on top of upstream vLLM for running large
-sparse/MoE/Engram models (such as DeepSeek-V4.1-Flash) across diverse GPU & host-RAM setups.
+Modular vLLM extensions for running DeepSeek-V4.1-Flash on PCIe multi-GPU servers and hosts with constrained system RAM.
 
-Instead of forcing a single hardware-locked fork, every layer is cleanly decoupled so you can
-pick **only the pieces your rig needs** — whether you run 4x SM80 PCIe GPUs (CMP 170HX / A100),
-RTX 3090/4090/5090 on single/dual PEX switches, 256 GB EXL3 setups, or NVLink SXM (H100/B200)
-nodes with limited host RAM.
+Each component is independent and can be built or enabled separately depending on your hardware topology and compute backend.
 
----
+## Components
 
-## Modular ("Lego-Block") Architecture
+| Component | Path | Target setup | Notes |
+| :--- | :--- | :--- | :--- |
+| Engram NVMe offloading | [`extensions/engram_nvme/`](extensions/engram_nvme/README.md) | Any GPU / quantization | 5 RAM/NVMe tiers (`ram`, `hybrid`, `balanced`, `nvme-cache`, `nvme`) via `O_DIRECT` + `io_uring` and `cuLaunchHostFunc` |
+| PCIe collectives | [`extensions/pcie_ar/`](extensions/pcie_ar/README.md) | Non-NVLink 4-GPU PCIe (`SM >= 8.0`) | Block-32 INT8 DMA AllReduce (`ce-int8`, dual-PEX `ce-int8-hier`), small FP32 AllReduce, small AllGather; skip on NVLink SXM |
+| Launcher & RAM tiering | [`scripts/run-hdlab.sh`](scripts/run-hdlab.sh) | Any model / GPU | Configurable Engram mode, PCIe collective mode, optional CPU KV offload (`0`, `auto`, or GiB), page-cache eviction helper |
+| Compute kernels | *(upstream / external)* | Depends on GPU & VRAM | Tested here with upstream vLLM SM80 Marlin (`MarlinMxfp8LinearKernel`, `MarlinExperts`); replaceable with EXL3 or native FP4 |
 
-| Module (Independent Layer) | Target Users | Plug-and-Play Choice |
-| :--- | :--- | :--- |
-| **1. 5-Mode Engram NVMe Offloading** ([`extensions/engram_nvme/`](extensions/engram_nvme/README.md)) | **All GPUs & All Quantizations** (SM80, Ada, Hopper, Blackwell, MXFP4/MXFP8, EXL3) | Pick `ram` / `hybrid` / `balanced` / `nvme-cache` / `nvme` based on host RAM (64 GB–512 GB+) |
-| **2. PCIe `ce-int8` / Dual-PEX `ce-int8-hier`** ([`extensions/pcie_ar/`](extensions/pcie_ar/README.md)) | **Non-NVLink PCIe Multi-GPU** (SM >= 8.0, flat PHB, single PEX, dual PEX / PXB) | Enable `ce-int8` or `ce-int8-hier` on PCIe rigs; disable (`off`) on NVLink SXM |
-| **3. Host RAM & CPU KV Tiering Profiles** ([`scripts/run-hdlab.sh`](scripts/run-hdlab.sh)) | **All Models & All GPUs** | `HDLAB_KV_OFFLOADING_SIZE=0\|auto\|<GiB>` + `drop-model-pagecache` |
-| **4. Compute Kernels** *(Bring-Your-Own Layer)* | **By GPU / VRAM budget** | Upstream Marlin SM80 (`MarlinMxfp8LinearKernel` + `MarlinExperts`), EXL3, or native Blackwell FP4 |
+An optional interactive priority-exclusive scheduling lane is maintained separately on the `feat/priority-exclusive` branch.
 
-> **Need an interactive low-latency lane alongside heavy batch workloads?**
-> Check the optional `feat/priority-exclusive` branch, which adds an opt-in priority-exclusive
-> scheduler lane and proxy cleanly separated from `main`.
+## Build
 
----
-
-## Example Combinations
+The `Dockerfile` supports per-component build arguments:
 
 ```bash
-# A. 4x PCIe SM80/Ada/Blackwell (Single-PEX or Root-Complex PHB) + 128-256 GB RAM
-MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=hybrid HDLAB_PCIE_AR_IMPL=ce-int8 ./scripts/run-hdlab.sh
+# Full build (Engram offloading + PCIe collectives)
+docker build \
+  --build-arg BASE_IMAGE=<upstream-vllm-sm80-image> \
+  -t hdlab:main .
 
-# B. 4x PCIe Multi-GPU on Dual-PEX (PXB pairs 0-1 & 2-3)
-MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=hybrid HDLAB_PCIE_AR_IMPL=ce-int8-hier ./scripts/run-hdlab.sh
-
-# C. 64 GB RAM Server (Pure NVMe Engram, ~57 GiB container RAM)
-MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=nvme HDLAB_PCIE_AR_IMPL=ce-int8 ./scripts/run-hdlab.sh
-
-# D. NVLink SXM (H100 / B200) — Engram NVMe only (disable PCIe AR)
-docker build --build-arg BASE_IMAGE=<vllm-base> --build-arg ENABLE_PCIE_AR=0 -t hdlab:sxm .
-MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=nvme-cache HDLAB_PCIE_AR_IMPL=off ./scripts/run-hdlab.sh
+# NVLink SXM build (Engram offloading only, omit PCIe collectives)
+docker build \
+  --build-arg BASE_IMAGE=<upstream-vllm-image> \
+  --build-arg ENABLE_PCIE_AR=0 \
+  -t hdlab:sxm .
 ```
 
-Each extension also includes a standalone `Makefile` and `README.md` (`extensions/engram_nvme/`,
-`extensions/pcie_ar/`) so you can build and drop a single `.so` into an existing vLLM environment.
+Each extension under `extensions/` also provides its own `Makefile` and patch script for standalone integration into an existing vLLM environment.
 
----
+## Usage
 
-## Verified Benchmarks (4x CMP 170HX SM80, PCIe Gen3 x4, TP4+EP4, `hybrid` mode)
+```bash
+# Single-PEX or root-complex PCIe (hybrid Engram + flat ce-int8)
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash \
+GPU_DEVICES=0,1,2,3 \
+HDLAB_ENGRAM_MODE=hybrid \
+HDLAB_PCIE_AR_IMPL=ce-int8 \
+./scripts/run-hdlab.sh
 
-Measured on pure upstream SM80 vLLM compute kernels (`MarlinMxfp8LinearKernel` + `MarlinExperts`
-+ SM80 Triton Sparse MLA Split-K + Fused mHC) with zero closed/AGPL extensions:
+# Dual-PEX (PXB pairs 0-1 and 2-3: hierarchical ce-int8-hier)
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash \
+GPU_DEVICES=0,1,2,3 \
+HDLAB_ENGRAM_MODE=hybrid \
+HDLAB_PCIE_AR_IMPL=ce-int8-hier \
+./scripts/run-hdlab.sh
 
-| Benchmark | HDLAB (Pure Upstream Marlin SM80) | Notes |
-| :--- | :---: | :--- |
-| **GSM8K `c=1` / `c=24`** | **12 / 12** & **24 / 24** | 100% pass, `Xid = 0` |
-| **Decode `c=1`** (Prose / Math / Code / Struct) | **211.2 / 235.8 / 310.3 / 402.4 tok/s** | DSpark 5-token spec decode |
-| **Decode `c=8` steady** | **557.7 tok/s** | `bench.py steady` (20s window) |
-| **Decode `c=16` steady** | **679.4 tok/s** | Compute-bound on stock Marlin mid-M |
-| **Decode `c=32` steady** | **864.9 tok/s** (peak engine `990.3 tok/s`) | Compute-bound on stock Marlin mid-M |
-| **Prefill `8K` / `32K`** | **4,280 / 3,942 tok/s** | `http 200`, `Xid = 0` |
-| **Container RAM (`hybrid`)** | **113.4 GiB** | **~95 GiB saved** vs full RAM |
+# 64 GB host RAM server (pure NVMe Engram, ~57 GiB container RAM)
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash \
+GPU_DEVICES=0,1,2,3 \
+HDLAB_ENGRAM_MODE=nvme \
+HDLAB_PCIE_AR_IMPL=ce-int8 \
+./scripts/run-hdlab.sh
 
-> **Note on Module 4 (Compute Kernels):** Modules 1 (`engram_nvme`) and 2 (`pcie_ar`) are
-> orthogonal to compute kernels. When paired with custom SM80 MXFP4/MXFP8 fused kernels and
-> adaptive verification, the exact same Modules 1+2 achieve `c=32` up to `1,115–1,135 tok/s`
-> and `32K` prefill `8,870–9,239 tok/s`.
+# NVLink SXM (disable PCIe AllReduce)
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash \
+GPU_DEVICES=0,1,2,3 \
+HDLAB_ENGRAM_MODE=nvme-cache \
+HDLAB_PCIE_AR_IMPL=off \
+./scripts/run-hdlab.sh
+```
 
-### 4-GPU PCIe AllReduce Microbenchmark (`tests/test_pcie_hier.py`)
+Non-`ram` Engram modes use `io_uring_setup`, which requires `--security-opt seccomp=unconfined` (handled automatically by `scripts/run-hdlab.sh`).
 
-| Mode | 48 rows | 96 rows | 192 rows | 256 rows | 4-Rank `bit_diff` | `graph_diff` | Rel. Error |
+## Measurements
+
+### End-to-end serving
+
+Hardware: 4x NVIDIA CMP 170HX (SM80, PCIe Gen3 x4, flat root-complex PHB), NUMA node pinned, TP4+EP4, DeepSeek-V4.1-Flash (`MXFP8` linear + `MXFP4` MoE), DSpark 5-token speculative decoding (`enable_adaptive_verification=false`), `HDLAB_ENGRAM_MODE=hybrid`, `HDLAB_PCIE_AR_IMPL=ce-int8`, upstream vLLM Marlin SM80 kernels (`MarlinMxfp8LinearKernel` + `MarlinExperts` + SM80 Triton Sparse MLA Split-K + fused mHC).
+
+| Metric | Value | Notes |
+| :--- | :--- | :--- |
+| GSM8K (`c=1`) | 12 / 12 | Greedy, `max_tokens=1024`, `Xid=0` |
+| GSM8K (`c=24`, concurrent) | 24 / 24 | Greedy, `max_tokens=1024`, `Xid=0` |
+| Decode `c=1` (Prose / Math / Code / Struct) | 211.2 / 235.8 / 310.3 / 402.4 tok/s | `bench.py decode` |
+| Decode `c=8` steady | 557.7 tok/s | 20 s steady window |
+| Decode `c=16` steady | 679.4 tok/s | 20 s steady window |
+| Decode `c=32` steady | 864.9 tok/s | 20 s steady window (peak engine 990.3 tok/s) |
+| Prefill 8K / 32K | 4,280 / 3,942 tok/s | `Xid=0` |
+| Container RSS (`hybrid`) | 113.4 GiB | ~95 GiB lower than full RAM residency |
+
+At `c=16`, `c=32`, and long prefill, throughput on this baseline is limited by upstream Marlin W8A16/W4A16 mid-M efficiency and the lack of adaptive verification on `DeepseekV4IndexerBackend`, not by the Engram or PCIe extensions. On custom SM80 MXFP4/MXFP8 kernels with adaptive verification enabled, the same Engram and PCIe modules sustain 1,115-1,135 tok/s at `c=32` and 8,870-9,239 tok/s on 32K prefill.
+
+### 4-GPU PCIe AllReduce microbenchmark
+
+Run with `tests/test_pcie_hier.py` on 4x CMP 170HX (PCIe Gen3 x4, flat PHB), hidden size 5120, BF16 input/output, CUDA Graph replay:
+
+| Mode | 48 rows | 96 rows | 192 rows | 256 rows | Cross-rank `bit_diff` | `graph_diff` | Relative error |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`ce-int8`** (Single-PEX / PHB) | `96.3 us` | `123.9 us` | `174.2 us` | `205.4 us` | **0** | **0** | `0.00745` |
-| **`ce-int8-hier`** (Dual-PEX / PXB) | `114.0 us` | `149.4 us` | `208.0 us` | `254.2 us` | **0** | **0** | **`0.00584`** |
+| `ce-int8` | 96.3 us | 123.9 us | 174.2 us | 205.4 us | 0 | 0 | 0.00745 |
+| `ce-int8-hier` | 114.0 us | 149.4 us | 208.0 us | 254.2 us | 0 | 0 | 0.00584 |
 
----
+`ce-int8` is faster on flat root-complex or single-PEX hosts. `ce-int8-hier` keeps stage 1 and stage 3 inside local PEX pairs `(0,1)` and `(2,3)` in BF16 and exchanges only half-tensors in INT8 across `(0,2)` and `(1,3)`, reducing cross-root-complex traffic by 4x relative to BF16 and 33% relative to flat `ce-int8`.
 
 ## License
 
-Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE),
-[NOTICE.md](NOTICE.md), and [docs/LICENSE_AND_PROVENANCE.md](docs/LICENSE_AND_PROVENANCE.md).
+Apache License 2.0. See [LICENSE](LICENSE), [NOTICE.md](NOTICE.md), and [docs/LICENSE_AND_PROVENANCE.md](docs/LICENSE_AND_PROVENANCE.md).
