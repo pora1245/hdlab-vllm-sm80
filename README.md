@@ -1,4 +1,35 @@
-# HDLAB
+# HDLAB (`feat/priority-exclusive` branch)
+
+> This branch adds an optional **interactive priority-exclusive scheduling lane** on top of [`main`](https://github.com/pora1245/hdlab-vllm-sm80/tree/main).
+> If you only need the base Engram NVMe offloading and PCIe collectives without custom priority preemption, use `main`.
+
+## Priority-Exclusive Lane: What It Does
+
+When a single server handles both background batch jobs (`c=16..32`) and interactive chat requests, normal continuous batching slows interactive tokens down to per-request batch speed (~30-50 tok/s).
+
+This branch adds scheduler preemption (`patches/pm-exclusive.patch`, `patches/patch_scheduler_pm_offload.py`) and an optional priority-injecting HTTP proxy (`tools/pm_proxy.py`):
+
+- Requests arriving with `priority <= HDLAB_PRIORITY_MAX` (default `-10`) temporarily pause lower-priority batch decoding and run at near `c=1` speed (~210-400+ tok/s).
+- Once the interactive turn finishes (or reaches `HDLAB_PRIORITY_MAX_EXCLUSIVE_S`), paused batch requests resume automatically.
+- `HDLAB_PRIORITY_KV_RESERVE_TOKENS` defaults to `0`: when CPU RAM KV offloading is enabled, evicted KV blocks reload from host RAM in ~14-15 ms (for a 67K context), so reserving dedicated GPU VRAM is usually unnecessary. Set `65536` or `131072` only if running without CPU KV offloading.
+
+### Enabling on this branch
+
+```bash
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash \
+GPU_DEVICES=0,1,2,3 \
+HDLAB_ENGRAM_MODE=hybrid \
+HDLAB_PCIE_AR_IMPL=ce-int8 \
+HDLAB_PRIORITY_EXCLUSIVE=1 \
+HDLAB_PRIORITY_MAX_EXCLUSIVE_S=15 \
+./scripts/run-hdlab.sh
+```
+
+See [docs/PM_EXCLUSIVE.md](docs/PM_EXCLUSIVE.md) for patch details, proxy setup, and test scripts (`tests/test_pm_exclusive.py`, `tests/test_pm_kv_pin.py`).
+
+---
+
+## Base HDLAB Components (inherited from `main`)
 
 Independent vLLM extensions for running DeepSeek-V4.1-Flash on PCIe multi-GPU servers and hosts with limited system RAM.
 

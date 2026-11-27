@@ -1,10 +1,10 @@
-# Priority-Exclusive Lane (`feat/pm-exclusive` branch)
+# Priority-Exclusive Lane (`feat/priority-exclusive` branch)
 
 This branch layers priority-exclusive scheduling (`VLLM_PM_EXCLUSIVE=1`) cleanly on top of `main`.
 
 ## Why Separate From `main`?
 
-`main` is a clean, general-purpose vLLM SM80 extension set. `feat/pm-exclusive` adds an interactive priority lane where high-priority requests (`priority <= VLLM_PM_PRIORITY_MAX`, default `-10`) temporarily preempt background batch workers to decode at full `c=1` lossless speed (`250–442 tok/s`) without waiting behind 32 concurrent batch workers.
+`main` is a clean, general-purpose vLLM SM80 extension set. `feat/priority-exclusive` adds an interactive priority lane where high-priority requests (`priority <= VLLM_PM_PRIORITY_MAX`, default `-10`) temporarily preempt background batch workers to decode at full `c=1` lossless speed (`250–442 tok/s`) without waiting behind 32 concurrent batch workers.
 
 ## Recommended Setting With CPU RAM KV Offloading
 
