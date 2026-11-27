@@ -13,7 +13,7 @@ Each component is independent and can be built or enabled separately depending o
 | Launcher & RAM tiering | [`scripts/run-hdlab.sh`](scripts/run-hdlab.sh) | Any model / GPU | Configurable Engram mode, PCIe collective mode, optional CPU KV offload (`0`, `auto`, or GiB), page-cache eviction helper |
 | Compute kernels | *(upstream / external)* | Depends on GPU & VRAM | Tested here with upstream vLLM SM80 Marlin (`MarlinMxfp8LinearKernel`, `MarlinExperts`); replaceable with EXL3 or native FP4 |
 
-An optional interactive priority-exclusive scheduling lane is maintained separately on the `feat/priority-exclusive` branch.
+An optional interactive priority-exclusive scheduling lane is maintained separately on the [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive) branch.
 
 ## Build
 
