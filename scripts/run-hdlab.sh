@@ -166,6 +166,21 @@ if [[ $KV_OFFLOADING_SIZE != 0 ]]; then
   ARGS+=(--kv-offloading-size="$KV_OFFLOADING_SIZE" --kv-offloading-backend="$KV_OFFLOADING_BACKEND")
 fi
 
+# Module 5 (optional): Interactive Priority-Exclusive Lane (feat/priority-exclusive branch)
+PRIORITY_EXCLUSIVE=${HDLAB_PRIORITY_EXCLUSIVE:-0}
+PRIORITY_MAX=${HDLAB_PRIORITY_MAX:--10}
+PRIORITY_KV_RESERVE_TOKENS=${HDLAB_PRIORITY_KV_RESERVE_TOKENS:-0}
+PRIORITY_MAX_EXCLUSIVE_S=${HDLAB_PRIORITY_MAX_EXCLUSIVE_S:-0}
+if [[ $PRIORITY_EXCLUSIVE == 1 ]]; then
+  ENVS+=(
+    -e VLLM_PM_EXCLUSIVE=1
+    -e VLLM_PM_PRIORITY_MAX="$PRIORITY_MAX"
+    -e VLLM_PM_KV_RESERVE_TOKENS="$PRIORITY_KV_RESERVE_TOKENS"
+    -e VLLM_PM_MAX_EXCLUSIVE_S="$PRIORITY_MAX_EXCLUSIVE_S"
+  )
+  ARGS+=(--scheduling-policy priority)
+fi
+
 EXTRA_DOCKER=()
 if [[ $ENGRAM_MODE != ram ]]; then
   EXTRA_DOCKER+=(--security-opt seccomp=unconfined)
