@@ -1,23 +1,49 @@
 # HDLAB
 
-Modular vLLM extensions for running DeepSeek-V4.1-Flash on PCIe multi-GPU servers and hosts with constrained system RAM.
+Independent vLLM extensions for running DeepSeek-V4.1-Flash on PCIe multi-GPU servers and hosts with limited system RAM.
 
-Each component is independent and can be built or enabled separately depending on your hardware topology and compute backend.
+## What You Can Do With This Repo
 
-## Components
+- **Run DeepSeek-V4.1-Flash with 64-128 GB of host RAM instead of 256+ GB**: stream Engram embedding tables from NVMe with optional RAM caching (`hybrid` cuts container RAM from ~205 GiB to ~113 GiB; `nvme` runs in ~57 GiB).
+- **Speed up 4-GPU TP4 inference on non-NVLink PCIe servers**: replace BF16 NCCL AllReduce with block-32 INT8 DMA collectives (`ce-int8` for flat/single-PEX hosts, `ce-int8-hier` for dual-PEX PXB hosts), cutting PCIe traffic 2x-4x with 0-bit cross-rank divergence.
+- **Use only the pieces you need**: each extension is self-contained (with its own `Makefile` and patch script) and can be enabled or omitted independently at build or launch time.
+- **Keep interactive chat fast during heavy batch loads** *(separate branch)*: see [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive).
 
-| Component | Path | Target setup | Notes |
-| :--- | :--- | :--- | :--- |
-| Engram NVMe offloading | [`extensions/engram_nvme/`](extensions/engram_nvme/README.md) | Any GPU / quantization | 5 RAM/NVMe tiers (`ram`, `hybrid`, `balanced`, `nvme-cache`, `nvme`) via `O_DIRECT` + `io_uring` and `cuLaunchHostFunc` |
-| PCIe collectives | [`extensions/pcie_ar/`](extensions/pcie_ar/README.md) | Non-NVLink 4-GPU PCIe (`SM >= 8.0`) | Block-32 INT8 DMA AllReduce (`ce-int8`, dual-PEX `ce-int8-hier`), small FP32 AllReduce, small AllGather; skip on NVLink SXM |
-| Launcher & RAM tiering | [`scripts/run-hdlab.sh`](scripts/run-hdlab.sh) | Any model / GPU | Configurable Engram mode, PCIe collective mode, optional CPU KV offload (`0`, `auto`, or GiB), page-cache eviction helper |
-| Compute kernels | *(upstream / external)* | Depends on GPU & VRAM | Tested here with upstream vLLM SM80 Marlin (`MarlinMxfp8LinearKernel`, `MarlinExperts`); replaceable with EXL3 or native FP4 |
+## Modules
 
-An optional interactive priority-exclusive scheduling lane is maintained separately on the [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive) branch.
+### 1. Engram NVMe Offloading — [`extensions/engram_nvme/`](extensions/engram_nvme/README.md)
+- **What it solves**: DeepSeek-V4.1 Engram tables normally require ~190 GiB of host RAM (~256 GiB under PyTorch's power-of-2 pinned allocator), causing OOM on 64-256 GB servers.
+- **Who it is for**: Any GPU architecture (Ampere, Ada, Hopper, Blackwell) and any weight format (MXFP4/MXFP8, FP8, EXL3).
+- **What it does**:
+  - Replaces PyTorch pinned allocation with exact-size `cudaHostAllocMapped` and `MADV_DONTNEED` streaming weight loads.
+  - Adds 5 selectable modes (`ram`, `hybrid`, `balanced`, `nvme-cache`, `nvme`) backed by `O_DIRECT` + `io_uring`, an optional demand-paged row cache, and CUDA Graph host nodes (`cuLaunchHostFunc`).
+  - Balances 2/3/4-gram cache miss rates across TP4 ranks via head interleaving (`HDLAB_ENGRAM_INTERLEAVE=auto`).
+
+### 2. PCIe Multi-GPU Collectives — [`extensions/pcie_ar/`](extensions/pcie_ar/README.md)
+- **What it solves**: On 4-GPU servers without NVLink, TP4 BF16 AllReduce saturates PCIe bandwidth and stalls decode at mid/high batch sizes (`c=8..32`).
+- **Who it is for**: Non-NVLink 4-GPU PCIe servers (`SM >= 8.0`: CMP 170HX, A100 PCIe, RTX 3090/4090/5090, L40S) on root-complex (`NODE`/`PHB`), single-PEX, or dual-PEX (`PXB`) layouts. NVLink SXM users should disable or omit this module.
+- **What it does**:
+  - `ce-int8`: 4-rank block-32 INT8 DMA Copy-Engine Reduce-Scatter + All-Gather (2x less PCIe traffic than BF16).
+  - `ce-int8-hier`: 2-stage hierarchical AllReduce for dual-PEX (`PXB`) pairs `(0,1)` and `(2,3)` — keeps stage 1/3 inside local switches in BF16 and sends only INT8 half-tensors across the root complex (4x less cross-RC traffic than BF16, 33% less than flat `ce-int8`).
+  - Dedicated IPC fastpaths for small FP32 AllReduce (`<= 512` elems) and small dim-1 AllGather (`<= 16 KiB`).
+  - Compiled as a fatbin (`sm_80`, `sm_86`, `sm_89`, `compute_89` PTX).
+
+### 3. Host RAM & CPU KV Launcher — [`scripts/run-hdlab.sh`](scripts/run-hdlab.sh)
+- **What it solves**: Coordinating Engram RAM footprint, OS page-cache bloat after weight loading, and CPU RAM KV cache sizing.
+- **Who it is for**: Any model or GPU deployment using Docker.
+- **What it does**:
+  - Exposes single-env toggles for Engram mode (`HDLAB_ENGRAM_MODE`), PCIe collective mode (`HDLAB_PCIE_AR_IMPL=off|ce-int8|ce-int8-hier`), and CPU KV cache size (`HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>`).
+  - Includes `tools/drop-model-pagecache.c` (`posix_fadvise(..., POSIX_FADV_DONTNEED)`) to free checkpoint page cache right after startup.
+
+### 4. Compute Kernels *(bring your own / upstream)*
+- This repo does not lock you into a custom quantization format. The reference measurements below use upstream vLLM SM80 Marlin (`MarlinMxfp8LinearKernel` + `MarlinExperts` + SM80 Triton Sparse MLA), and modules 1-3 work alongside other compute backends (EXL3, Blackwell native FP4, or custom SM80 kernels).
+
+### 5. Interactive Priority-Exclusive Lane *(optional branch)* — [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive)
+- Kept off `main` intentionally. Temporarily pauses background batch workers (`c=16..32`) when a high-priority interactive request arrives so interactive chat decodes at near `c=1` speed (~210-400+ tok/s) instead of batch speed (~30-50 tok/s).
 
 ## Build
 
-The `Dockerfile` supports per-component build arguments:
+The `Dockerfile` supports per-module build arguments:
 
 ```bash
 # Full build (Engram offloading + PCIe collectives)
@@ -32,7 +58,7 @@ docker build \
   -t hdlab:sxm .
 ```
 
-Each extension under `extensions/` also provides its own `Makefile` and patch script for standalone integration into an existing vLLM environment.
+Each extension under `extensions/` also provides a standalone `Makefile` and patch script for integrating into an existing vLLM environment without rebuilding the full image.
 
 ## Usage
 
@@ -66,7 +92,7 @@ HDLAB_PCIE_AR_IMPL=off \
 ./scripts/run-hdlab.sh
 ```
 
-Non-`ram` Engram modes use `io_uring_setup`, which requires `--security-opt seccomp=unconfined` (handled automatically by `scripts/run-hdlab.sh`).
+Non-`ram` Engram modes use `io_uring_setup`, which requires `--security-opt seccomp=unconfined` (added automatically by `scripts/run-hdlab.sh`).
 
 ## Measurements
 
