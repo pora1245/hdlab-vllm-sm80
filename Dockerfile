@@ -1,18 +1,31 @@
 # HDLAB — Modular Apache-2.0 PCIe Multi-GPU & Host RAM Tiering Extensions for vLLM
 # Pick only the modules you need via build args:
-#   --build-arg ENABLE_ENGRAM_NVME=1|0   (Module 1: 5-mode Engram RAM/NVMe offloading)
-#   --build-arg ENABLE_PCIE_AR=1|0       (Module 2: PCIe ce-int8 / Dual-PEX ce-int8-hier; set 0 on NVLink SXM)
-#   --build-arg CLEAN_BASE=1|0           (Strip unused third-party hooks & AGPL leftovers if present)
+#   --build-arg ENABLE_SM80_PATCHES=0|1         (Apply Apache-2.0 SM80 attention/mHC/router/DSpark patches)
+#   --build-arg ENABLE_ENGRAM_NVME=1|0          (Module 1: 5-mode Engram RAM/NVMe offloading)
+#   --build-arg ENABLE_PCIE_AR=1|0              (Module 2: PCIe ce-int8 / Dual-PEX ce-int8-hier; set 0 on NVLink SXM)
+#   --build-arg ENABLE_ADAPTIVE_VERIFY_SM80=1|0 (Module 4: DSpark adaptive verification on SM80 CUDA)
+#   --build-arg ENABLE_SM80_KERNELS=1|0         (Module 5: SM80 MXFP8 prefill cuBLAS, wave align, SM-weighted EPLB)
+#   --build-arg CLEAN_BASE=1|0                  (Strip unused third-party hooks & AGPL leftovers if present)
 ARG BASE_IMAGE=vllm/vllm-openai:latest
 FROM ${BASE_IMAGE}
 
+ARG ENABLE_SM80_PATCHES=0
 ARG ENABLE_ENGRAM_NVME=1
 ARG ENABLE_PCIE_AR=1
+ARG ENABLE_ADAPTIVE_VERIFY_SM80=1
+ARG ENABLE_SM80_KERNELS=1
 ARG CLEAN_BASE=1
 
 # Optional: clean unused third-party hooks / AGPL artifacts from base image
 COPY patches/patch_clean_base.py /tmp/patch_clean_base.py
 RUN if [ "$CLEAN_BASE" = "1" ]; then python3 /tmp/patch_clean_base.py; fi && rm -f /tmp/patch_clean_base.py
+
+# Optional: apply Apache-2.0 SM80 attention/mHC/router/DSpark patches onto stock vLLM
+COPY patches/sm80/ /tmp/sm80-patches/
+RUN if [ "$ENABLE_SM80_PATCHES" = "1" ]; then \
+      chmod +x /tmp/sm80-patches/apply_sm80_patches.sh && \
+      /tmp/sm80-patches/apply_sm80_patches.sh /usr/local/lib/python3.12/dist-packages; \
+    fi && rm -rf /tmp/sm80-patches
 
 # Module 2: PCIe Multi-GPU Collectives (SM >= 8.0 fatbin)
 COPY extensions/pcie_ar/ /opt/pcie-ar/
@@ -38,7 +51,30 @@ RUN if [ "$ENABLE_ENGRAM_NVME" = "1" ]; then \
       rm -rf /opt/engram-nvme; \
     fi && rm -f /tmp/patch_engram_v41.py
 
-# Module 3 helper: Page-cache eviction tool
+# Module 4: DSpark Adaptive Verification on SM80 CUDA
+COPY patches/patch_adaptive_verify_sm80.py /tmp/patch_adaptive_verify_sm80.py
+RUN if [ "$ENABLE_ADAPTIVE_VERIFY_SM80" = "1" ]; then \
+      python3 /tmp/patch_adaptive_verify_sm80.py && \
+      python3 -m py_compile \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/indexer.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py; \
+    fi && rm -f /tmp/patch_adaptive_verify_sm80.py
+
+# Module 5: SM80 Custom Compute Kernels (MXFP8 prefill cuBLAS, wave align, SM-weighted EPLB)
+COPY extensions/sm80_kernels/ /opt/sm80-kernels/
+COPY patches/patch_sm80_kernels.py /tmp/patch_sm80_kernels.py
+RUN if [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
+      make -C /opt/sm80-kernels && \
+      python3 /tmp/patch_sm80_kernels.py && \
+      python3 -m py_compile \
+        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/kernels/linear/mxfp8/marlin.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/distributed/eplb/policy/default.py; \
+    else \
+      rm -rf /opt/sm80-kernels; \
+    fi && rm -f /tmp/patch_sm80_kernels.py
+
+# Page-cache eviction helper
 COPY tools/drop-model-pagecache.c /tmp/drop-model-pagecache.c
 RUN gcc -O2 /tmp/drop-model-pagecache.c -o /usr/local/bin/drop-model-pagecache && \
     rm -f /tmp/drop-model-pagecache.c

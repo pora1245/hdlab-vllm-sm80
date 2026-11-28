@@ -146,7 +146,8 @@ class Collective:
         settings = gather(group, (impl, min_bytes, max_bytes, parallel))
         if len(set(settings)) != 1:
             raise ValueError("PCIe collective settings must agree on all four ranks")
-        if impl not in IMPL and impl not in V2 or not (0 <= min_bytes <= max_bytes <= MAX_ROWS * HIDDEN * 2):
+        max_limit = (4096 if impl in ("ce-int8", "ce-fp8") else MAX_ROWS) * HIDDEN * 2
+        if impl not in IMPL and impl not in V2 or not (0 <= min_bytes <= max_bytes <= max_limit):
             raise ValueError("invalid implementation or payload bounds")
         self.impl = impl
         self.device = device
@@ -181,8 +182,9 @@ class Collective:
         self.arena = IpcArena(group, device, size)
 
     def supports(self, value):
+        max_rows = 4096 if self.impl in ("ce-int8", "ce-fp8") else MAX_ROWS
         return (value.ndim == 2 and value.shape[1] == HIDDEN and
-                1 <= value.shape[0] <= MAX_ROWS and value.dtype == torch.bfloat16 and
+                1 <= value.shape[0] <= max_rows and value.dtype == torch.bfloat16 and
                 self.min_bytes <= value.nbytes <= self.max_bytes)
 
     def all_reduce(self, value, out=None):
@@ -281,8 +283,11 @@ class Collective:
 
 
 def ce_row_bounds():
+    impl = os.environ.get("VLLM_PCIE_AR_CE", "").strip()
+    limit = 4096 if impl in ("ce-int8", "ce-fp8") else MAX_ROWS
+    default_upper = "3072" if impl in ("ce-int8", "ce-fp8") else str(MAX_ROWS)
     lower = int(os.environ.get("VLLM_PCIE_AR_CE_MIN_ROWS", "48"))
-    upper = int(os.environ.get("VLLM_PCIE_AR_CE_MAX_ROWS", "256"))
-    if not 1 <= lower <= upper <= MAX_ROWS:
-        raise ValueError(f"CE rows must be within 1..{MAX_ROWS}")
+    upper = int(os.environ.get("VLLM_PCIE_AR_CE_MAX_ROWS", default_upper))
+    if not 1 <= lower <= upper <= limit:
+        raise ValueError(f"CE rows must be within 1..{limit}")
     return lower, upper
