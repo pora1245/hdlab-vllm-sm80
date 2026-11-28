@@ -91,7 +91,7 @@ if "HDLAB_SM80_ADAPTIVE_VERIFY" not in s2:
         self._prev_req_extent = new_req_extent
         self._prev_indices_extent = new_indices_extent
         if new_req_extent > 0 and query_lens.numel() > 0:
-            ends = q_start[1:]
+            ends = q_start[1:] - q_start[0]
             tok_idx = torch.arange(
                 new_req_extent, dtype=ends.dtype, device=ends.device
             )

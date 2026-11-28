@@ -12,11 +12,12 @@ _BN, _BK, _SPLIT, _WARPS = 64, 128, 8, 4
 
 
 @triton.jit
-def _router_partial(x_ptr, w_ptr, p_ptr, M, N, sxm, swn, KCHUNK,
+def _router_partial(x_ptr, w_ptr, p_ptr, M, N, sxm, swn, KCHUNK, M_STRIDE,
                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
-    offs_m = tl.arange(0, BM)
+    pid_m = tl.program_id(2)
+    offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     k_lo = pid_k * KCHUNK
@@ -25,12 +26,12 @@ def _router_partial(x_ptr, w_ptr, p_ptr, M, N, sxm, swn, KCHUNK,
         a = tl.load(x_ptr + offs_m[:, None] * sxm + offs_k[None, :], mask=offs_m[:, None] < M, other=0.0)
         b = tl.load(w_ptr + offs_n[None, :] * swn + offs_k[:, None], mask=offs_n[None, :] < N, other=0.0)
         acc += tl.dot(a, b)
-    tl.store(p_ptr + (pid_k * BM + offs_m[:, None]) * N + offs_n[None, :], acc,
+    tl.store(p_ptr + (pid_k * M_STRIDE + offs_m[:, None]) * N + offs_n[None, :], acc,
              mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
 
 @triton.jit
-def _router_reduce(p_ptr, o_ptr, M, N, BM: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
+def _router_reduce(p_ptr, o_ptr, M, N, M_STRIDE, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     m = offs // N
@@ -38,12 +39,12 @@ def _router_reduce(p_ptr, o_ptr, M, N, BM: tl.constexpr, SPLIT: tl.constexpr, BL
     ok = offs < M * N
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for s in tl.static_range(SPLIT):
-        acc += tl.load(p_ptr + (s * BM + m) * N + n, mask=ok, other=0.0)
+        acc += tl.load(p_ptr + (s * M_STRIDE + m) * N + n, mask=ok, other=0.0)
     tl.store(o_ptr + offs, acc, mask=ok)
 
 
 def supports(x: torch.Tensor, w: torch.Tensor) -> bool:
-    return (x.dim() == 2 and x.shape[0] <= 64 and x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16
+    return (x.dim() == 2 and x.shape[0] <= 192 and x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16
             and x.shape[1] % (_SPLIT * _BK) == 0 and x.stride(1) == 1 and w.stride(1) == 1)
 
 
@@ -51,9 +52,13 @@ def router_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     M, K = x.shape
     N = w.shape[0]
     BM = 16 if M <= 16 else (32 if M <= 32 else 64)
-    part = torch.empty(_SPLIT * BM, N, dtype=torch.float32, device=x.device)
+    grid_m = triton.cdiv(M, BM)
+    m_stride = grid_m * BM
+    part = torch.empty(_SPLIT * m_stride, N, dtype=torch.float32, device=x.device)
     out = torch.empty(M, N, dtype=torch.float32, device=x.device)
-    _router_partial[(triton.cdiv(N, _BN), _SPLIT)](x, w, part, M, N, x.stride(0), w.stride(0), K // _SPLIT,
-                                                   BM=BM, BN=_BN, BK=_BK, num_warps=_WARPS)
-    _router_reduce[(triton.cdiv(M * N, 512),)](part, out, M, N, BM=BM, SPLIT=_SPLIT, BLOCK=512)
+    _router_partial[(triton.cdiv(N, _BN), _SPLIT, grid_m)](
+        x, w, part, M, N, x.stride(0), w.stride(0), K // _SPLIT, m_stride,
+        BM=BM, BN=_BN, BK=_BK, num_warps=_WARPS,
+    )
+    _router_reduce[(triton.cdiv(M * N, 512),)](part, out, M, N, m_stride, SPLIT=_SPLIT, BLOCK=512)
     return out

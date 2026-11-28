@@ -19,8 +19,217 @@ p = Path(
 )
 src = p.read_text()
 
+def _apply_cross_chunk_prefetch():
+    """Idempotently wire Cross-Chunk L14 Engram NVMe Prefetch into engram.py,
+    gpu_model_runner.py, and nvidia/model.py (hides ~50-100 ms/chunk NVMe stall
+    on multi-chunk prefills in hybrid/balanced/nvme-cache modes)."""
+    ep = Path(
+        "/usr/local/lib/python3.12/dist-packages/"
+        "vllm/models/deepseek_v4_1/common/engram.py"
+    )
+    esrc = ep.read_text()
+    if "HDLAB_ENGRAM_CROSS_CHUNK_PREFETCH" not in esrc:
+        old_lib = "        lib.es_launch_host_cb.restype = _ctypes.c_int"
+        new_lib = """        lib.es_launch_host_cb.restype = _ctypes.c_int
+        if hasattr(lib, "es_launch_prefetch_cb"):
+            lib.es_launch_prefetch_cb.argtypes = [
+                _ctypes.c_void_p,
+                _ctypes.c_void_p,
+                _ctypes.c_int,
+                _ctypes.c_void_p,
+                _ctypes.c_size_t,
+                _ctypes.c_size_t,
+            ]
+            lib.es_launch_prefetch_cb.restype = _ctypes.c_int"""
+        assert esrc.count(old_lib) == 1, "engram.py es_launch_host_cb anchor not found"
+        esrc = esrc.replace(old_lib, new_lib, 1)
+
+        old_prep = """            self._pending = True
+            return
+        self.embed_tokens.lookup(hash_ids, rows, async_graph_ok=False)"""
+        new_prep = """            self._pending = True
+            return
+        self.embed_tokens.lookup(hash_ids, rows, async_graph_ok=False)
+
+    # HDLAB_ENGRAM_CROSS_CHUNK_PREFETCH: pre-warm RowCache for chunk N+1 via
+    # non-blocking io_uring jobs queued on side stream right after chunk N's L14 read.
+    def schedule_next_chunk_prefetch(self, engram_hash, next_chunk) -> None:
+        if (
+            _os.environ.get("HDLAB_ENGRAM_CROSS_CHUNK_PREFETCH", "1") == "0"
+            or not self.embed_tokens._use_nvme
+            or not self._async_lookup_ok()
+            or torch.cuda.is_current_stream_capturing()
+            or self.embed_tokens._nvme_reader is None
+        ):
+            return
+        lib = _load_engram_nvme_lib()
+        if not hasattr(lib, "es_launch_prefetch_cb"):
+            return
+        win_np, next_start, next_end, pad_left = next_chunk
+        T = int(next_end - next_start)
+        if T <= 0:
+            return
+        dev_idx = self.staged_rows.device.index
+        side = Engram._side_streams.get(dev_idx)
+        if side is None:
+            return
+        params = getattr(engram_hash, "_hdlab_np_params", None)
+        if params is None:
+            mult = engram_hash.multipliers.detach().cpu().numpy().astype(np.int64)
+            num_layers, max_ngram = mult.shape
+            num_heads = int(engram_hash.primes.shape[-1])
+            params = (
+                engram_hash.token_map.detach().cpu().numpy().astype(np.int32),
+                mult,
+                engram_hash.primes.detach().cpu().numpy().reshape(num_layers, max_ngram - 1, num_heads).astype(np.int64),
+                engram_hash.offsets.detach().cpu().numpy().reshape(num_layers, max_ngram - 1, num_heads).astype(np.int64),
+                int(engram_hash.pad_id),
+                max_ngram,
+                num_heads,
+            )
+            engram_hash._hdlab_np_params = params
+        tmap, mult, primes, offsets, pad_id, max_ngram, num_heads = params
+        lidx = int(self.layer_hash_index)
+        comp = np.where(
+            (win_np >= 0) & (win_np < len(tmap)),
+            tmap[np.clip(win_np, 0, len(tmap) - 1)],
+            DEAD_ID,
+        )
+        positions = np.arange(next_start, next_end, dtype=np.int64)
+        blocked = np.zeros(T, dtype=np.bool_)
+        rolling = np.zeros(T, dtype=np.int64)
+        hashes = np.empty((T, (max_ngram - 1) * num_heads), dtype=np.int32)
+        ar = np.arange(T, dtype=np.int64)
+        n_comp = len(comp)
+        for shift in range(max_ngram):
+            ia = pad_left - shift + ar
+            valid_w = (ia >= 0) & (ia < n_comp)
+            src_c = np.where(valid_w, comp[np.clip(ia, 0, n_comp - 1)], DEAD_ID).astype(np.int64)
+            blocked |= (positions - shift < 0) | (src_c == DEAD_ID)
+            val = np.where(blocked, pad_id, src_c)
+            rolling ^= val * int(mult[lidx, shift])
+            if shift > 0:
+                c0 = (shift - 1) * num_heads
+                pr = primes[lidx, shift - 1]
+                of = offsets[lidx, shift - 1]
+                hashes[:, c0 : c0 + num_heads] = (
+                    (rolling[:, None] % pr[None, :]) + of[None, :]
+                ).astype(np.int32)
+        if self.embed_tokens._interleave:
+            hidx = getattr(self.embed_tokens, "_hdlab_head_idx_np", None)
+            if hidx is None:
+                hidx = self.embed_tokens._head_idx_gpu.detach().cpu().numpy()
+                self.embed_tokens._hdlab_head_idx_np = hidx
+            local_ids = np.ascontiguousarray(hashes[:, hidx], dtype=np.int32)
+        else:
+            hs = int(self.embed_tokens.head_start)
+            vh = int(self.embed_tokens._valid_heads)
+            local_ids = np.ascontiguousarray(hashes[:, hs : hs + vh], dtype=np.int32)
+        lib.es_launch_prefetch_cb(
+            _ctypes.c_void_p(side.cuda_stream),
+            _ctypes.c_void_p(self.embed_tokens._nvme_reader),
+            0,
+            _ctypes.c_void_p(local_ids.ctypes.data),
+            T,
+            int(self.embed_tokens._valid_heads),
+        )"""
+        assert esrc.count(old_prep) == 1, "engram.py prepare_embeddings anchor not found"
+        esrc = esrc.replace(old_prep, new_prep, 1)
+        ep.write_text(esrc)
+        print("Patched engram.py for HDLAB Cross-Chunk NVMe Prefetch")
+
+    gp = Path(
+        "/usr/local/lib/python3.12/dist-packages/"
+        "vllm/v1/worker/gpu_model_runner.py"
+    )
+    if gp.exists():
+        gsrc = gp.read_text()
+        if "HDLAB_ENGRAM_NEXT_CHUNK" not in gsrc:
+            old_g = """            ids = self.input_batch.token_ids_cpu[rows, np.clip(pos, 0, None)]
+            buf.np[:num_reqs] = np.where(valid, ids, -1)
+        return buf.copy_to_gpu()"""
+            new_g = """            ids = self.input_batch.token_ids_cpu[rows, np.clip(pos, 0, None)]
+            buf.np[:num_reqs] = np.where(valid, ids, -1)
+        # HDLAB_ENGRAM_NEXT_CHUNK: pass next chunk's prompt window for L14 NVMe prefetch (skip in ram mode)
+        _inner = getattr(getattr(self, "model", None), "model", None)
+        if (
+            _inner is not None
+            and getattr(_inner, "engram_hash", None) is not None
+            and os.environ.get("VLLM_DSV41_ENGRAM_MODE", "ram").strip().lower() != "ram"
+        ):
+            _nxt = None
+            if num_reqs > 0:
+                _qsl = self.query_start_loc.np[: num_reqs + 1]
+                _starts = self.input_batch.num_computed_tokens_cpu[:num_reqs]
+                _prompts = self.input_batch.num_prompt_tokens[:num_reqs]
+                _depth = buf.np.shape[1]
+                for _r in range(num_reqs):
+                    _clen = int(_qsl[_r + 1] - _qsl[_r])
+                    _ns = int(_starts[_r]) + _clen
+                    _np = int(_prompts[_r])
+                    if _clen >= 512 and _ns < _np:
+                        _ne = min(_np, _ns + int(self.max_num_tokens))
+                        _lo = max(0, _ns - _depth)
+                        _win = self.input_batch.token_ids_cpu[_r, _lo:_ne].copy()
+                        _nxt = (_win, _ns, _ne, _ns - _lo)
+                        break
+            _inner._hdlab_next_engram_chunk = _nxt
+        return buf.copy_to_gpu()"""
+            assert gsrc.count(old_g) == 1, "gpu_model_runner.py lookback anchor not found"
+            gp.write_text(gsrc.replace(old_g, new_g, 1))
+            print("Patched gpu_model_runner.py for HDLAB Cross-Chunk Engram Prefetch")
+
+    mp = Path(
+        "/usr/local/lib/python3.12/dist-packages/"
+        "vllm/models/deepseek_v4_1/nvidia/model.py"
+    )
+    if mp.exists():
+        msrc = mp.read_text()
+        if "HDLAB_ENGRAM_PREFETCH_CALL" not in msrc:
+            old_m = """                for layer in islice(self.layers, self.start_layer, self.end_layer):
+                    engram = getattr(layer, "engram", None)
+                    if engram is not None:
+                        engram.prepare_embeddings(
+                            gathered_hashes[:, engram.layer_hash_index]
+                        )"""
+            new_m = """                for layer in islice(self.layers, self.start_layer, self.end_layer):
+                    engram = getattr(layer, "engram", None)
+                    if engram is not None:
+                        engram.prepare_embeddings(
+                            gathered_hashes[:, engram.layer_hash_index]
+                        )
+                # HDLAB_ENGRAM_PREFETCH_CALL: enqueue next chunk's L14 NVMe prefetch after chunk N
+                _nxt_eg = getattr(self, "_hdlab_next_engram_chunk", None)
+                if _nxt_eg is not None:
+                    self._hdlab_next_engram_chunk = None
+                    if not torch.cuda.is_current_stream_capturing() and self.engram_hash is not None:
+                        for _elayer in islice(self.layers, self.start_layer, self.end_layer):
+                            _eg = getattr(_elayer, "engram", None)
+                            if _eg is not None and hasattr(_eg, "schedule_next_chunk_prefetch"):
+                                _eg.schedule_next_chunk_prefetch(self.engram_hash, _nxt_eg)"""
+            assert msrc.count(old_m) == 1, "nvidia/model.py prepare_embeddings anchor not found"
+            mp.write_text(msrc.replace(old_m, new_m, 1))
+            print("Patched nvidia/model.py for HDLAB Cross-Chunk Engram Prefetch")
+
+
 if "def _engram_mode()" in src:
-    print("engram.py already patched")
+    changed = False
+    old_cap = "self._max_staging_tokens = max(512, min(int(max_tokens), 2048))"
+    new_cap = "self._max_staging_tokens = max(512, int(max_tokens))"
+    if old_cap in src:
+        src = src.replace(old_cap, new_cap, 1)
+        changed = True
+    old_cond = "if async_graph_ok and num_tokens <= self._max_staging_tokens:"
+    new_cond = "if num_tokens <= self._max_staging_tokens:"
+    if old_cond in src:
+        src = src.replace(old_cond, new_cond, 1)
+        changed = True
+    if changed:
+        p.write_text(src)
+        print("engram.py upgraded to dynamic staging & capture-safe NVMe host_cb")
+    else:
+        print("engram.py base already patched")
+    _apply_cross_chunk_prefetch()
     raise SystemExit(0)
 
 # ---------------------------------------------------------------------------
@@ -300,6 +509,10 @@ def _load_engram_nvme_lib() -> _ctypes.CDLL:
             _ctypes.POINTER(_ctypes.c_double),
             _ctypes.c_int,
         ]
+        lib.es_last_rc_v2.argtypes = [_ctypes.c_void_p]
+        lib.es_last_rc_v2.restype = _ctypes.c_int
+        lib.es_last_error_v2.argtypes = [_ctypes.c_void_p, _ctypes.c_char_p, _ctypes.c_size_t]
+        lib.es_last_error_v2.restype = _ctypes.c_int
         lib.es_close_v2.argtypes = [_ctypes.c_void_p]
         _ENGRAM_NVME_LIB = lib
         return lib
@@ -661,7 +874,10 @@ new4 = '''    def __init__(
             and _engram_ram_host_gather_enabled()
         )
         self._ram_host_max_tokens = int(
-            _os.environ.get("VLLM_DSV41_ENGRAM_RAM_HOST_MAX_TOKENS", "512")
+            _os.environ.get(
+                "VLLM_DSV41_ENGRAM_RAM_HOST_MAX_TOKENS",
+                str(max(512, int(max_tokens))),
+            )
         )
         self._max_staging_tokens = max(512, int(max_tokens))
         self._ids_i32_host: torch.Tensor | None = None
@@ -934,6 +1150,14 @@ new6 = '''    def _extract_local_ids_i32(self, indices: torch.Tensor) -> torch.T
         if self._use_nvme:
             lib = _load_engram_nvme_lib()
             stream = torch.cuda.current_stream(indices.device)
+            if not torch.cuda.is_current_stream_capturing():
+                sticky_rc = lib.es_last_rc_v2(self._nvme_reader)
+                if sticky_rc != 0:
+                    ebuf = _ctypes.create_string_buffer(256)
+                    lib.es_last_error_v2(self._nvme_reader, ebuf, 256)
+                    raise RuntimeError(
+                        f"Engram NVMe async read error: rc={sticky_rc} ({ebuf.value.decode(errors='replace')})"
+                    )
             if num_tokens <= self._max_staging_tokens:
                 local_ids = self._extract_local_ids_i32(indices)
                 self._ids_i32_host[:num_tokens].copy_(local_ids, non_blocking=True)
@@ -1109,3 +1333,4 @@ src = src.replace(a10, new10, 1)
 
 p.write_text(src)
 print("Patched vllm/models/deepseek_v4_1/common/engram.py cleanly!")
+_apply_cross_chunk_prefetch()

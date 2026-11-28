@@ -1,5 +1,21 @@
 """Idempotently wire Apache-2.0 /opt/pcie-ar (pcie_ar.py + libpcie_ar.so) into
-vllm/distributed/device_communicators/cuda_communicator.py."""
+vllm/distributed/device_communicators/cuda_communicator.py.
+
+Fused MoE epilogue (HDLAB_MOE_Q8_EPILOGUE_FUSE=1, default off): the hook installed here only
+resolves a deferred moe_sum; it stays inert until the MoE code defers one. At the point where
+that code would run moe_sum on `moe_out` [M, topk, 5120] into `output` [M, 5120]:
+
+    comm = getattr(get_tp_group(), "device_communicator", None)
+    pcie = getattr(comm, "pcie_ce_ar_comm", None)
+    if pcie is not None and pcie.moe_epilogue_stash(
+            comm, moe_out, output, topk_ids, expert_map, materialize=run_moe_sum):
+        return output  # still uninitialized: the next comm.all_reduce(output) sums + packs it
+
+`run_moe_sum()` must perform the regular moe_sum into `output` (pass topk_ids/expert_map as
+None when every top-k slot is summed). `output` must reach `comm.all_reduce` untouched: no
+copy and no in-place update in between. A `+ shared_out` on the way goes through
+`pcie.moe_epilogue_add_shared(comm, output, shared_out)` (True = skip the add); anything else
+that needs the dense sum first calls `pcie.moe_epilogue_flush(comm)`."""
 from pathlib import Path
 
 p = Path(
@@ -8,8 +24,59 @@ p = Path(
 )
 src = p.read_text()
 
+# A deferred moe_sum is resolved before ANY AllReduce backend can read its placeholder:
+# either the fused q8 epilogue runs, or the sum is materialized and dispatch continues.
+moe_anchor = "    def all_reduce(self, input_):\n"
+moe_hook = moe_anchor + """        if getattr(self, "_hdlab_moe_epilogue", None) is not None:
+            _hdlab_moe_out = self.pcie_ce_ar_comm.moe_epilogue_dispatch(self, input_)
+            if _hdlab_moe_out is not None:
+                return _hdlab_moe_out
+"""
+
 if "pcie_ce_ar_comm" in src:
-    print("cuda_communicator.py already patched")
+    changed = False
+    if "_hdlab_defer_ar_active" not in src:
+        old_disp = """        pcie_ce = self.pcie_ce_ar_comm
+        if pcie_ce is not None:
+            if pcie_ce.supports(input_):"""
+        new_disp = """        pcie_ce = self.pcie_ce_ar_comm
+        if pcie_ce is not None:
+            if getattr(self, "_hdlab_defer_ar_active", False) and pcie_ce.supports(input_):
+                self._hdlab_defer_ar_count = getattr(self, "_hdlab_defer_ar_count", 0) + 1
+                return input_
+            if getattr(self, "_hdlab_gather_only_ar", False) and pcie_ce.supports_q8_fused(input_):
+                self._hdlab_gather_only_ar = False
+                self._hdlab_gather_only_fired = True
+                return pcie_ce.all_reduce_gather_only(input_)
+            if getattr(self, "_hdlab_gather_only_fired", False):
+                raise RuntimeError("Unexpected second AllReduce before fused q8_unpack consumed pending gather buffer")
+            if pcie_ce.supports(input_):"""
+        assert src.count(old_disp) == 1, "existing pcie_ce dispatch anchor not found"
+        src = src.replace(old_disp, new_disp, 1)
+        changed = True
+    elif "_hdlab_gather_only_ar" not in src:
+        old_disp = """            if getattr(self, "_hdlab_defer_ar_active", False) and pcie_ce.supports(input_):
+                self._hdlab_defer_ar_count = getattr(self, "_hdlab_defer_ar_count", 0) + 1
+                return input_"""
+        new_disp = old_disp + """
+            if getattr(self, "_hdlab_gather_only_ar", False) and pcie_ce.supports_q8_fused(input_):
+                self._hdlab_gather_only_ar = False
+                self._hdlab_gather_only_fired = True
+                return pcie_ce.all_reduce_gather_only(input_)
+            if getattr(self, "_hdlab_gather_only_fired", False):
+                raise RuntimeError("Unexpected second AllReduce before fused q8_unpack consumed pending gather buffer")"""
+        assert src.count(old_disp) == 1, "existing _hdlab_defer_ar_active anchor not found"
+        src = src.replace(old_disp, new_disp, 1)
+        changed = True
+    if "_hdlab_moe_epilogue" not in src:
+        assert src.count(moe_anchor) == 1, "all_reduce anchor not found"
+        src = src.replace(moe_anchor, moe_hook, 1)
+        changed = True
+    if changed:
+        p.write_text(src)
+        print("Patched existing cuda_communicator.py with HDLAB defer/gather-only/MoE-epilogue AR hooks!")
+    else:
+        print("cuda_communicator.py already patched")
     raise SystemExit(0)
 
 a1 = "        self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None\n"
@@ -85,12 +152,24 @@ a3 = """        fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
 assert src.count(a3) == 1, "anchor 3 not found"
 ar_dispatch = """        pcie_ce = self.pcie_ce_ar_comm
         if pcie_ce is not None:
+            if getattr(self, "_hdlab_defer_ar_active", False) and pcie_ce.supports(input_):
+                self._hdlab_defer_ar_count = getattr(self, "_hdlab_defer_ar_count", 0) + 1
+                return input_
+            if getattr(self, "_hdlab_gather_only_ar", False) and pcie_ce.supports_q8_fused(input_):
+                self._hdlab_gather_only_ar = False
+                self._hdlab_gather_only_fired = True
+                return pcie_ce.all_reduce_gather_only(input_)
+            if getattr(self, "_hdlab_gather_only_fired", False):
+                raise RuntimeError("Unexpected second AllReduce before fused q8_unpack consumed pending gather buffer")
             if pcie_ce.supports(input_):
                 return pcie_ce.all_reduce(input_)
             if pcie_ce.supports_small_f32(input_):
                 return pcie_ce.all_reduce_small_f32(input_)
 """
 src = src.replace(a3, ar_dispatch + a3, 1)
+
+assert src.count(moe_anchor) == 1, "all_reduce anchor not found"
+src = src.replace(moe_anchor, moe_hook, 1)
 
 a4 = """        if dim < 0:
             dim += input_.dim()

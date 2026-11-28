@@ -7,14 +7,14 @@ nothing downstream reads real logits (no logprobs, penalties, allowed-token mask
 min-tokens processors, structured output), the runner now asks LogitsProcessor.get_top_tokens for the vocab-parallel
 argmax (local argmax + (value, id) gather) and hands the sampler one-hot logits at those ids: its argmax, the
 rejection sampler's target argmax and the bonus token are the same tokens. Anything else takes the stock path.
+The runner retains [tokens, vocab] logits until sampling, and logits processors can modify them in place.
+Allocate a fresh one-hot result so entries from a previous step cannot affect its argmax.
 DSV41_GREEDY_ARGMAX=0 = off. usage: patch_greedy_argmax.py <gpu_model_runner.py>
 """
 import sys
 
 p = sys.argv[1]
 s = open(p).read()
-if "_dsv41_greedy_logits" in s:
-    print("already patched"); sys.exit(0)
 
 
 def rep(old, new):
@@ -23,7 +23,14 @@ def rep(old, new):
     s = s.replace(old, new)
 
 
-rep("class GPUModelRunner(", '''_DSV41_GREEDY_ARGMAX = os.environ.get("DSV41_GREEDY_ARGMAX", "1") != "0"
+token_guard = '            and getattr(md, "logprob_token_ids", None) is None\n'
+mask_guard = "            and md.allowed_token_ids_mask is None and not md.bad_words_token_ids):"
+if "_dsv41_greedy_logits" in s:
+    if token_guard + mask_guard in s:
+        print("already patched")
+        sys.exit(0)
+else:
+    rep("class GPUModelRunner(", '''_DSV41_GREEDY_ARGMAX = os.environ.get("DSV41_GREEDY_ARGMAX", "1") != "0"
 
 
 def _dsv41_greedy_logits(runner, h, scheduler_output):
@@ -51,7 +58,7 @@ def _dsv41_greedy_logits(runner, h, scheduler_output):
 
 
 class GPUModelRunner(''')
-rep('''                sample_hidden_states = hidden_states[logits_indices]
+    rep('''                sample_hidden_states = hidden_states[logits_indices]
                 logits = self.model.compute_logits(sample_hidden_states)
             else:
                 # Rare case.''', '''                sample_hidden_states = hidden_states[logits_indices]
@@ -60,7 +67,9 @@ rep('''                sample_hidden_states = hidden_states[logits_indices]
                     logits = self.model.compute_logits(sample_hidden_states)
             else:
                 # Rare case.''')
-if "\nimport os\n" not in s:
-    s = "import os\n" + s
+# Upgrade the guard in existing installations as well.
+rep(mask_guard, token_guard + mask_guard)
+if "import os" not in s.splitlines():
+    rep("_DSV41_GREEDY_ARGMAX = os.environ", "import os\n\n_DSV41_GREEDY_ARGMAX = os.environ")
 open(p, "w").write(s)
 print("patched", p)

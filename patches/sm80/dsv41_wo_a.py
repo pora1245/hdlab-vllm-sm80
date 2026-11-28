@@ -46,10 +46,11 @@ def _wo_a_kernel(x_ptr, w_ptr, s_ptr, o_ptr, p_ptr, M, G: tl.constexpr, R: tl.co
     # x: [M, G, D] bf16; w: [G * R, D] e4m3 bytes; s: [G, R / 32, D / 32] fp32; out: [M, G * R]
     pid_n = tl.program_id(0)          # over G * R / BN
     pid_k = tl.program_id(1)
+    pid_m = tl.program_id(2)          # over ceil(M / BM)
     nb = R // BN
     g = pid_n // nb
     offs_n = (pid_n % nb) * BN + tl.arange(0, BN)      # within the group
-    offs_m = tl.arange(0, BM)
+    offs_m = pid_m * BM + tl.arange(0, BM)
     offs_k = tl.arange(0, BK)
     mmask = offs_m < M
     acc = tl.zeros((BM, BN), dtype=tl.float32)
@@ -82,7 +83,7 @@ def _reduce(p_ptr, o_ptr, MN, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(o_ptr + offs, acc.to(o_ptr.dtype.element_ty), mask=mask)
 
 
-MAX_M = 16
+MAX_M = 192
 _CFG = {"BN": 64, "SPLIT": 2, "warps": 4, "stages": 3, "BK": 256}
 
 
@@ -102,17 +103,74 @@ def recover_fp8(w_bf16: torch.Tensor):
     return q.view(G * R, D).contiguous().view(torch.uint8), s.contiguous()
 
 
+_WOA_CUDA_LIB = None
+_WOA_CUDA_CHECKED = False
+
+
+def _get_woa_cuda():
+    global _WOA_CUDA_LIB, _WOA_CUDA_CHECKED
+    if not _WOA_CUDA_CHECKED:
+        _WOA_CUDA_CHECKED = True
+        import ctypes, os
+        if os.environ.get("HDLAB_WOA_CUDA", "1") != "0":
+            path = os.environ.get("HDLAB_SM80_KERNELS_LIB", "/opt/sm80-kernels/libsm80_kernels.so")
+            if os.path.isfile(path):
+                try:
+                    lib = ctypes.CDLL(path)
+                    fn = lib.sm80_woa_mxfp8_splitk
+                    fn.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_void_p,
+                    ]
+                    fn.restype = ctypes.c_int
+                    _WOA_CUDA_LIB = fn
+                except AttributeError:
+                    _WOA_CUDA_LIB = None
+    return _WOA_CUDA_LIB
+
+
 def wo_a(x: torch.Tensor, w_u8: torch.Tensor, scale: torch.Tensor, G: int, R: int, D: int) -> torch.Tensor:
     """x [M, G*D] bf16 (contiguous) -> [M, G*R] bf16."""
     M = x.shape[0]
-    BN, SPLIT = _CFG["BN"], _CFG["SPLIT"]
-    BK = _CFG["BK"]
+    fn = _get_woa_cuda()
+    if (
+        fn is not None
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and (D & 63) == 0
+        and (R & 31) == 0
+        and (x.data_ptr() & 15) == 0
+        and (w_u8.data_ptr() & 15) == 0
+    ):
+        out = torch.empty(M, G * R, dtype=x.dtype, device=x.device)
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        if fn(
+            x.data_ptr(), w_u8.data_ptr(), scale.data_ptr(),
+            out.data_ptr(), 0,
+            M, G, R, D, stream,
+        ) == 0:
+            return out
+    BN = _CFG["BN"]
+    if M <= 16:
+        BM, SPLIT, BK, warps, stages = 16, _CFG["SPLIT"], _CFG["BK"], _CFG["warps"], _CFG["stages"]
+    elif M <= 48:
+        BM, SPLIT, BK, warps, stages = 32, 1, 128, 4, 3
+    else:
+        BM, SPLIT, BK, warps, stages = 64, 1, 128, 4, 3
     while D % (SPLIT * BK):
-        SPLIT //= 2
+        if SPLIT > 1:
+            SPLIT //= 2
+        else:
+            BK //= 2
+    grid_m = triton.cdiv(M, BM)
     out = torch.empty(M, G * R, dtype=x.dtype, device=x.device)
     part = torch.empty(SPLIT, M, G * R, dtype=torch.float32, device=x.device) if SPLIT > 1 else out
-    _wo_a_kernel[(G * R // BN, SPLIT)](x, w_u8, scale, out, part, M, G, R, D, D // SPLIT, BM=16, BN=BN, SPLIT=SPLIT, BK=BK,
-                                       num_warps=_CFG["warps"], num_stages=_CFG["stages"])
+    _wo_a_kernel[(G * R // BN, SPLIT, grid_m)](
+        x, w_u8, scale, out, part, M, G, R, D, D // SPLIT, BM=BM, BN=BN, SPLIT=SPLIT, BK=BK,
+        num_warps=warps, num_stages=stages,
+    )
     if SPLIT > 1:
         _reduce[(triton.cdiv(M * G * R, 1024),)](part, out, M * G * R, SPLIT=SPLIT, BLOCK=1024)
     return out

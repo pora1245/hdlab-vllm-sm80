@@ -4,8 +4,14 @@ NVCCFLAGS ?= -O3 -std=c++17 --use_fast_math $(GENCODE) -Xcompiler -fPIC
 
 all: libsm80_kernels.so
 
-libsm80_kernels.so: mxfp8_sm80.cu
-	$(NVCC) $(NVCCFLAGS) -shared mxfp8_sm80.cu -o $@
+SRCS := mxfp8_sm80.cu woa_sm80.cu mhc_sm80.cu mqa_sm80.cu mla_sm80.cu kv_dequant_sm80.cu mxfp4_moe_sm80.cu router_align_sm80.cu
+OBJS := $(SRCS:.cu=.o)
+
+%.o: %.cu sm80_common.cuh
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+libsm80_kernels.so: $(OBJS)
+	$(NVCC) $(NVCCFLAGS) -shared $(OBJS) -lcublas -o $@
 
 clean:
-	rm -f libsm80_kernels.so
+	rm -f $(OBJS) libsm80_kernels.so

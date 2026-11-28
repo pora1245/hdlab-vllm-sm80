@@ -8,7 +8,7 @@ DeepSeek-V4.1 Engram tables occupy ~190 GiB across layers 1 and 14 (up to ~256 G
 
 - Exact-size pinned host allocation via `cudaHostAlloc(..., cudaHostAllocMapped)`.
 - Chunked weight loading with `madvise(..., MADV_DONTNEED)` to keep OS page cache bounded during startup.
-- Five storage modes (`ram`, `hybrid`, `balanced`, `nvme-cache`, `nvme`) using `O_DIRECT` + `io_uring`, optional in-RAM scale tables (`scale_ram=1`), demand-paged row caching, and `cuLaunchHostFunc` host nodes for `FULL` and `PIECEWISE` CUDA Graph capture.
+- Five storage modes (`ram`, `hybrid`, `balanced`, `nvme-cache`, `nvme`) using `O_DIRECT` + `io_uring` (`IORING_OP_READ_FIXED` registered buffers, `IOSQE_FIXED_FILE` registered fds, batched CQ wait), optional in-RAM scale tables (`scale_ram=1`), non-power-of-2 CLOCK `RowCache` (`1.85x` capacity vs power-of-2 truncation), demand-priority 2-level queuing with in-flight span coalescing, cross-chunk L14 NVMe prefetch (`HDLAB_ENGRAM_CROSS_CHUNK_PREFETCH=1`), and `cuLaunchHostFunc` host nodes for `FULL` and `PIECEWISE` CUDA Graph capture.
 - Software-prefetched host-node gather (`VLLM_DSV41_ENGRAM_RAM_HOST_GATHER=1`) for RAM-resident shards during decode.
 - TP4 head interleaving (`VLLM_DSV41_ENGRAM_NVME_INTERLEAVE=auto`) to equalize 2/3/4-gram Zipf miss rates across TP ranks on uniform NVMe layers.
 
