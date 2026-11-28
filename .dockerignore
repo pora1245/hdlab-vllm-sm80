@@ -1,0 +1,10 @@
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+**/*.o
+**/*.so
+.git/
+.gitignore
+.env
+.cache/
+**/.DS_Store

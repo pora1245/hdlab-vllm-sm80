@@ -13,7 +13,22 @@ shutil.copy(mod, f"{sp}/vllm/models/deepseek_v4_1/ampere/dsv41_wo_a.py")
 def patch(p, pairs, mark):
     s = open(p).read()
     if mark in s:
-        print("already patched", p)
+        if "_DSV41_WO_A_FP8_MAX_M" not in s and "o.shape[0] <= 16:" in s:
+            s = s.replace(
+                "if _DSV41_WO_A_FP8 and o.shape[0] <= 16:",
+                "if _DSV41_WO_A_FP8 and o.shape[0] <= _DSV41_WO_A_FP8_MAX_M:",
+                1,
+            )
+            s = s.replace(
+                '_DSV41_WO_A_FP8 = _dsv41_wos.environ.get("DSV41_WO_A_FP8", "1") != "0"\n',
+                '_DSV41_WO_A_FP8 = _dsv41_wos.environ.get("DSV41_WO_A_FP8", "1") != "0"\n'
+                '_DSV41_WO_A_FP8_MAX_M = int(_dsv41_wos.environ.get("DSV41_WO_A_FP8_MAX_M", "192"))\n',
+                1,
+            )
+            open(p, "w").write(s)
+            print("upgraded", p, "to DSV41_WO_A_FP8_MAX_M")
+        else:
+            print("already patched", p)
         return
     for old, new in pairs:
         assert s.count(old) == 1, (p, s.count(old), old[:90])
@@ -27,7 +42,7 @@ patch(f"{sp}/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py", [
         return super()._o_proj(o, positions)
 """, """            self._dsv41_wo_a_checked = True
         # dsv41 (ds41-patches/patch_v32_small.py): FP8 grouped wo_a straight into wo_b's input layout
-        if _DSV41_WO_A_FP8 and o.shape[0] <= 16:
+        if _DSV41_WO_A_FP8 and o.shape[0] <= _DSV41_WO_A_FP8_MAX_M:
             fp8 = getattr(self, "_dsv41_wo_a_fp8", None)
             if fp8 is None:  # first small eager call (warmup, before graph capture)
                 from vllm.models.deepseek_v4_1.ampere import dsv41_wo_a as _w
@@ -47,5 +62,5 @@ patch(f"{sp}/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py", [
                 return self.wo_b(_w.wo_a(o_ref, fp8[0], fp8[1], G, R, o_ref.shape[1] // G))
         return super()._o_proj(o, positions)
 """),
-    ("\nimport torch\n", "\nimport os as _dsv41_wos\n_DSV41_WO_A_FP8 = _dsv41_wos.environ.get(\"DSV41_WO_A_FP8\", \"1\") != \"0\"\nimport torch\n"),
+    ("\nimport torch\n", "\nimport os as _dsv41_wos\n_DSV41_WO_A_FP8 = _dsv41_wos.environ.get(\"DSV41_WO_A_FP8\", \"1\") != \"0\"\n_DSV41_WO_A_FP8_MAX_M = int(_dsv41_wos.environ.get(\"DSV41_WO_A_FP8_MAX_M\", \"192\"))\nimport torch\n"),
 ], "_DSV41_WO_A_FP8")

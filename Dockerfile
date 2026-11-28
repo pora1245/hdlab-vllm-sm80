@@ -4,7 +4,8 @@
 #   --build-arg ENABLE_ENGRAM_NVME=1|0          (Module 1: 5-mode Engram RAM/NVMe offloading)
 #   --build-arg ENABLE_PCIE_AR=1|0              (Module 2: PCIe ce-int8 / Dual-PEX ce-int8-hier; set 0 on NVLink SXM)
 #   --build-arg ENABLE_ADAPTIVE_VERIFY_SM80=1|0 (Module 4: DSpark adaptive verification on SM80 CUDA)
-#   --build-arg ENABLE_SM80_KERNELS=1|0         (Module 5: SM80 MXFP8 prefill cuBLAS, wave align, SM-weighted EPLB)
+#   --build-arg ENABLE_SM80_KERNELS=1|0         (Module 5: 8 SM80 CUDA modules, TBO, TP-local greedy argmax, SM-weighted EPLB)
+#   --build-arg ENABLE_KV_OFFLOAD_DSV41=1|0     (Module 3: Native CPU RAM KV offloading for DeepSeek-V4.1 CircularBufferSpec)
 #   --build-arg ENABLE_PM_EXCLUSIVE=1|0         (Priority-exclusive interactive lane scheduler patch + pm_proxy.py)
 #   --build-arg CLEAN_BASE=1|0                  (Strip unused third-party hooks & AGPL leftovers if present)
 ARG BASE_IMAGE=vllm/vllm-openai:latest
@@ -15,6 +16,7 @@ ARG ENABLE_ENGRAM_NVME=1
 ARG ENABLE_PCIE_AR=1
 ARG ENABLE_ADAPTIVE_VERIFY_SM80=1
 ARG ENABLE_SM80_KERNELS=1
+ARG ENABLE_KV_OFFLOAD_DSV41=1
 ARG ENABLE_PM_EXCLUSIVE=1
 ARG CLEAN_BASE=1
 
@@ -63,18 +65,64 @@ RUN if [ "$ENABLE_ADAPTIVE_VERIFY_SM80" = "1" ]; then \
         /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py; \
     fi && rm -f /tmp/patch_adaptive_verify_sm80.py
 
-# Module 5: SM80 Custom Compute Kernels (MXFP8 prefill cuBLAS, wave align, SM-weighted EPLB)
+# Module 3: Native CPU RAM KV Offloading for DeepSeek-V4.1 (CircularBufferSpec + replicated MLA)
+COPY patches/patch_offload_dsv41.py /tmp/patch_offload_dsv41.py
+RUN if [ "$ENABLE_KV_OFFLOAD_DSV41" = "1" ]; then \
+      python3 /tmp/patch_offload_dsv41.py && \
+      python3 -m py_compile \
+        /usr/local/lib/python3.12/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py; \
+    fi && rm -f /tmp/patch_offload_dsv41.py
+
+# Module 5: SM80 Custom Compute Kernels (8 .cu + sm80_common.cuh: MXFP8 prefill/decode,
+# wo_a, mHC, MQA paged+TC, MLA prefill+decode, KV dequant, MXFP4 MoE large+small-M,
+# Router+TopK+Align, Layer-20 prefill pruning, TP-local greedy argmax, SM-weighted EPLB)
 COPY extensions/sm80_kernels/ /opt/sm80-kernels/
 COPY patches/patch_sm80_kernels.py /tmp/patch_sm80_kernels.py
+COPY patches/patch_prefill_tbo.py /tmp/patch_prefill_tbo.py
+COPY patches/patch_prefill_layer20.py /tmp/patch_prefill_layer20.py
+COPY patches/patch_v2_greedy_argmax.py /tmp/patch_v2_greedy_argmax.py
+COPY patches/patch_moe_epilogue.py /tmp/patch_moe_epilogue.py
 RUN if [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
-      make -C /opt/sm80-kernels && \
+      make -j"$(nproc)" -C /opt/sm80-kernels && \
       python3 /tmp/patch_sm80_kernels.py && \
+      if [ "$ENABLE_PCIE_AR" = "1" ]; then python3 /tmp/patch_prefill_tbo.py; fi && \
+      python3 /tmp/patch_prefill_layer20.py && \
+      python3 /tmp/patch_v2_greedy_argmax.py && \
       python3 -m py_compile \
         /usr/local/lib/python3.12/dist-packages/vllm/model_executor/kernels/linear/mxfp8/marlin.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/ops/mqa_logits_triton.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/amd/rocm.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/attention.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/dsv41_wo_a.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/common/ops/cache_utils.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/sparse_attn_indexer.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/kernels/mhc/dsv41_mhc_fused.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/nvidia/model.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/runner/moe_runner.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/model_runner.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/sample/hdlab_tp_greedy.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py \
         /usr/local/lib/python3.12/dist-packages/vllm/distributed/eplb/policy/default.py; \
     else \
       rm -rf /opt/sm80-kernels; \
-    fi && rm -f /tmp/patch_sm80_kernels.py
+    fi && \
+    if [ "$ENABLE_PCIE_AR" = "1" ]; then \
+      python3 /tmp/patch_moe_epilogue.py && \
+      python3 -m py_compile \
+        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/runner/moe_runner.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py; \
+    fi && \
+    rm -f /tmp/patch_sm80_kernels.py /tmp/patch_prefill_tbo.py /tmp/patch_prefill_layer20.py /tmp/patch_v2_greedy_argmax.py /tmp/patch_moe_epilogue.py
+
+# Record compiled module capabilities for runtime scripts
+RUN printf 'HDLAB_CAP_SM80_PATCHES=%s\nHDLAB_CAP_ENGRAM=%s\nHDLAB_CAP_PCIE_AR=%s\nHDLAB_CAP_ADAPTIVE_VERIFY=%s\nHDLAB_CAP_SM80_KERNELS=%s\nHDLAB_CAP_KV_OFFLOAD=%s\n' \
+      "$ENABLE_SM80_PATCHES" "$ENABLE_ENGRAM_NVME" "$ENABLE_PCIE_AR" \
+      "$ENABLE_ADAPTIVE_VERIFY_SM80" "$ENABLE_SM80_KERNELS" "$ENABLE_KV_OFFLOAD_DSV41" \
+      > /opt/hdlab-capabilities.env
 
 # Priority-Exclusive scheduler lane & dual-model proxy (feat/priority-exclusive branch)
 COPY patches/pm-exclusive.patch /tmp/pm-exclusive.patch

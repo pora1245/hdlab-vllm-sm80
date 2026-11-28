@@ -70,6 +70,7 @@ patch(A, [
         w3 = w.view(G, R, D).to(torch.bfloat16)
         fp8 = _w.recover_fp8(w3)
         if not fp8:
+            self._dsv41_wo_a_fp8 = False
             print(f"dsv41 wo_a free: NOT exact, keeping bf16 ({self.prefix})", flush=True)
             return
         scratch = _DSV41_WO_A_SCRATCH.get(w.device)
@@ -77,6 +78,7 @@ patch(A, [
             scratch = torch.empty(G * R * D, dtype=torch.bfloat16, device=w.device)
             _DSV41_WO_A_SCRATCH[w.device] = scratch
         if not torch.equal(_w.dequant(fp8[0], fp8[1], scratch, G, R, D), w3):
+            self._dsv41_wo_a_fp8 = False
             print(f"dsv41 wo_a free: dequant mismatch, keeping bf16 ({self.prefix})", flush=True)
             return
         self._dsv41_wo_a_fp8 = fp8

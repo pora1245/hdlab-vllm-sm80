@@ -14,11 +14,11 @@ import sys
 
 sp = sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
-shutil.copy(os.path.join(here, "dsv41_mhc_fused.py"), f"{sp}/vllm/model_executor/kernels/mhc/dsv41_mhc_fused.py")
 p = f"{sp}/vllm/models/deepseek_v4_1/nvidia/model.py"
 s = open(p).read()
 if "_dsv41_mhc_mode" in s:
     print("already patched"); sys.exit(0)
+shutil.copy(os.path.join(here, "dsv41_mhc_fused.py"), f"{sp}/vllm/model_executor/kernels/mhc/dsv41_mhc_fused.py")
 
 
 def rep(old, new, count=1):

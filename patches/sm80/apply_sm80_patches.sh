@@ -10,7 +10,12 @@ echo "Applying SM80 patches from $DIR onto $SP"
 
 # 1. Sparse MLA decode Split-K + SM80 attention/ROCm compatibility
 if ! grep -q "_decode_e8m0_scales_bf16_triton" "$SP/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py" 2>/dev/null; then
-  (cd "$SP" && (patch -p1 -N < "$DIR/deepinfer_sm80_attn.patch" || true))
+  (cd "$SP" && patch -p1 -N < "$DIR/deepinfer_sm80_attn.patch") || {
+    grep -q "_decode_e8m0_scales_bf16_triton" "$SP/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py" || {
+      echo "ERROR: deepinfer_sm80_attn.patch failed to apply" >&2
+      exit 1
+    }
+  }
   rm -f "$SP/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py.rej" \
         "$SP/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py.orig"
 fi

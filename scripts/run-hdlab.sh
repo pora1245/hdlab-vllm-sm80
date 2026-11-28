@@ -18,7 +18,7 @@
 #   MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=nvme HDLAB_PCIE_AR_IMPL=off ./scripts/run-hdlab.sh
 set -euo pipefail
 
-IMAGE=${IMAGE:-hdlab:v2}
+IMAGE=${IMAGE:-hdlab:v7}
 NAME=${NAME:-hdlab-serve}
 MODEL_DIR=${MODEL_DIR:-}
 MODEL_CONTAINER_DIR=/models/model
@@ -45,12 +45,18 @@ ENGRAM_QD=${HDLAB_ENGRAM_QD:-256}
 
 # Module 2: PCIe AllReduce ("auto" detects NVLink -> off, 2+2 PXB -> ce-int8-hier, else ce-int8)
 PCIE_AR_IMPL=${HDLAB_PCIE_AR_IMPL:-auto}
-PCIE_AR_MIN_ROWS=${HDLAB_PCIE_AR_MIN_ROWS:-48}
+PCIE_AR_MIN_ROWS=${HDLAB_PCIE_AR_MIN_ROWS:-24}
 PCIE_AR_MAX_ROWS=${HDLAB_PCIE_AR_MAX_ROWS:-}
 
 # Module 3: CPU RAM KV Cache Offloading (0 | auto | <GiB>)
-KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-0}
+KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-16}
 KV_OFFLOADING_BACKEND=${HDLAB_KV_OFFLOADING_BACKEND:-native}
+
+# Asymmetric-SM EPLB weighting (auto | on | off)
+#   auto: enable HDLAB_SM_WEIGHTED_EPLB=1 without forcing --enable-eplb (safe for models without SupportsEplb)
+#   on:   enable HDLAB_SM_WEIGHTED_EPLB=1 AND pass --enable-eplb with torch_gloo communicator (PCIe-safe)
+#   off:  disable SM-weighted EPLB
+SM_EPLB=${HDLAB_SM_EPLB:-auto}
 
 # Optional NUMA / CPU affinity
 CPUSET_CPUS=${CPUSET_CPUS:-}
@@ -80,8 +86,8 @@ for line in out.splitlines():
     parts = line.split()
     if not parts:
         continue
-    if parts[0].startswith("GPU") and not header_cols and all(p.startswith("GPU") for p in parts[:2]):
-        header_cols = [p for p in parts if p.startswith("GPU")]
+    if parts[0].startswith("GPU") and not header_cols and all(re.fullmatch(r"GPU\d+", p) for p in parts[:2]):
+        header_cols = [p for p in parts if re.fullmatch(r"GPU\d+", p)]
         continue
     m = re.match(r"^GPU(\d+)$", parts[0])
     if m and header_cols:
@@ -105,13 +111,17 @@ if any(v.startswith("NV") for _, _, v in pairs):
     print("off")
     sys.exit(0)
 
-# Dual-PEX 2+2 topology: exactly 2 PIX/PXB intra-switch pairs and 4 cross-switch (NODE/SYS/PHB) pairs
+# Dual-PEX 2+2 topology: fast PIX/PXB pairs must match pcie.cu fixed (0,1) and (2,3) grouping
 if len(gpus) == 4:
     fast = [p for p in pairs if p[2] in ("PIX", "PXB")]
     slow = [p for p in pairs if p[2] in ("PHB", "NODE", "SYS")]
     if len(fast) == 2 and len(slow) == 4:
-        # Check the 2 fast pairs are disjoint (2+2 dual-switch layout)
-        if len({fast[0][0], fast[0][1], fast[1][0], fast[1][1]}) == 4:
+        fast_pairs = {(min(p[0], p[1]), max(p[0], p[1])) for p in fast}
+        expected = {
+            (min(gpus[0], gpus[1]), max(gpus[0], gpus[1])),
+            (min(gpus[2], gpus[3]), max(gpus[2], gpus[3])),
+        }
+        if fast_pairs == expected:
             print("ce-int8-hier")
             sys.exit(0)
 
@@ -128,6 +138,44 @@ case $ADAPTIVE_VERIFICATION in
   true|false) ;;
   *) die "HDLAB_ADAPTIVE_VERIFICATION must be true or false" ;;
 esac
+case $SM_EPLB in
+  auto|on|off) ;;
+  *) die "HDLAB_SM_EPLB must be one of: auto, on, off" ;;
+esac
+
+# Probe compiled image capabilities (/opt/hdlab-capabilities.env) unless caller explicitly sets HDLAB_CAP_*
+if [[ -z ${HDLAB_CAP_KV_OFFLOAD+x} && -z ${HDLAB_CAP_PCIE_AR+x} && -z ${HDLAB_CAP_ENGRAM+x} && -z ${HDLAB_CAP_ADAPTIVE_VERIFY+x} ]]; then
+  if command -v docker >/dev/null 2>&1 && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    _caps=$(docker run --rm --entrypoint cat "$IMAGE" /opt/hdlab-capabilities.env 2>/dev/null || true)
+    while IFS='=' read -r _k _v; do
+      case $_k in
+        HDLAB_CAP_*) printf -v "$_k" '%s' "$_v" ;;
+      esac
+    done <<< "$_caps"
+  fi
+fi
+HDLAB_CAP_ENGRAM=${HDLAB_CAP_ENGRAM:-1}
+HDLAB_CAP_PCIE_AR=${HDLAB_CAP_PCIE_AR:-1}
+HDLAB_CAP_ADAPTIVE_VERIFY=${HDLAB_CAP_ADAPTIVE_VERIFY:-1}
+HDLAB_CAP_KV_OFFLOAD=${HDLAB_CAP_KV_OFFLOAD:-1}
+
+if [[ $HDLAB_CAP_KV_OFFLOAD == 0 ]]; then
+  if [[ $KV_OFFLOADING_SIZE != 0 && $KV_OFFLOADING_SIZE != auto ]]; then
+    echo "run-hdlab: WARN: $IMAGE built with ENABLE_KV_OFFLOAD_DSV41=0; forcing KV_OFFLOADING_SIZE=0" >&2
+  fi
+  KV_OFFLOADING_SIZE=0
+fi
+if [[ $HDLAB_CAP_ADAPTIVE_VERIFY == 0 ]]; then
+  ADAPTIVE_VERIFICATION=false
+fi
+if [[ $HDLAB_CAP_PCIE_AR == 0 ]]; then
+  PCIE_AR_IMPL=off
+fi
+
+IFS=',' read -ra _GPU_ARR <<< "$GPU_DEVICES"
+TP_SIZE=${TP_SIZE:-${#_GPU_ARR[@]}}
+(( TP_SIZE >= 1 )) || die "GPU_DEVICES must list at least one GPU"
+
 if [[ $PCIE_AR_IMPL == auto ]]; then
   PCIE_AR_IMPL=$(detect_pcie_ar_impl "$GPU_DEVICES")
 fi
@@ -181,20 +229,30 @@ ENVS=(
   -e CUDA_MODULE_LOADING="${CUDA_MODULE_LOADING:-LAZY}"
   -e PYTHONUNBUFFERED=1
   -e TMPDIR=/root/.cache/tmp
-  # SM80+ Sparse MLA Split-K, Fused mHC, and Long-Context VRAM headroom
+  -e TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/root/.cache/triton}"
+  # SM80+ Sparse MLA Split-K, Fused mHC, v7 SM80 Kernels, and Long-Context VRAM headroom
   -e VLLM_DSV41_DECODE_SPLITK="${VLLM_DSV41_DECODE_SPLITK:-1}"
-  -e DSV41_MHC_FUSED_MAX="${DSV41_MHC_FUSED_MAX:-256}"
+  -e DSV41_MHC_FUSED_MAX="${DSV41_MHC_FUSED_MAX:-8192}"
   -e DSV41_PREFILL_CHUNK_REQS="${DSV41_PREFILL_CHUNK_REQS:-1}"
   -e DSV41_INDEXER_BUF_MULT="${DSV41_INDEXER_BUF_MULT:-6}"
   -e VLLM_MARLIN_USE_ATOMIC_ADD="${VLLM_MARLIN_USE_ATOMIC_ADD:-1}"
-  # Module 1: 5-Mode Engram Offloading
-  -e VLLM_DSV41_ENGRAM_MODE="$ENGRAM_MODE"
-  -e VLLM_DSV41_ENGRAM_NVME_SCALE_RAM="${HDLAB_ENGRAM_SCALE_RAM:-1}"
-  -e VLLM_DSV41_ENGRAM_NVME_CACHE_MB="$ENGRAM_CACHE_MB"
-  -e VLLM_DSV41_ENGRAM_NVME_INTERLEAVE="$ENGRAM_INTERLEAVE"
-  -e VLLM_DSV41_ENGRAM_RAM_HOST_GATHER="$ENGRAM_RAM_HOST_GATHER"
-  -e VLLM_DSV41_ENGRAM_NVME_QD="$ENGRAM_QD"
+  -e HDLAB_MHC_FN_BF16_CACHE="${HDLAB_MHC_FN_BF16_CACHE:-1}"
+  -e HDLAB_MOE_Q8_EPILOGUE_FUSE="${HDLAB_MOE_Q8_EPILOGUE_FUSE:-1}"
+  -e HDLAB_PCIE_CE_FANOUT="${HDLAB_PCIE_CE_FANOUT:-0}"
+  -e HDLAB_SM_WEIGHTED_EPLB="${HDLAB_SM_WEIGHTED_EPLB:-$([[ $SM_EPLB == off ]] && echo 0 || echo 1)}"
 )
+
+# Module 1: 5-Mode Engram Offloading (skip cleanly when image built with ENABLE_ENGRAM_NVME=0)
+if [[ $HDLAB_CAP_ENGRAM != 0 ]]; then
+  ENVS+=(
+    -e VLLM_DSV41_ENGRAM_MODE="$ENGRAM_MODE"
+    -e VLLM_DSV41_ENGRAM_NVME_SCALE_RAM="${HDLAB_ENGRAM_SCALE_RAM:-1}"
+    -e VLLM_DSV41_ENGRAM_NVME_CACHE_MB="$ENGRAM_CACHE_MB"
+    -e VLLM_DSV41_ENGRAM_NVME_INTERLEAVE="$ENGRAM_INTERLEAVE"
+    -e VLLM_DSV41_ENGRAM_RAM_HOST_GATHER="$ENGRAM_RAM_HOST_GATHER"
+    -e VLLM_DSV41_ENGRAM_NVME_QD="$ENGRAM_QD"
+  )
+fi
 
 # Module 2: PCIe Collectives (skip cleanly on NVLink SXM when HDLAB_PCIE_AR_IMPL=off)
 if [[ $PCIE_AR_IMPL != off && $PCIE_AR_IMPL != none && -n $PCIE_AR_IMPL ]]; then
@@ -215,7 +273,7 @@ ARGS=(
   --trust-remote-code
   --disable-custom-all-reduce
   --dtype=bfloat16
-  --tensor-parallel-size=4
+  --tensor-parallel-size="$TP_SIZE"
   --enable-expert-parallel
   --decode-context-parallel-size=1
   --pipeline-parallel-size=1
@@ -242,6 +300,11 @@ if [[ $KV_OFFLOADING_SIZE != 0 ]]; then
   ARGS+=(--kv-offloading-size="$KV_OFFLOADING_SIZE" --kv-offloading-backend="$KV_OFFLOADING_BACKEND")
 fi
 
+# Explicit SM-weighted EPLB flag (only pass --enable-eplb when user opts in on a SupportsEplb model)
+if [[ $SM_EPLB == on ]]; then
+  ARGS+=(--enable-eplb '--eplb-config={"num_redundant_experts":0,"window_size":500,"step_interval":1000,"use_async":true,"communicator":"torch_gloo"}')
+fi
+
 # Module 5 (optional): Interactive Priority-Exclusive Lane (feat/priority-exclusive branch)
 PRIORITY_EXCLUSIVE=${HDLAB_PRIORITY_EXCLUSIVE:-0}
 PRIORITY_MAX=${HDLAB_PRIORITY_MAX:--10}
@@ -258,7 +321,7 @@ if [[ $PRIORITY_EXCLUSIVE == 1 ]]; then
 fi
 
 EXTRA_DOCKER=()
-if [[ $ENGRAM_MODE != ram ]]; then
+if [[ $HDLAB_CAP_ENGRAM != 0 && $ENGRAM_MODE != ram ]]; then
   EXTRA_DOCKER+=(--security-opt seccomp=unconfined)
 fi
 [[ -n $CPUSET_CPUS ]] && EXTRA_DOCKER+=(--cpuset-cpus "$CPUSET_CPUS")
@@ -266,8 +329,8 @@ fi
 [[ -n $MEM_LIMIT ]] && EXTRA_DOCKER+=(--memory "$MEM_LIMIT" --memory-swap "$MEM_LIMIT")
 
 RUN=(
-  docker run -d --name "$NAME"
-  "${EXTRA_DOCKER[@]}"
+  docker run -d --init --name "$NAME"
+  ${EXTRA_DOCKER[@]+"${EXTRA_DOCKER[@]}"}
   --gpus "\"device=$GPU_DEVICES\""
   --network host --ipc host
   --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576
