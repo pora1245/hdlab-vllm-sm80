@@ -5,6 +5,7 @@
 #   --build-arg ENABLE_PCIE_AR=1|0              (Module 2: PCIe ce-int8 / Dual-PEX ce-int8-hier; set 0 on NVLink SXM)
 #   --build-arg ENABLE_ADAPTIVE_VERIFY_SM80=1|0 (Module 4: DSpark adaptive verification on SM80 CUDA)
 #   --build-arg ENABLE_SM80_KERNELS=1|0         (Module 5: SM80 MXFP8 prefill cuBLAS, wave align, SM-weighted EPLB)
+#   --build-arg ENABLE_PM_EXCLUSIVE=1|0         (Priority-exclusive interactive lane scheduler patch + pm_proxy.py)
 #   --build-arg CLEAN_BASE=1|0                  (Strip unused third-party hooks & AGPL leftovers if present)
 ARG BASE_IMAGE=vllm/vllm-openai:latest
 FROM ${BASE_IMAGE}
@@ -14,6 +15,7 @@ ARG ENABLE_ENGRAM_NVME=1
 ARG ENABLE_PCIE_AR=1
 ARG ENABLE_ADAPTIVE_VERIFY_SM80=1
 ARG ENABLE_SM80_KERNELS=1
+ARG ENABLE_PM_EXCLUSIVE=1
 ARG CLEAN_BASE=1
 
 # Optional: clean unused third-party hooks / AGPL artifacts from base image
@@ -73,6 +75,21 @@ RUN if [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
     else \
       rm -rf /opt/sm80-kernels; \
     fi && rm -f /tmp/patch_sm80_kernels.py
+
+# Priority-Exclusive scheduler lane & dual-model proxy (feat/priority-exclusive branch)
+COPY patches/pm-exclusive.patch /tmp/pm-exclusive.patch
+COPY patches/patch_scheduler_pm_offload.py /tmp/patch_scheduler_pm_offload.py
+COPY tools/pm_proxy.py /opt/hdlab/tools/pm_proxy.py
+RUN if [ "$ENABLE_PM_EXCLUSIVE" = "1" ]; then \
+      command -v patch >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends patch && rm -rf /var/lib/apt/lists/*) && \
+      (cd /usr/local/lib/python3.12/dist-packages && patch -p1 -N < /tmp/pm-exclusive.patch) && \
+      python3 /tmp/patch_scheduler_pm_offload.py && \
+      python3 -m py_compile \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py \
+        /opt/hdlab/tools/pm_proxy.py; \
+    else \
+      rm -f /opt/hdlab/tools/pm_proxy.py; \
+    fi && rm -f /tmp/pm-exclusive.patch /tmp/patch_scheduler_pm_offload.py
 
 # Page-cache eviction helper
 COPY tools/drop-model-pagecache.c /tmp/drop-model-pagecache.c
