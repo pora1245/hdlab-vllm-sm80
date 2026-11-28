@@ -11,6 +11,14 @@ using Gen = unsigned long long;
 using namespace pcie;
 constexpr int block_scale = 128;
 constexpr int max_blocks = max_elements / block_scale;
+constexpr int q8_blk = 32;
+constexpr int q8_large_rows = 1536;
+constexpr int q8_large_elems = q8_large_rows * hidden;
+constexpr int q8_large_shard_elems = q8_large_elems / ranks;
+constexpr int q8_large_shard_blocks = q8_large_shard_elems / q8_blk;
+constexpr int q8_large_shard_bytes = q8_large_shard_elems + q8_large_shard_blocks * 4;  // 2,211,840 B (256B aligned)
+constexpr int max_q8_call_rows = 4096;
+constexpr int max_q8_call_elems = max_q8_call_rows * hidden;
 
 struct alignas(128) Flag {
     Gen value;
@@ -25,6 +33,7 @@ struct Workspace {
     float other_pair[max_elements];
     unsigned char quantized[max_elements];
     float scales[max_blocks];
+    alignas(128) unsigned char q8_large[12 * q8_large_shard_bytes];  // ~26.5 MiB for up to 1536 rows/shot
     alignas(128) Gen v2_generation;
     Flag v2_scattered[ranks];
     Flag v2_gathered[ranks];
@@ -261,7 +270,6 @@ extern "C" int pcie_granular(const void* src, void* dst, int count, int granular
 
 
 // --- Block-32 8-bit compressed CE All-Reduce (impl=6: INT8, impl=7: FP8 E4M3) ---
-constexpr int q8_blk = 32;
 constexpr int q8_max_shard_elems = max_elements / ranks;                  // 256 * 1280 = 327,680
 constexpr int q8_max_shard_blocks = q8_max_shard_elems / q8_blk;          // 10,240
 constexpr int q8_max_shard_bytes = q8_max_shard_elems + q8_max_shard_blocks * 4;  // 368,640 (256B aligned)
@@ -270,6 +278,10 @@ static_assert(q8_max_shard_bytes * 12 <= sizeof(BF) * ranks * max_elements,
 
 __host__ __device__ inline unsigned char* q8_slot_ptr(Workspace* ws, int slot_idx) {
     return reinterpret_cast<unsigned char*>(ws->received) + static_cast<size_t>(slot_idx) * q8_max_shard_bytes;
+}
+
+__host__ __device__ inline unsigned char* q8_large_slot_ptr(Workspace* ws, int slot_idx) {
+    return ws->q8_large + static_cast<size_t>(slot_idx) * q8_large_shard_bytes;
 }
 
 __device__ inline float warp_max_abs(float v) {
@@ -322,7 +334,7 @@ __global__ void q8_pack_remote_shards(Workspace* self, const BF* __restrict__ in
     const float scale = (maxabs > 0.0f) ? (maxabs * (1.0f / qmax)) : 1.0f;
     const float inv_scale = (maxabs > 0.0f) ? (qmax / maxabs) : 0.0f;
 
-    unsigned char* base = q8_slot_ptr(self, peer);  // q_send[peer]
+    unsigned char* base = q8_large_slot_ptr(self, peer);  // q_send[peer]
     base[blk * q8_blk + lane] = q8_quantize<use_fp8>(val, inv_scale);
     if (lane == 0) {
         reinterpret_cast<float*>(base + piece)[blk] = scale;
@@ -346,7 +358,7 @@ __global__ void q8_reduce_and_pack(Workspace* self, const BF* __restrict__ input
         if (p == rank) {
             v[p] = __bfloat162float(input[global_idx]);
         } else {
-            const unsigned char* base = q8_slot_ptr(self, 4 + p);  // q_recv[p]
+            const unsigned char* base = q8_large_slot_ptr(self, 4 + p);  // q_recv[p]
             float sc = 0.0f;
             if (lane == 0) sc = reinterpret_cast<const float*>(base + piece)[blk];
             sc = __shfl_sync(0xffffffffu, sc, 0);
@@ -361,7 +373,7 @@ __global__ void q8_reduce_and_pack(Workspace* self, const BF* __restrict__ input
     const float inv_scale = (maxabs > 0.0f) ? (qmax / maxabs) : 0.0f;
 
     unsigned char q = q8_quantize<use_fp8>(sum, inv_scale);
-    unsigned char* gbase = q8_slot_ptr(self, 8 + rank);  // q_gather[rank]
+    unsigned char* gbase = q8_large_slot_ptr(self, 8 + rank);  // q_gather[rank]
     gbase[local_idx] = q;
     if (lane == 0) {
         reinterpret_cast<float*>(gbase + piece)[blk] = scale;
@@ -383,7 +395,7 @@ __global__ void q8_unpack_remote_shards(Workspace* self, BF* __restrict__ output
     const int blk = warp_global % nblocks;
     const int peer = (rank + step) % ranks;
 
-    const unsigned char* gbase = q8_slot_ptr(self, 8 + peer);  // q_gather[peer]
+    const unsigned char* gbase = q8_large_slot_ptr(self, 8 + peer);  // q_gather[peer]
     float sc = 0.0f;
     if (lane == 0) sc = reinterpret_cast<const float*>(gbase + piece)[blk];
     sc = __shfl_sync(0xffffffffu, sc, 0);
@@ -415,7 +427,7 @@ static int pcie_reduce_ce_q8(Peers peers, Workspace* self, const int* devices,
     // 2. Scatter compressed shards via hardware DMA CE
     for (int step = 1; step < ranks; ++step) {
         const int peer = (rank + step) % ranks;
-        CHECK(ship(q8_slot_ptr(self, peer), me, q8_slot_ptr(peers.ptr[peer], 4 + rank),
+        CHECK(ship(q8_large_slot_ptr(self, peer), me, q8_large_slot_ptr(peers.ptr[peer], 4 + rank),
                    devices[peer], shard_bytes, root, true, false));
     }
     signal<<<1, ranks, 0, root>>>(peers, rank, scatter_slot, others);
@@ -429,7 +441,7 @@ static int pcie_reduce_ce_q8(Peers peers, Workspace* self, const int* devices,
     // 4. Gather compressed reduced shards via hardware DMA CE
     for (int step = 1; step < ranks; ++step) {
         const int peer = (rank + step) % ranks;
-        CHECK(ship(q8_slot_ptr(self, 8 + rank), me, q8_slot_ptr(peers.ptr[peer], 8 + rank),
+        CHECK(ship(q8_large_slot_ptr(self, 8 + rank), me, q8_large_slot_ptr(peers.ptr[peer], 8 + rank),
                    devices[peer], shard_bytes, root, true, false));
     }
     signal<<<1, ranks, 0, root>>>(peers, rank, gather_slot, others);
@@ -551,7 +563,8 @@ static int pcie_reduce_ce_q8_hier(Peers peers, Workspace* self, const int* devic
 extern "C" int pcie_reduce(void* const* pointers, const int* devices, int rank, int impl, int count,
                             const BF* input, BF* output, cudaStream_t root, cudaStream_t aux,
                             cudaEvent_t fork, cudaEvent_t join) {
-    if (rank < 0 || rank >= ranks || impl < 0 || impl > 8 || count <= 0 || count > max_elements ||
+    const int max_allowed = (impl == 6 || impl == 7) ? max_q8_call_elems : max_elements;
+    if (rank < 0 || rank >= ranks || impl < 0 || impl > 8 || count <= 0 || count > max_allowed ||
         count % hidden || reinterpret_cast<uintptr_t>(input) % 16 ||
         reinterpret_cast<uintptr_t>(output) % 16) return cudaErrorInvalidValue;
     Peers peers{};
@@ -561,14 +574,25 @@ extern "C" int pcie_reduce(void* const* pointers, const int* devices, int rank, 
     constexpr int all = (1 << ranks) - 1;
     const int others = all ^ (1 << rank);
     const int grid = (count + 255) / 256;
+
+    if (impl == 6 || impl == 7) {
+        // Support up to max_q8_call_rows (4096) in 1-3 large shots of up to 1536 rows each
+        for (int off = 0; off < count; off += q8_large_elems) {
+            const int chunk = std::min(q8_large_elems, count - off);
+            begin<<<1, 1, 0, root>>>(self);
+            CHECK(cudaGetLastError());
+            int rc = (impl == 6)
+                ? pcie_reduce_ce_q8<false>(peers, self, devices, rank, chunk, input + off, output + off, root)
+                : pcie_reduce_ce_q8<true>(peers, self, devices, rank, chunk, input + off, output + off, root);
+            if (rc != cudaSuccess) return rc;
+        }
+        return cudaSuccess;
+    }
+
     begin<<<1, 1, 0, root>>>(self);
     CHECK(cudaGetLastError());
 
-    if (impl == 6) {
-        return pcie_reduce_ce_q8<false>(peers, self, devices, rank, count, input, output, root);
-    } else if (impl == 7) {
-        return pcie_reduce_ce_q8<true>(peers, self, devices, rank, count, input, output, root);
-    } else if (impl == 8) {
+    if (impl == 8) {
         return pcie_reduce_ce_q8_hier(peers, self, devices, rank, count, input, output, root);
     } else if (impl == 0) {
         const int near = rank ^ 1;

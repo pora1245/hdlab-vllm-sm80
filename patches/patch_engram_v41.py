@@ -663,7 +663,7 @@ new4 = '''    def __init__(
         self._ram_host_max_tokens = int(
             _os.environ.get("VLLM_DSV41_ENGRAM_RAM_HOST_MAX_TOKENS", "512")
         )
-        self._max_staging_tokens = max(512, min(int(max_tokens), 2048))
+        self._max_staging_tokens = max(512, int(max_tokens))
         self._ids_i32_host: torch.Tensor | None = None
         self._packed_host: torch.Tensor | None = None
         self._packed_gpu: torch.Tensor | None = None

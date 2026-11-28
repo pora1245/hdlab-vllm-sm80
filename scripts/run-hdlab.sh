@@ -3,21 +3,22 @@
 #
 # Pick only the modules matching your hardware:
 #   Module 1 (Engram):    HDLAB_ENGRAM_MODE=ram|hybrid|balanced|nvme-cache|nvme
-#   Module 2 (PCIe AR):   HDLAB_PCIE_AR_IMPL=off|ce-int8|ce-int8-hier
+#   Module 2 (PCIe AR):   HDLAB_PCIE_AR_IMPL=auto|off|ce-int8|ce-int8-hier
 #   Module 3 (CPU KV):    HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>
+#   Module 4 (Adaptive):  HDLAB_ADAPTIVE_VERIFICATION=true|false
 #
 # Examples:
-#   # Single-PEX / Root-Complex PCIe server (hybrid Engram + flat ce-int8):
-#   MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=hybrid HDLAB_PCIE_AR_IMPL=ce-int8 ./scripts/run-hdlab.sh
+#   # Auto-detect PCIe/NVLink topology + hybrid Engram + adaptive verification:
+#   MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=hybrid HDLAB_PCIE_AR_IMPL=auto ./scripts/run-hdlab.sh
 #
-#   # Dual-PEX (PXB) PCIe server (2-stage hierarchical ce-int8-hier):
+#   # Dual-PEX (PXB) PCIe server (explicit 2-stage hierarchical ce-int8-hier):
 #   MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=hybrid HDLAB_PCIE_AR_IMPL=ce-int8-hier ./scripts/run-hdlab.sh
 #
 #   # NVLink SXM server with 64 GB RAM (disable PCIe AR, pure NVMe Engram):
 #   MODEL_DIR=/path/to/model HDLAB_ENGRAM_MODE=nvme HDLAB_PCIE_AR_IMPL=off ./scripts/run-hdlab.sh
 set -euo pipefail
 
-IMAGE=${IMAGE:-hdlab:public-main}
+IMAGE=${IMAGE:-hdlab:v2}
 NAME=${NAME:-hdlab-serve}
 MODEL_DIR=${MODEL_DIR:-}
 MODEL_CONTAINER_DIR=/models/model
@@ -31,8 +32,9 @@ GPU_DEVICES=${GPU_DEVICES:-0,1,2,3}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-32}
 MAX_NUM_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS:-3072}
-KV_CACHE_MEMORY=${KV_CACHE_MEMORY:-1800000000}
+KV_CACHE_MEMORY=${KV_CACHE_MEMORY:-1200000000}
 SPEC_TOKENS=${SPEC_TOKENS:-5}
+ADAPTIVE_VERIFICATION=${HDLAB_ADAPTIVE_VERIFICATION:-true}
 
 # Module 1: 5-Mode Engram Offloading
 ENGRAM_MODE=${HDLAB_ENGRAM_MODE:-hybrid}
@@ -41,10 +43,10 @@ ENGRAM_INTERLEAVE=${HDLAB_ENGRAM_INTERLEAVE:-auto}
 ENGRAM_RAM_HOST_GATHER=${HDLAB_ENGRAM_RAM_HOST_GATHER:-1}
 ENGRAM_QD=${HDLAB_ENGRAM_QD:-256}
 
-# Module 2: PCIe AllReduce (set "off" on NVLink SXM systems)
-PCIE_AR_IMPL=${HDLAB_PCIE_AR_IMPL:-ce-int8}
+# Module 2: PCIe AllReduce ("auto" detects NVLink -> off, 2+2 PXB -> ce-int8-hier, else ce-int8)
+PCIE_AR_IMPL=${HDLAB_PCIE_AR_IMPL:-auto}
 PCIE_AR_MIN_ROWS=${HDLAB_PCIE_AR_MIN_ROWS:-48}
-PCIE_AR_MAX_ROWS=${HDLAB_PCIE_AR_MAX_ROWS:-256}
+PCIE_AR_MAX_ROWS=${HDLAB_PCIE_AR_MAX_ROWS:-}
 
 # Module 3: CPU RAM KV Cache Offloading (0 | auto | <GiB>)
 KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-0}
@@ -57,15 +59,89 @@ MEM_LIMIT=${MEM_LIMIT:-}
 
 die() { echo "run-hdlab: $*" >&2; exit 1; }
 
+detect_pcie_ar_impl() {
+  local gpus="$1"
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "ce-int8"
+    return
+  fi
+  python3 - "$gpus" <<'PY' 2>/dev/null || echo "ce-int8"
+import re, subprocess, sys
+gpus = [int(x) for x in sys.argv[1].split(",") if x.strip().isdigit()]
+if len(gpus) < 2:
+    print("off")
+    sys.exit(0)
+out = subprocess.check_output(["nvidia-smi", "topo", "-m"], text=True, stderr=subprocess.DEVNULL)
+# Strip ANSI escape codes
+out = re.sub(r"\x1b\[[0-9;]*m", "", out)
+rows = {}
+header_cols = []
+for line in out.splitlines():
+    parts = line.split()
+    if not parts:
+        continue
+    if parts[0].startswith("GPU") and not header_cols and all(p.startswith("GPU") for p in parts[:2]):
+        header_cols = [p for p in parts if p.startswith("GPU")]
+        continue
+    m = re.match(r"^GPU(\d+)$", parts[0])
+    if m and header_cols:
+        idx = int(m.group(1))
+        vals = parts[1 : 1 + len(header_cols)]
+        rows[idx] = {int(h[3:]): v for h, v in zip(header_cols, vals)}
+
+pairs = []
+for i in range(len(gpus)):
+    for j in range(i + 1, len(gpus)):
+        v = rows.get(gpus[i], {}).get(gpus[j], "")
+        if v:
+            pairs.append((gpus[i], gpus[j], v))
+
+if not pairs:
+    print("ce-int8")
+    sys.exit(0)
+
+# Any NVLink interconnect among selected GPUs -> disable PCIe custom AR (use NCCL)
+if any(v.startswith("NV") for _, _, v in pairs):
+    print("off")
+    sys.exit(0)
+
+# Dual-PEX 2+2 topology: exactly 2 PIX/PXB intra-switch pairs and 4 cross-switch (NODE/SYS/PHB) pairs
+if len(gpus) == 4:
+    fast = [p for p in pairs if p[2] in ("PIX", "PXB")]
+    slow = [p for p in pairs if p[2] in ("PHB", "NODE", "SYS")]
+    if len(fast) == 2 and len(slow) == 4:
+        # Check the 2 fast pairs are disjoint (2+2 dual-switch layout)
+        if len({fast[0][0], fast[0][1], fast[1][0], fast[1][1]}) == 4:
+            print("ce-int8-hier")
+            sys.exit(0)
+
+print("ce-int8")
+PY
+}
+
 [[ -n $MODEL_DIR && -d $MODEL_DIR ]] || die "Set MODEL_DIR to a valid checkpoint directory"
 case $ENGRAM_MODE in
   ram|hybrid|balanced|nvme-cache|nvme) ;;
   *) die "HDLAB_ENGRAM_MODE must be one of: ram, hybrid, balanced, nvme-cache, nvme" ;;
 esac
+case $ADAPTIVE_VERIFICATION in
+  true|false) ;;
+  *) die "HDLAB_ADAPTIVE_VERIFICATION must be true or false" ;;
+esac
+if [[ $PCIE_AR_IMPL == auto ]]; then
+  PCIE_AR_IMPL=$(detect_pcie_ar_impl "$GPU_DEVICES")
+fi
 case $PCIE_AR_IMPL in
   off|none|""|ce|ce-int8|ce-fp8|ce-int8-hier|v2-push|v2-push-warp|v2-push-pairs) ;;
   *) die "Unsupported HDLAB_PCIE_AR_IMPL=$PCIE_AR_IMPL" ;;
 esac
+if [[ -z $PCIE_AR_MAX_ROWS ]]; then
+  if [[ $PCIE_AR_IMPL == ce-int8 || $PCIE_AR_IMPL == ce-fp8 ]]; then
+    PCIE_AR_MAX_ROWS=3072
+  else
+    PCIE_AR_MAX_ROWS=256
+  fi
+fi
 
 # Resolve auto CPU KV cache size safely from host available RAM and Engram mode
 if [[ $KV_OFFLOADING_SIZE == auto ]]; then
@@ -148,15 +224,15 @@ ARGS=(
   --max-num-batched-tokens="$MAX_NUM_BATCHED_TOKENS"
   --kv-cache-dtype=auto
   --kv-cache-memory-bytes="$KV_CACHE_MEMORY"
-  --compilation-config=max_cudagraph_capture_size:192
+  --compilation-config='{"max_cudagraph_capture_size":192}'
   --enable-prefix-caching
   --enable-prompt-tokens-details
-  --engram-config={cpu_offload:true}
-  "--speculative-config={\"method\":\"dspark\",\"num_speculative_tokens\":$SPEC_TOKENS,\"enable_adaptive_verification\":false}"
+  --engram-config='{"cpu_offload":true}'
+  "--speculative-config={\"method\":\"dspark\",\"num_speculative_tokens\":$SPEC_TOKENS,\"enable_adaptive_verification\":$ADAPTIVE_VERIFICATION}"
   --per-request-spec-decode-metrics=detailed
   --tokenizer-mode=deepseek_v41
   --enable-auto-tool-choice
-  --structured-outputs-config=disable_any_whitespace:false
+  --structured-outputs-config='{"disable_any_whitespace":false}'
   --tool-call-parser=deepseek_v41
   --reasoning-parser=deepseek_v41
 )
@@ -189,11 +265,11 @@ RUN=(
 )
 
 if [[ ${DRY_RUN:-0} == 1 ]]; then
-  printf %q  "${RUN[@]}"; echo
+  printf '%q ' "${RUN[@]}"; echo
   exit 0
 fi
 
 mkdir -p "$CACHE_DIR/tmp"
 docker inspect "$NAME" >/dev/null 2>&1 && die "container $NAME already exists"
 "${RUN[@]}" >/dev/null
-echo "HDLAB started: container=$NAME image=$IMAGE url=http://$HOST:$PORT engram=$ENGRAM_MODE pcie_ar=$PCIE_AR_IMPL kv_offload=${KV_OFFLOADING_SIZE}GiB"
+echo "HDLAB started: container=$NAME image=$IMAGE url=http://$HOST:$PORT engram=$ENGRAM_MODE pcie_ar=$PCIE_AR_IMPL adaptive=$ADAPTIVE_VERIFICATION kv_offload=${KV_OFFLOADING_SIZE}GiB"
