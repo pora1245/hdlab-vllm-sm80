@@ -12,12 +12,28 @@
 //      (High-M prefill M > 192 uses cuBLAS TensorCore GEMM.)
 //   3. hdlab_mhc_sinkhorn:
 //      Register-resident 20-iteration Sinkhorn-Knopp + sigmoid pre/post mix.
+//   4. hdlab_mhc_mix_gemm_sinkhorn_fused (general M <= 512):
+//      Split-K mix GEMM whose last-arriving CTA per token tile reduces the
+//      split partials in fixed order and runs the register-resident Sinkhorn,
+//      writing pre/post/comb directly (one launch instead of two; bit-identical
+//      to hdlab_mhc_mix_gemm_splitk + hdlab_mhc_sinkhorn_24).
+//   5. hdlab_mhc_fused_small_m (M <= 16):
+//      Whole sublayer-boundary chain in one launch: post-mapping + bf16
+//      residual writeback + delayed pre-mix collapse + mix GEMM partials over
+//      hidden chunks, then the last-arriving CTA runs the split reduction,
+//      Sinkhorn and the collapse RMSNorm.  With flags=1 the Sinkhorn is left
+//      to hdlab_mhc_fused_small_m_sinkhorn, which the caller can defer to a
+//      side stream (off the critical path, like the Triton "ar" mode).
+//
+// General fused mix launches and graph replays on a device must execute in order.
+
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -248,23 +264,23 @@ __global__ void mhc_post_collapse_rmsnorm_kernel(
 // Grid: (num_splits, num_m_tiles), block = 256 threads (8 warps).
 // Each warp computes 3 output rows (8 * 3 = 24 outputs) for up to BM=8 tokens,
 // reading fn once per m-tile and keeping it hot in L2 across splits.
+// Shared by the standalone split-K kernel and the fused split-K + Sinkhorn
+// kernel so both produce bit-identical partials.
 template <int BM>
-__global__ void mhc_mix_gemm_splitk_kernel(
+__device__ __forceinline__ void mhc_mix_splitk_tile(
     const __nv_bfloat16* __restrict__ res_flat,  // [M, K_flat]
     const float* __restrict__ fn_ptr,            // [24, K_flat]
     float* __restrict__ partial_ptr,             // [num_splits, M, 24]
     int M,
     int K_flat,
-    int num_splits) {
-    int split_id = blockIdx.x;
-    int m_base = blockIdx.y * BM;
-    int m_cnt = min(BM, M - m_base);
-    if (m_cnt <= 0) return;
-
+    int num_splits,
+    int split_id,
+    int m_base,
+    int m_cnt) {
     int wid = threadIdx.x >> 5;   // 0..7
     int lane = threadIdx.x & 31;  // 0..31
 
-    // Partition K_flat (multiple of 128) across num_splits in chunks of 4 floats (float4)
+    // Partition K_flat (multiple of 4) across num_splits in chunks of 4 floats (float4)
     int k_vec = K_flat >> 2;
     int chunk = (k_vec + num_splits - 1) / num_splits;
     int k0 = split_id * chunk;
@@ -323,42 +339,47 @@ __global__ void mhc_mix_gemm_splitk_kernel(
     }
 }
 
-// Register-resident Sinkhorn-Knopp (20 iterations) + sigmoid pre/post mix.
-// If num_splits > 1, sums partial[0..num_splits-1, t, 0..23] in registers first.
-__global__ void mhc_sinkhorn_24_kernel(
-    const float* __restrict__ mixes_or_partial,  // [num_splits, M, 24] or [M, 24]
-    const float* __restrict__ inv_rms_ptr,       // [M]
-    const float* __restrict__ hc_scale,          // [3]
-    const float* __restrict__ hc_base,           // [24]
-    float* __restrict__ pre_out,                 // [M, 4]
-    float* __restrict__ post_out,                // [M, 4] (viewable as [M, 4, 1])
-    float* __restrict__ comb_out,                // [M, 4, 4]
+template <int BM>
+__global__ void mhc_mix_gemm_splitk_kernel(
+    const __nv_bfloat16* __restrict__ res_flat,  // [M, K_flat]
+    const float* __restrict__ fn_ptr,            // [24, K_flat]
+    float* __restrict__ partial_ptr,             // [num_splits, M, 24]
     int M,
-    int num_splits,
+    int K_flat,
+    int num_splits) {
+    int m_base = blockIdx.y * BM;
+    int m_cnt = min(BM, M - m_base);
+    if (m_cnt <= 0) return;
+    mhc_mix_splitk_tile<BM>(res_flat, fn_ptr, partial_ptr, M, K_flat, num_splits,
+                            blockIdx.x, m_base, m_cnt);
+}
+
+// Per-token sigmoid pre/post mix + 4x4 Sinkhorn-Knopp on register-resident
+// mixes.  mval holds the 24 raw mix sums (pre[4], post[4], comb[16]).
+// Shared by every Sinkhorn entry point.  TREE=false keeps the sequential
+// 4-term sums of the original kernel (bit-exact path); TREE=true sums
+// (a+b)+(c+d) to shorten the serial 20-iteration dependency chain.
+template <bool TREE = false>
+__device__ __forceinline__ float mhc_sum4(float a, float b, float c, float d) {
+    if constexpr (TREE) return (a + b) + (c + d);
+    else return a + b + c + d;
+}
+
+template <bool TREE = false>
+__device__ __forceinline__ void mhc_sinkhorn_token(
+    const float (&mval)[24],
+    float inv_rms,
+    float sc0,
+    float sc1,
+    float sc2,
+    const float* __restrict__ hc_base,  // [24]
+    float* __restrict__ po,             // [4]
+    float* __restrict__ qout,           // [4]
+    float* __restrict__ co,             // [16]
     float hc_pre_eps,
     float hc_sinkhorn_eps,
     float hc_post_alpha,
     int sinkhorn_iters) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= M) return;
-
-    float inv_rms = inv_rms_ptr[t];
-    float sc0 = hc_scale[0];
-    float sc1 = hc_scale[1];
-    float sc2 = hc_scale[2];
-
-    float mval[24];
-#pragma unroll
-    for (int c = 0; c < 24; ++c) mval[c] = 0.0f;
-
-    for (int s = 0; s < num_splits; ++s) {
-        const float* mp = mixes_or_partial + ((size_t)s * M + t) * 24;
-#pragma unroll
-        for (int c = 0; c < 24; ++c) mval[c] += mp[c];
-    }
-
-    float* po = pre_out + (size_t)t * 4;
-    float* qout = post_out + (size_t)t * 4;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float v_pre = mval[i] * inv_rms * sc0 + hc_base[i];
@@ -393,7 +414,7 @@ __global__ void mhc_sinkhorn_24_kernel(
     // First column normalization
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        float csum = C[0][j] + C[1][j] + C[2][j] + C[3][j] + hc_sinkhorn_eps;
+        float csum = mhc_sum4<TREE>(C[0][j], C[1][j], C[2][j], C[3][j]) + hc_sinkhorn_eps;
         float inv_c = 1.0f / csum;
 #pragma unroll
         for (int i = 0; i < 4; ++i) C[i][j] *= inv_c;
@@ -402,27 +423,529 @@ __global__ void mhc_sinkhorn_24_kernel(
     for (int it = 1; it < sinkhorn_iters; ++it) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            float rsum = C[i][0] + C[i][1] + C[i][2] + C[i][3] + hc_sinkhorn_eps;
+            float rsum = mhc_sum4<TREE>(C[i][0], C[i][1], C[i][2], C[i][3]) + hc_sinkhorn_eps;
             float inv_r = 1.0f / rsum;
 #pragma unroll
             for (int j = 0; j < 4; ++j) C[i][j] *= inv_r;
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            float csum = C[0][j] + C[1][j] + C[2][j] + C[3][j] + hc_sinkhorn_eps;
+            float csum = mhc_sum4<TREE>(C[0][j], C[1][j], C[2][j], C[3][j]) + hc_sinkhorn_eps;
             float inv_c = 1.0f / csum;
 #pragma unroll
             for (int i = 0; i < 4; ++i) C[i][j] *= inv_c;
         }
     }
 
-    float* co = comb_out + (size_t)t * 16;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             co[i * 4 + j] = C[i][j];
         }
+    }
+}
+
+// Register-resident Sinkhorn-Knopp (20 iterations) + sigmoid pre/post mix.
+// If num_splits > 1, sums partial[0..num_splits-1, t, 0..23] in registers first.
+__global__ void mhc_sinkhorn_24_kernel(
+    const float* __restrict__ mixes_or_partial,  // [num_splits, M, 24] or [M, 24]
+    const float* __restrict__ inv_rms_ptr,       // [M]
+    const float* __restrict__ hc_scale,          // workspace-owned arrival count
+    const float* __restrict__ hc_base,           // [24]
+    float* __restrict__ pre_out,                 // [M, 4]
+    float* __restrict__ post_out,                // [M, 4] (viewable as [M, 4, 1])
+    float* __restrict__ comb_out,                // [M, 4, 4]
+    int M,
+    int num_splits,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float hc_post_alpha,
+    int sinkhorn_iters) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= M) return;
+
+    float inv_rms = inv_rms_ptr[t];
+    float sc0 = hc_scale[0];
+    float sc1 = hc_scale[1];
+    float sc2 = hc_scale[2];
+
+    float mval[24];
+#pragma unroll
+    for (int c = 0; c < 24; ++c) mval[c] = 0.0f;
+
+    for (int s = 0; s < num_splits; ++s) {
+        const float* mp = mixes_or_partial + ((size_t)s * M + t) * 24;
+#pragma unroll
+        for (int c = 0; c < 24; ++c) mval[c] += mp[c];
+    }
+
+    mhc_sinkhorn_token(mval, inv_rms, sc0, sc1, sc2, hc_base,
+                       pre_out + (size_t)t * 4, post_out + (size_t)t * 4, comb_out + (size_t)t * 16,
+                       hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+}
+
+// ---------------------------------------------------------------------------
+// Cross-CTA ticket helpers
+// ---------------------------------------------------------------------------
+constexpr int kMixMaxTiles = 64;
+
+// Ticket pattern (as in CUTLASS semaphores): every thread's global writes are
+// ordered before __syncthreads(); one thread then publishes them with a
+// gpu-scope release (cumulative over the barrier) and, being acq_rel, also
+// acquires everything published by earlier arrivals.  Consumers read
+// cross-CTA data with L1-bypassing loads after a __syncthreads().
+__device__ __forceinline__ int atom_add_acq_rel_gpu(int* p, int v) {
+    int old;
+    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;\n" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+}
+
+// Fused split-K mix GEMM + split reduction + Sinkhorn.  Every CTA writes its
+// split partial exactly as mhc_mix_gemm_splitk_kernel does; the last CTA to
+// arrive for a token tile then sums the partials in split order 0..S-1 (the
+// order mhc_sinkhorn_24_kernel uses) and runs the Sinkhorn for that tile, so
+// the outputs are bit-identical to the two-launch path.
+template <int BM>
+__global__ void __launch_bounds__(256) mhc_mix_gemm_sinkhorn_kernel(
+    const __nv_bfloat16* __restrict__ res_flat,  // [M, K_flat]
+    const float* __restrict__ fn_ptr,            // [24, K_flat]
+    float* __restrict__ partial_ptr,             // [num_splits, M, 24]
+    const float* __restrict__ inv_rms_ptr,       // [M]
+    int32_t* __restrict__ tickets,               // one arrival count per token tile
+    const float* __restrict__ hc_scale,          // [3]
+    const float* __restrict__ hc_base,           // [24]
+    float* __restrict__ pre_out,                 // [M, 4]
+    float* __restrict__ post_out,                // [M, 4]
+    float* __restrict__ comb_out,                // [M, 16]
+    int M,
+    int K_flat,
+    int num_splits,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float hc_post_alpha,
+    int sinkhorn_iters) {
+    __shared__ float s_mix[BM][24];
+    __shared__ float s_hc[28];  // hc_scale[3] | pad | hc_base[24], prefetched off the tail
+    __shared__ int s_last;
+    const int m_base = blockIdx.y * BM;
+    const int m_cnt = min(BM, M - m_base);  // grid is exact: m_cnt >= 1
+    if (threadIdx.x < 28)
+        s_hc[threadIdx.x] = (threadIdx.x < 3) ? hc_scale[threadIdx.x]
+                                              : ((threadIdx.x >= 4) ? hc_base[threadIdx.x - 4] : 0.0f);
+
+    mhc_mix_splitk_tile<BM>(res_flat, fn_ptr, partial_ptr, M, K_flat, num_splits,
+                            blockIdx.x, m_base, m_cnt);
+
+    // Publish this split's partials, then take a ticket for the token tile.
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int prev = atom_add_acq_rel_gpu(&tickets[blockIdx.y], 1);
+        int last = (prev == num_splits - 1) ? 1 : 0;
+        if (last) atomicExch(&tickets[blockIdx.y], 0);
+        s_last = last;
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    for (int i = threadIdx.x; i < m_cnt * 24; i += blockDim.x) {
+        const int m = i / 24;
+        const int c = i - m * 24;
+        const float* mp = partial_ptr + (size_t)(m_base + m) * 24 + c;
+        const size_t stride = (size_t)M * 24;
+        // Same summation order as mhc_sinkhorn_24_kernel (0 + p0 + p1 + ...);
+        // loads are batched so a batch costs one L2 round trip.
+        float v = 0.0f;
+        int s = 0;
+        for (; s + 16 <= num_splits; s += 16) {
+            float b[16];
+#pragma unroll
+            for (int k = 0; k < 16; ++k) b[k] = __ldcg(mp + (size_t)(s + k) * stride);
+#pragma unroll
+            for (int k = 0; k < 16; ++k) v += b[k];
+        }
+        for (; s < num_splits; ++s) v += __ldcg(mp + (size_t)s * stride);
+        s_mix[m][c] = v;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < m_cnt) {
+        const int t = m_base + threadIdx.x;
+        float mval[24];
+#pragma unroll
+        for (int c = 0; c < 24; ++c) mval[c] = s_mix[threadIdx.x][c];
+        mhc_sinkhorn_token(mval, inv_rms_ptr[t], s_hc[0], s_hc[1], s_hc[2], s_hc + 4,
+                           pre_out + (size_t)t * 4, post_out + (size_t)t * 4, comb_out + (size_t)t * 16,
+                           hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small-M (M <= 16) single-launch mHC sublayer boundary.
+//
+// Phase 1 (every CTA owns 64 hidden positions; the CTA's residual / x slice
+// for all tokens is staged into SMEM with one cp.async round trip):
+//   1a. one warp per token, lane = hidden pair:
+//         n_j = bf16(c3j*r3 + c2j*r2 + c1j*r1 + p_j*x + c0j*r0)   (post mapping)
+//         col = bf16(q3*n3 + q2*n2 + q1*n1 + q0*n0)               (delayed pre mix)
+//         sq  = sum n_j^2,  csq = sum col^2
+//       writes res_out, the un-normalized col (into layer_in), sq/csq, and
+//       the post-mapped residual n (fp32) into SMEM.
+//   1b. mix_o = sum_{j,h} n_j[h] * fn[o, j*H + h]: warp w owns a 32-wide k
+//       slice, lane o < 24 owns output o
+//       with its fn slice in registers, so no cross-lane reduction is needed;
+//       the 8 warp partials are summed in fixed order.
+// Partials go to ws[g][t][0..25] (24 mix, sq, csq).
+//
+// Only the final arrival continues. It reduces fixed-order stripes, runs
+// the optional Sinkhorn, and normalizes the collapsed input.
+// ---------------------------------------------------------------------------
+constexpr int kSmallMaxM = 16;
+constexpr int kSmallHC = 64;   // hidden positions per CTA (32 lanes x bf16x2)
+constexpr int kSmallWs = 26;   // per (cta, token): 24 mix + sq + csq
+constexpr int kSmallRedParts = 8;
+constexpr int kSmallMaxCols = 64;  // columns reduced per shared-memory batch
+
+__device__ __forceinline__ void cp_async_ca16(void* smem, const void* gmem) {
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem));
+}
+
+// Sum of src[g * gstride] over g = part, part + 8, ... < G (one of 8
+// interleaved stripes): loads are issued 16 at a time (one L2 round trip),
+// then added in fixed order; out-of-range slots add +0.  The caller sums the
+// 8 stripes in order 0..7, so every reduction of the same column is
+// bit-identical wherever it runs (inline tail or deferred Sinkhorn kernel).
+__device__ __forceinline__ float small_stripe_sum(const float* src, size_t gstride, int G, int part) {
+    float v = 0.0f;
+    for (int g0 = part; g0 < G; g0 += 16 * kSmallRedParts) {
+        float b[16];
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const int gk = g0 + k * kSmallRedParts;
+            b[k] = (gk < G) ? __ldcg(src + (size_t)gk * gstride) : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < 16; ++k) v += b[k];
+    }
+    return v;
+}
+
+// WITH_SK=true : the tail also reduces mix/sq and runs the Sinkhorn (inline).
+// WITH_SK=false: the tail only reduces csq and normalizes; pre/post/comb come
+//                from mhc_small_m_sinkhorn_kernel, which the caller may run
+//                on a side stream off the critical path.
+template <bool DO_POST, bool WITH_SK>
+__global__ void __launch_bounds__(256) mhc_small_m_fused_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,     // [M, H] (unused if !DO_POST)
+    const __nv_bfloat16* __restrict__ res_ptr,   // [M, 4, H]
+    const float* __restrict__ post_ptr,          // [M, 4] (unused if !DO_POST)
+    const float* __restrict__ comb_ptr,          // [M, 16] (unused if !DO_POST)
+    const float* __restrict__ pre_ptr,           // [M, 4]  delayed pre mix
+    const float* __restrict__ fn_ptr,            // [24, 4H]
+    const float* __restrict__ hc_scale,          // workspace-owned arrival count
+    const float* __restrict__ hc_base,           // [24]
+    const __nv_bfloat16* __restrict__ norm_w,    // [H]
+    __nv_bfloat16* __restrict__ res_out_ptr,     // [M, 4, H] (unused if !DO_POST)
+    __nv_bfloat16* layer_in_ptr,                 // [M, H] col scratch, normalized in place
+    float* __restrict__ post_out,                // [M, 4]
+    float* __restrict__ comb_out,                // [M, 16]
+    float* __restrict__ pre_out,                 // [M, 4]
+    float* __restrict__ inv_rms_out,             // [M] or nullptr
+    float* ws,                                   // [G, M, 26] partials + [M, 26] reduced
+    int* __restrict__ tickets,                   // workspace-owned arrival count
+    int M,
+    int H,
+    float rms_eps,
+    float norm_eps,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float hc_post_alpha,
+    int sinkhorn_iters) {
+    // s_in (phase 1a input) and s_mixp (phase 1b output) are never live together.
+    union __align__(16) Phase1Smem {
+        __nv_bfloat16 in[kSmallMaxM][5][kSmallHC];   // r0..r3, x
+        float mixp[8][kSmallMaxM][24];               // per-warp mix partials
+    };
+    __shared__ Phase1Smem s_p1;
+    __shared__ __align__(16) float s_n[kSmallMaxM][4 * kSmallHC];  // post-mapped residual (fp32 of bf16)
+    __shared__ float s_coef[kSmallMaxM][24];   // p0..3 | c00..c33 | q0..3
+    __shared__ float s_part[kSmallMaxCols][kSmallRedParts];
+    __shared__ float s_red[kSmallMaxM][kSmallWs];
+    __shared__ float s_inv_col[kSmallMaxM];
+    __shared__ float s_hc[28];                 // hc_scale[3] | pad | hc_base[24]
+    __shared__ int s_ticket;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int G = gridDim.x;
+    const int g = blockIdx.x;
+    const int hb = g * kSmallHC;
+    if (tid < 28) s_hc[tid] = (tid < 3) ? hc_scale[tid] : ((tid >= 4) ? hc_base[tid - 4] : 0.0f);
+    const size_t K4 = (size_t)4 * H;
+
+    // Stage residual (and x) rows for all tokens: 16B per cp.async.
+    {
+        constexpr int kRows = DO_POST ? 5 : 4;
+        const int n_chunks = M * kRows * (kSmallHC / 8);
+        for (int i = tid; i < n_chunks; i += blockDim.x) {
+            const int t = i / (kRows * 8);
+            const int rem = i - t * (kRows * 8);
+            const int r = rem >> 3;
+            const int ch = rem & 7;
+            const __nv_bfloat16* src = (r < 4) ? res_ptr + ((size_t)t * 4 + r) * H + hb + ch * 8
+                                               : x_ptr + (size_t)t * H + hb + ch * 8;
+            cp_async_ca16(&s_p1.in[t][r][ch * 8], src);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    for (int i = tid; i < M * 24; i += blockDim.x) {
+        const int t = i / 24;
+        const int c = i - t * 24;
+        float v;
+        if (c < 4) v = DO_POST ? post_ptr[t * 4 + c] : 0.0f;
+        else if (c < 20) v = DO_POST ? comb_ptr[t * 16 + (c - 4)] : 0.0f;
+        else v = pre_ptr[t * 4 + (c - 20)];
+        s_coef[t][c] = v;
+    }
+
+    // Mix-GEMM mapping: warp w owns the 32-wide k slice (stream j = w/2,
+    // hidden hb + (w&1)*32 ..+31); lane o < 24 owns output o and keeps its
+    // fn slice in registers (issued now, overlapping the staging round trip).
+    const int kj = wid >> 1;
+    const int kh = (wid & 1) * 32;
+    float4 f[8];
+    if (lane < 24) {
+        const float4* fp = reinterpret_cast<const float4*>(fn_ptr + (size_t)lane * K4 + (size_t)kj * H + hb + kh);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) f[q] = __ldg(fp + q);
+    }
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
+    __syncthreads();
+
+    // ---- 1a. post mapping / collapse / sums: one warp per token, lane = h pair
+    for (int t = wid; t < M; t += 8) {
+        const int h0 = hb + 2 * lane;
+        float2 n[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            n[j] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_p1.in[t][j][2 * lane]));
+        }
+        const float* cf = s_coef[t];
+        if constexpr (DO_POST) {
+            const float2 xv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_p1.in[t][4][2 * lane]));
+            const float2 r[4] = {n[0], n[1], n[2], n[3]};
+            __nv_bfloat16* ot = res_out_ptr + (size_t)t * K4 + h0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                // comb[i, j] = cf[4 + 4i + j]; output stream j sums over input stream i.
+                const float pj = cf[j];
+                const float c0 = cf[4 + j], c1 = cf[8 + j], c2 = cf[12 + j], c3 = cf[16 + j];
+                const float vx = __fmaf_rn(c3, r[3].x, __fmaf_rn(c2, r[2].x, __fmaf_rn(c1, r[1].x,
+                                 __fmaf_rn(pj, xv.x, __fmul_rn(c0, r[0].x)))));
+                const float vy = __fmaf_rn(c3, r[3].y, __fmaf_rn(c2, r[2].y, __fmaf_rn(c1, r[1].y,
+                                 __fmaf_rn(pj, xv.y, __fmul_rn(c0, r[0].y)))));
+                const __nv_bfloat162 nb = __float22bfloat162_rn(make_float2(vx, vy));
+                *reinterpret_cast<__nv_bfloat162*>(ot + (size_t)j * H) = nb;
+                n[j] = __bfloat1622float2(nb);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) *reinterpret_cast<float2*>(&s_n[t][j * kSmallHC + 2 * lane]) = n[j];
+
+        const float q0 = cf[20], q1 = cf[21], q2 = cf[22], q3 = cf[23];
+        const __nv_bfloat162 cb = __float22bfloat162_rn(make_float2(
+            __fmaf_rn(q3, n[3].x, __fmaf_rn(q2, n[2].x, __fmaf_rn(q1, n[1].x, __fmul_rn(q0, n[0].x)))),
+            __fmaf_rn(q3, n[3].y, __fmaf_rn(q2, n[2].y, __fmaf_rn(q1, n[1].y, __fmul_rn(q0, n[0].y))))));
+        *reinterpret_cast<__nv_bfloat162*>(layer_in_ptr + (size_t)t * H + h0) = cb;
+        const float2 cfv = __bfloat1622float2(cb);
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sq += n[j].x * n[j].x + n[j].y * n[j].y;
+        float csq = cfv.x * cfv.x + cfv.y * cfv.y;
+        sq = warp_reduce_sum(sq);
+        csq = warp_reduce_sum(csq);
+        if (lane == 0) {
+            float* wt = ws + ((size_t)g * M + t) * kSmallWs;
+            wt[24] = sq;
+            wt[25] = csq;
+        }
+    }
+    __syncthreads();  // s_n complete; s_p1.in is dead from here on
+
+    // ---- 1b. mix partials: lane o, warp k slice, no cross-lane reduction ----
+    if (lane < 24) {
+        for (int t = 0; t < M; ++t) {
+            const float4* nv = reinterpret_cast<const float4*>(&s_n[t][kj * kSmallHC + kh]);
+            float acc = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const float4 v = nv[q];  // broadcast
+                acc = __fmaf_rn(f[q].x, v.x, acc);
+                acc = __fmaf_rn(f[q].y, v.y, acc);
+                acc = __fmaf_rn(f[q].z, v.z, acc);
+                acc = __fmaf_rn(f[q].w, v.w, acc);
+            }
+            s_p1.mixp[wid][t][lane] = acc;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < M * 24; i += blockDim.x) {
+        const int t = i / 24;
+        const int o = i - t * 24;
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) v += s_p1.mixp[w][t][o];
+        ws[((size_t)g * M + t) * kSmallWs + o] = v;
+    }
+
+    // ---- a. arrival ----------------------------------------------------------
+    __syncthreads();
+    if (tid == 0) s_ticket = atom_add_acq_rel_gpu(&tickets[0], 1);
+    __syncthreads();
+    if (s_ticket != G - 1) return;
+
+    const size_t gstride = (size_t)M * kSmallWs;
+    if constexpr (!WITH_SK) {
+        // ---- b'. deferred Sinkhorn: only csq per token is needed --
+        for (int i = tid; i < M * kSmallRedParts; i += blockDim.x) {
+            const int t = i / kSmallRedParts;
+            const int part = i - t * kSmallRedParts;
+            s_part[t][part] = small_stripe_sum(ws + (size_t)t * kSmallWs + (kSmallWs - 1), gstride, G, part);
+        }
+        __syncthreads();
+        if (tid < M) {
+            float v = 0.0f;
+#pragma unroll
+            for (int part = 0; part < kSmallRedParts; ++part) v += s_part[tid][part];
+            s_inv_col[tid] = rsqrtf(v / (float)H + norm_eps);
+        }
+        __syncthreads();
+    } else {
+        const int ncols = M * kSmallWs;
+        for (int base = 0; base < ncols; base += kSmallMaxCols) {
+            const int count = min(kSmallMaxCols, ncols - base);
+            for (int i = tid; i < count * kSmallRedParts; i += blockDim.x) {
+                const int col = i / kSmallRedParts;
+                const int part = i % kSmallRedParts;
+                s_part[col][part] = small_stripe_sum(ws + base + col, gstride, G, part);
+            }
+            __syncthreads();
+            for (int col = tid; col < count; col += blockDim.x) {
+                float v = 0.0f;
+#pragma unroll
+                for (int part = 0; part < kSmallRedParts; ++part) v += s_part[col][part];
+                s_red[(base + col) / kSmallWs][(base + col) % kSmallWs] = v;
+            }
+            __syncthreads();
+        }
+        if (tid < M) s_inv_col[tid] = rsqrtf(s_red[tid][kSmallWs - 1] / (float)H + norm_eps);
+        __syncthreads();
+
+        // ---- d. Sinkhorn (warp 0) || collapse RMSNorm (everyone else) ----
+        if (wid == 0) {
+            if (lane < M) {
+                const int t = lane;
+                const float inv_rms = rsqrtf(s_red[t][24] / (float)(4 * H) + rms_eps);
+                if (inv_rms_out) inv_rms_out[t] = inv_rms;
+                float mval[24];
+#pragma unroll
+                for (int c = 0; c < 24; ++c) mval[c] = s_red[t][c];
+                mhc_sinkhorn_token<true>(mval, inv_rms, s_hc[0], s_hc[1], s_hc[2], s_hc + 4,
+                                         pre_out + (size_t)t * 4, post_out + (size_t)t * 4, comb_out + (size_t)t * 16,
+                                         hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+            }
+            return;
+        }
+    }  // WITH_SK
+    const int vec_h = H >> 3;
+    const int total = M * vec_h;
+    const int worker = WITH_SK ? tid - 32 : tid;
+    const int nworkers = WITH_SK ? (int)blockDim.x - 32 : (int)blockDim.x;
+    uint4* li_v = reinterpret_cast<uint4*>(layer_in_ptr);
+    const uint4* nw_v = reinterpret_cast<const uint4*>(norm_w);
+    constexpr int kBatch = 4;  // loads of a batch are in flight together
+    for (int v0 = worker; v0 < total; v0 += kBatch * nworkers) {
+        uint4 vc[kBatch], vw[kBatch];
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+            const int v = v0 + b * nworkers;
+            if (v < total) {
+                vc[b] = __ldcg(li_v + v);
+                vw[b] = __ldg(nw_v + (v % vec_h));
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+            const int v = v0 + b * nworkers;
+            if (v < total) {
+                const float inv_col = s_inv_col[v / vec_h];
+                const __nv_bfloat162* bc = reinterpret_cast<const __nv_bfloat162*>(&vc[b]);
+                const __nv_bfloat162* bw = reinterpret_cast<const __nv_bfloat162*>(&vw[b]);
+                uint4 vo;
+                __nv_bfloat162* bvo = reinterpret_cast<__nv_bfloat162*>(&vo);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float2 fc = __bfloat1622float2(bc[k]);
+                    float2 fw = __bfloat1622float2(bw[k]);
+                    bvo[k] = __float22bfloat162_rn(make_float2(fc.x * inv_col * fw.x, fc.y * inv_col * fw.y));
+                }
+                li_v[v] = vo;
+            }
+        }
+    }
+}
+
+// Deferred Sinkhorn for the small-M chain: one CTA per token reduces the 24
+// mix columns and sq over the G partial rows of a finished
+// mhc_small_m_fused_kernel<*, false> workspace (same stripes and order as the
+// inline tail, so results are bit-identical to WITH_SK=true) and runs the
+// Sinkhorn.  Needs no tickets, so it can run on any stream.
+__global__ void __launch_bounds__(256) mhc_small_m_sinkhorn_kernel(
+    const float* __restrict__ ws,      // [G, M, 26]
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out,
+    float* __restrict__ pre_out,
+    float* __restrict__ inv_rms_out,   // nullable
+    int M,
+    int H,
+    int G,
+    float rms_eps,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float hc_post_alpha,
+    int sinkhorn_iters) {
+    __shared__ float s_part[25][kSmallRedParts];
+    __shared__ float s_mv[25];
+    __shared__ float s_hc[28];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (tid < 28) s_hc[tid] = (tid < 3) ? hc_scale[tid] : ((tid >= 4) ? hc_base[tid - 4] : 0.0f);
+    if (tid < 25 * kSmallRedParts) {
+        const int c = tid / kSmallRedParts;
+        const int part = tid - c * kSmallRedParts;
+        s_part[c][part] = small_stripe_sum(ws + (size_t)t * kSmallWs + c, (size_t)M * kSmallWs, G, part);
+    }
+    __syncthreads();
+    if (tid < 25) {
+        float v = 0.0f;
+#pragma unroll
+        for (int part = 0; part < kSmallRedParts; ++part) v += s_part[tid][part];
+        s_mv[tid] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float inv_rms = rsqrtf(s_mv[24] / (float)(4 * H) + rms_eps);
+        if (inv_rms_out) inv_rms_out[t] = inv_rms;
+        float mval[24];
+#pragma unroll
+        for (int c = 0; c < 24; ++c) mval[c] = s_mv[c];
+        mhc_sinkhorn_token<true>(mval, inv_rms, s_hc[0], s_hc[1], s_hc[2], s_hc + 4,
+                                 pre_out + (size_t)t * 4, post_out + (size_t)t * 4, comb_out + (size_t)t * 16,
+                                 hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
     }
 }
 
@@ -453,8 +976,26 @@ struct MhcDevice {
     std::map<std::pair<uintptr_t, size_t>, __nv_bfloat16*> weights;
 };
 
-constexpr int kMaxDevices = 16;
+constexpr int kMaxDevices = 64;
 MhcDevice mhc_devices[kMaxDevices];
+std::atomic<int32_t*> g_mhc_tickets[kMaxDevices]{};
+
+// Called with the device lock held and the CUDA device selected.
+bool init_mhc_tickets(int dev, cudaStream_t stream) {
+    if (g_mhc_tickets[dev].load(std::memory_order_acquire)) return true;
+    cudaStreamCaptureStatus status;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone)
+        return false;
+    int32_t* tmp = nullptr;
+    constexpr size_t bytes = kMixMaxTiles * sizeof(int32_t);
+    if (cudaMalloc(&tmp, bytes) != cudaSuccess) return false;
+    if (cudaMemsetAsync(tmp, 0, bytes, stream) != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+        cudaFree(tmp);
+        return false;
+    }
+    g_mhc_tickets[dev].store(tmp, std::memory_order_release);
+    return true;
+}
 
 // Called with the device lock held and the CUDA device selected.
 bool init_mhc_handle(MhcDevice& device) {
@@ -517,7 +1058,16 @@ int hdlab_mhc_init(int dev) {
     if (cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(dev) != cudaSuccess) return -1;
     auto& device = mhc_devices[dev];
     std::lock_guard<std::mutex> lock(device.mutex);
-    bool ready = init_mhc_handle(device);
+    bool ready = init_mhc_tickets(dev, nullptr) && init_mhc_handle(device);
+    return cudaSetDevice(prev) == cudaSuccess && ready ? 0 : -2;
+}
+
+int hdlab_mhc_fused_init(int dev) {
+    if (dev < 0 || dev >= kMaxDevices) return -1;
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(dev) != cudaSuccess) return -1;
+    std::lock_guard<std::mutex> lock(mhc_devices[dev].mutex);
+    bool ready = init_mhc_tickets(dev, nullptr);
     return cudaSetDevice(prev) == cudaSuccess && ready ? 0 : -2;
 }
 
@@ -678,6 +1228,197 @@ int hdlab_mhc_sinkhorn_24(
         reinterpret_cast<float*>(post_out),
         reinterpret_cast<float*>(comb_out),
         M, num_splits, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+// Fused split-K mix GEMM + fixed-order split reduction + Sinkhorn (one launch).
+// Same arguments and bit-identical outputs as hdlab_mhc_mix_gemm_splitk
+// followed by hdlab_mhc_sinkhorn_24 on the same partial buffer.
+// partial_ws: [num_splits, M, 24] fp32 scratch (contents undefined on return).
+// Returns 0, -1 (bad arguments), or -2 (CUDA error).
+int hdlab_mhc_mix_gemm_sinkhorn_fused(
+    const void* res_flat,
+    const void* fn_ptr,
+    void* partial_ws,
+    const void* inv_rms_ptr,
+    const void* hc_scale,
+    const void* hc_base,
+    void* pre_out,
+    void* post_out,
+    void* comb_out,
+    int M,
+    int K_flat,
+    int num_splits,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float hc_post_alpha,
+    int sinkhorn_iters,
+    void* stream_ptr) {
+    if (M <= 0 || K_flat <= 0 || (K_flat & 3) != 0 || num_splits <= 0 || sinkhorn_iters < 1 ||
+        M > 8 * kMixMaxTiles || !res_flat || !fn_ptr || !partial_ws || !inv_rms_ptr ||
+        !hc_scale || !hc_base || !pre_out || !post_out || !comb_out)
+        return -1;
+    if (((reinterpret_cast<uintptr_t>(fn_ptr) & 15) | (reinterpret_cast<uintptr_t>(res_flat) & 7)) != 0)
+        return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return -2;
+    auto* tickets = g_mhc_tickets[dev].load(std::memory_order_acquire);
+    if (!tickets) {
+        std::lock_guard<std::mutex> lock(mhc_devices[dev].mutex);
+        if (!init_mhc_tickets(dev, stream)) return -2;
+        tickets = g_mhc_tickets[dev].load(std::memory_order_acquire);
+    }
+    dim3 grid(num_splits, (M + 7) / 8);
+    mhc_mix_gemm_sinkhorn_kernel<8><<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(res_flat),
+        reinterpret_cast<const float*>(fn_ptr),
+        reinterpret_cast<float*>(partial_ws),
+        reinterpret_cast<const float*>(inv_rms_ptr),
+        tickets,
+        reinterpret_cast<const float*>(hc_scale),
+        reinterpret_cast<const float*>(hc_base),
+        reinterpret_cast<float*>(pre_out),
+        reinterpret_cast<float*>(post_out),
+        reinterpret_cast<float*>(comb_out),
+        M, K_flat, num_splits, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+// Scratch bytes for hdlab_mhc_fused_small_m (0 if the shape is unsupported).
+size_t hdlab_mhc_fused_small_m_workspace_bytes(int M, int H) {
+    if (M <= 0 || M > kSmallMaxM || H <= 0 || (H % kSmallHC) != 0) return 0;
+    return ((size_t)(H / kSmallHC) + 1) * (size_t)M * kSmallWs * sizeof(float);
+}
+
+// Single-launch small-M (1 <= M <= 16) mHC sublayer boundary. Semantics match
+// dsv41_mhc_post_pre (post mapping, bf16 residual, delayed pre-mix collapse,
+// RMSNorm, mix GEMM, sigmoid pre/post, Sinkhorn):
+//   x [M,H] bf16 (ignored if !do_post), res [M,4,H] bf16, post [M,4] f32,
+//   comb [M,16] f32 (comb[i*4+j]: input stream i -> output stream j),
+//   pre_mix [M,4] f32, fn [24,4H] f32, hc_scale [3] f32, hc_base [24] f32,
+//   norm_w [H] bf16.
+// Outputs: res_out [M,4,H] bf16 (untouched if !do_post; the caller keeps
+// res), layer_in [M,H] bf16, post_out [M,4], comb_out [M,16], pre_out [M,4]
+// f32, inv_rms_out [M] f32 (nullable).
+// flags bit 0 (HDLAB_MHC_SMALL_DEFER_SK): skip the Sinkhorn; post/comb/pre/
+// inv_rms are then produced by hdlab_mhc_fused_small_m_sinkhorn on the same
+// workspace (any stream ordered after this call; outputs may be null here).
+// workspace >= hdlab_mhc_fused_small_m_workspace_bytes(M, H). res, x, fn,
+// layer_in, norm_w and workspace must be 16B aligned.
+// Returns 0, -1 (bad arguments), or -2 (CUDA error).
+int hdlab_mhc_fused_small_m(
+    const void* x_ptr,
+    const void* res_ptr,
+    const void* post_ptr,
+    const void* comb_ptr,
+    const void* pre_ptr,
+    const void* fn_ptr,
+    const void* hc_scale,
+    const void* hc_base,
+    const void* norm_w_ptr,
+    void* res_out_ptr,
+    void* layer_in_ptr,
+    void* post_out,
+    void* comb_out,
+    void* pre_out,
+    void* inv_rms_out,
+    void* workspace,
+    size_t workspace_bytes,
+    int M,
+    int H,
+    int do_post,
+    float rms_eps,
+    float norm_eps,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float hc_post_alpha,
+    int sinkhorn_iters,
+    int flags,
+    void* stream_ptr) {
+    const size_t need = hdlab_mhc_fused_small_m_workspace_bytes(M, H);
+    const bool defer = (flags & 1) != 0;
+    if (need == 0 || workspace_bytes < need || sinkhorn_iters < 1 || (flags & ~1) != 0 || !res_ptr ||
+        !pre_ptr || !fn_ptr || !hc_scale || !hc_base || !norm_w_ptr || !layer_in_ptr || !workspace)
+        return -1;
+    if (!defer && (!post_out || !comb_out || !pre_out)) return -1;
+    if (do_post && (!x_ptr || !post_ptr || !comb_ptr || !res_out_ptr)) return -1;
+    const uintptr_t a16 = reinterpret_cast<uintptr_t>(res_ptr) | reinterpret_cast<uintptr_t>(fn_ptr) |
+                          reinterpret_cast<uintptr_t>(do_post ? x_ptr : nullptr) |
+                          reinterpret_cast<uintptr_t>(layer_in_ptr) |
+                          reinterpret_cast<uintptr_t>(norm_w_ptr) | reinterpret_cast<uintptr_t>(workspace);
+    const uintptr_t a4 = reinterpret_cast<uintptr_t>(do_post ? res_out_ptr : nullptr);
+    if ((a4 & 3) || (a16 & 15)) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const int grid = H / kSmallHC;
+    auto* tickets = reinterpret_cast<int*>(static_cast<float*>(workspace) + (size_t)grid * M * kSmallWs);
+    if (cudaMemsetAsync(tickets, 0, sizeof(*tickets), stream) != cudaSuccess) return -2;
+    auto launch = [&](auto dp, auto sk) {
+        mhc_small_m_fused_kernel<decltype(dp)::value, decltype(sk)::value><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(res_ptr),
+            reinterpret_cast<const float*>(post_ptr),
+            reinterpret_cast<const float*>(comb_ptr),
+            reinterpret_cast<const float*>(pre_ptr),
+            reinterpret_cast<const float*>(fn_ptr),
+            reinterpret_cast<const float*>(hc_scale),
+            reinterpret_cast<const float*>(hc_base),
+            reinterpret_cast<const __nv_bfloat16*>(norm_w_ptr),
+            reinterpret_cast<__nv_bfloat16*>(res_out_ptr),
+            reinterpret_cast<__nv_bfloat16*>(layer_in_ptr),
+            reinterpret_cast<float*>(post_out),
+            reinterpret_cast<float*>(comb_out),
+            reinterpret_cast<float*>(pre_out),
+            reinterpret_cast<float*>(inv_rms_out),
+            reinterpret_cast<float*>(workspace),
+            tickets,
+            M, H, rms_eps, norm_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha,
+            sinkhorn_iters);
+    };
+    if (do_post) {
+        if (defer) launch(std::true_type{}, std::false_type{});
+        else launch(std::true_type{}, std::true_type{});
+    } else {
+        if (defer) launch(std::false_type{}, std::false_type{});
+        else launch(std::false_type{}, std::true_type{});
+    }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+// Deferred half of hdlab_mhc_fused_small_m(..., flags=1): reduces the mix and
+// sq partials of that call's workspace and writes post_out [M,4], comb_out
+// [M,16], pre_out [M,4] (and inv_rms_out [M] if non-null); bit-identical to
+// the inline (flags=0) result.  Uses no ticket state, so it may run on a side
+// stream that waits for the main call.  Returns 0, -1 or -2.
+int hdlab_mhc_fused_small_m_sinkhorn(
+    const void* workspace,
+    const void* hc_scale,
+    const void* hc_base,
+    void* post_out,
+    void* comb_out,
+    void* pre_out,
+    void* inv_rms_out,
+    int M,
+    int H,
+    float rms_eps,
+    float hc_pre_eps,
+    float hc_sinkhorn_eps,
+    float hc_post_alpha,
+    int sinkhorn_iters,
+    void* stream_ptr) {
+    if (hdlab_mhc_fused_small_m_workspace_bytes(M, H) == 0 || sinkhorn_iters < 1 || !workspace ||
+        !hc_scale || !hc_base || !post_out || !comb_out || !pre_out)
+        return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    mhc_small_m_sinkhorn_kernel<<<M, 256, 0, stream>>>(
+        reinterpret_cast<const float*>(workspace),
+        reinterpret_cast<const float*>(hc_scale),
+        reinterpret_cast<const float*>(hc_base),
+        reinterpret_cast<float*>(post_out),
+        reinterpret_cast<float*>(comb_out),
+        reinterpret_cast<float*>(pre_out),
+        reinterpret_cast<float*>(inv_rms_out),
+        M, H, H / kSmallHC, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 

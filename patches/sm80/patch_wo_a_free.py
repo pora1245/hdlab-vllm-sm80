@@ -7,7 +7,8 @@ after weight loading (before vLLM sizes the KV cache), each layer's Triton dequa
 bf16 weight, and only then is the bf16 weight freed. Prefill rebuilds the identical bf16 weight into one shared
 scratch buffer per device and runs the unchanged einsum, so outputs are bit-identical to v34.
 DSV41_WO_A_FREE=0 keeps the bf16 weight (v34 behaviour).
-usage: patch_wo_a_free.py <site-packages>"""
+usage: patch_wo_a_free.py <site-packages> [--install-module-only]"""
+from pathlib import Path
 import sys
 
 sp = sys.argv[1]
@@ -46,11 +47,19 @@ def dequant(w_u8: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, G: int, 
     return o.view(G, R, D)
 '''
 
-W = f"{sp}/vllm/models/deepseek_v4_1/ampere/dsv41_wo_a.py"
-s = open(W).read()
+W = Path(sp) / "vllm/models/deepseek_v4_1/ampere/dsv41_wo_a.py"
+# Module 5 may run on a prepatched base with the general SM80 bootstrap off.
+# Install the same wrapper plus the prefill dequant helper in that configuration.
+module_only = sys.argv[2:] == ["--install-module-only"]
+source = Path(__file__).with_name("dsv41_wo_a.py") if module_only else W
+s = source.read_text()
 if "def dequant(" not in s:
-    open(W, "w").write(s.rstrip("\n") + "\n" + DEQUANT)
+    s = s.rstrip("\n") + "\n" + DEQUANT
+if s != W.read_text():
+    W.write_text(s)
     print("patched", W)
+if module_only:
+    sys.exit(0)
 
 A = f"{sp}/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py"
 patch(A, [

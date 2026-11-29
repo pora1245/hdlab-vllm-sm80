@@ -969,13 +969,61 @@ static constexpr float MLADEC_NEG_LARGE = -3.4028234663852886e38f;
 static constexpr float MLADEC_REF_SLACK = 0.0f;
 
 // ---------------------------------------------------------------------------
+// Fused inverse GPT-J RoPE (sm80_sparse_mla_decode_inv_rope)
+// ---------------------------------------------------------------------------
+// Dims [nope, 512) of every output row are rotated back with the cos|sin row of the query's position:
+//   (a, b) = (out[nope + 2k], out[nope + 2k + 1]),  c = cos_sin[pos][k],  s = cos_sin[pos][half + k]
+//   out_even = a * c + b * s,   out_odd = b * c - a * s          (k in [0, half), half = rope_dim / 2)
+// It runs on the normalized FP32 values right before the one BF16 store of each path (single-split
+// kernel epilogue, multi-split reducer), so there is no extra kernel and no extra pass over the output.
+// The products are spelled out with __fmaf_rn / __fmul_rn so the rounding sequence is fixed (no
+// contraction choice left to the compiler) and identical in both store paths:
+//   out_even = fma(a, c, b * s),   out_odd = fma(b, c, -(a * s))
+// which is the contraction the LLVM-based reference kernels emit for `a * cos + b * sin` /
+// `b * cos - a * sin`.
+//   unfused_rounding = 1: a, b are rounded to BF16 first, i.e. exactly what the unfused pipeline
+//                         (BF16 attention output -> _fused_inverse_rope_gptj) computes, bit for bit.
+//   unfused_rounding = 0: a, b stay FP32 (one BF16 rounding instead of two), the prefill epilogue's mode.
+// positions[q] < 0 leaves row q unrotated (no cos|sin row is read).
+struct MladecInvRope {
+    const void* positions;   // [num_queries] int64 (pos_i32 = 0) or int32 (pos_i32 = 1)
+    const float* cos_sin;    // [max_pos, cs_stride] fp32, row = cos[0..half) | sin[0..half)
+    int64_t cs_stride;       // floats between consecutive positions
+    int nope;                // 512 - rope_dim (even)
+    int half;                // rope_dim / 2
+    int pos_i32;
+    int unfused_rounding;
+};
+
+__device__ __forceinline__ int64_t mladec_rope_pos(const MladecInvRope& r, int q_idx) {
+    return r.pos_i32 ? static_cast<int64_t>(__ldg(reinterpret_cast<const int32_t*>(r.positions) + q_idx))
+                     : static_cast<int64_t>(__ldg(reinterpret_cast<const long long*>(r.positions) + q_idx));
+}
+
+__device__ __forceinline__ float mladec_round_bf16(float x) {
+    return __bfloat162float(__float2bfloat16_rn(x));
+}
+
+__device__ __forceinline__ void mladec_inv_rope_pair(float& a, float& b, float c, float s, int unfused_rounding) {
+    if (unfused_rounding) {
+        a = mladec_round_bf16(a);
+        b = mladec_round_bf16(b);
+    }
+    const float e = __fmaf_rn(a, c, __fmul_rn(b, s));
+    const float o = __fmaf_rn(b, c, -__fmul_rn(a, s));
+    a = e;
+    b = o;
+}
+
+// ---------------------------------------------------------------------------
 // 8-Warp (256-Thread) Zero-Spill BK=32 TensorCore Decode Kernel
 // ---------------------------------------------------------------------------
 // EXACT_P = true : P is fed to the P@V MMA as two BF16 terms, P_hi = bf16(P) and
 //                  P_lo = bf16(P - P_hi), so the BF16 rounding of the attention weights (~1.3e-3
 //                  rel-L2 on uncorrelated keys) vanishes; only the BF16 output rounding remains.
 // EXACT_P = false: P_hi only (single-BF16-P accuracy, 16 fewer MMAs per warp and tile).
-template <bool SINGLE_SPLIT, bool HAS_EXTRA, bool VEC16, bool EXACT_P>
+// INV_ROPE (single-split only): fuse the inverse GPT-J RoPE into the BF16 epilogue store (see MladecInvRope).
+template <bool SINGLE_SPLIT, bool HAS_EXTRA, bool VEC16, bool EXACT_P, bool INV_ROPE = false>
 __global__ __launch_bounds__(256, 2) void sm80_sparse_mla_decode_8w_kernel(
     const uint16_t* __restrict__ q_ptr,
     const uint8_t* __restrict__ main_cache_ptr,
@@ -995,7 +1043,9 @@ __global__ __launch_bounds__(256, 2) void sm80_sparse_mla_decode_8w_kernel(
     int main_num_rows, int extra_num_rows,
     int main_block_size, int extra_block_size,
     int main_bs_shift, int extra_bs_shift,
-    int num_heads, float scale, int has_attn_sink, int num_splits) {
+    int num_heads, float scale, int has_attn_sink, int num_splits,
+    MladecInvRope rope) {
+    static_assert(SINGLE_SPLIT || !INV_ROPE, "multi-split inverse RoPE runs in the reducer");
     const int q_idx = static_cast<int>(blockIdx.x);
     const int split_id = SINGLE_SPLIT ? 0 : static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -1458,15 +1508,46 @@ __global__ __launch_bounds__(256, 2) void sm80_sparse_mla_decode_8w_kernel(
             uint16_t* out_lo = out_ptr + static_cast<int64_t>(q_idx) * out_stride0 +
                                static_cast<int64_t>(gid) * out_stride1 + wid * 64 + tid_g * 2;
             uint16_t* out_hi = out_lo + 8 * out_stride1;
+            // Inverse RoPE: each (even, odd) dim pair sits in ONE thread (dims 64w + 8j + 2t, +1), for
+            // head gid in o_acc[j][0..1] and head gid + 8 in o_acc[j][2..3].  rel = dim - nope is even;
+            // rel >= 0 marks a RoPE pair with frequency index k = rel / 2.  Warps whose 64 dims are all
+            // NoPE skip the position / cos|sin loads entirely (warp-uniform test).  The loads stay here: a
+            // variant that prefetched positions + the cos|sin row into SMEM with cp.async during the attention
+            // loop measured slower (+2.5% vs +0.6% over the plain kernel at M = 192, 40-layer graph).
+            bool rope_on = false;
+            const int rel0 = wid * 64 + tid_g * 2 - rope.nope;
+            float rc[8], rs[8];
+            if constexpr (INV_ROPE) {
+                if (wid * 64 + 64 > rope.nope) {
+                    const int64_t pos = mladec_rope_pos(rope, q_idx);
+                    if (pos >= 0) {
+                        rope_on = true;
+                        const float* cs = rope.cos_sin + pos * rope.cs_stride;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int rel = rel0 + j * 8;
+                            const int k = rel >> 1;
+                            rc[j] = (rel >= 0) ? __ldg(cs + k) : 1.0f;
+                            rs[j] = (rel >= 0) ? __ldg(cs + rope.half + k) : 0.0f;
+                        }
+                    }
+                }
+            }
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
+                float v0 = o_acc[j][0] * inv_lo, v1 = o_acc[j][1] * inv_lo;
+                float v2 = o_acc[j][2] * inv_hi, v3 = o_acc[j][3] * inv_hi;
+                if constexpr (INV_ROPE) {
+                    if (rope_on && rel0 + j * 8 >= 0) {
+                        mladec_inv_rope_pair(v0, v1, rc[j], rs[j], rope.unfused_rounding);
+                        mladec_inv_rope_pair(v2, v3, rc[j], rs[j], rope.unfused_rounding);
+                    }
+                }
                 if (h_lo) {
-                    *reinterpret_cast<uint32_t*>(out_lo + j * 8) =
-                        mladec_pack_bf16x2(o_acc[j][0] * inv_lo, o_acc[j][1] * inv_lo);
+                    *reinterpret_cast<uint32_t*>(out_lo + j * 8) = mladec_pack_bf16x2(v0, v1);
                 }
                 if (h_hi) {
-                    *reinterpret_cast<uint32_t*>(out_hi + j * 8) =
-                        mladec_pack_bf16x2(o_acc[j][2] * inv_hi, o_acc[j][3] * inv_hi);
+                    *reinterpret_cast<uint32_t*>(out_hi + j * 8) = mladec_pack_bf16x2(v2, v3);
                 }
             }
         } else {
@@ -1493,6 +1574,8 @@ __global__ __launch_bounds__(256, 2) void sm80_sparse_mla_decode_8w_kernel(
 // ---------------------------------------------------------------------------
 // High-Occupancy 2-CTA-per-Head (64-Thread) Vectorized Split-K Reduce Kernel
 // ---------------------------------------------------------------------------
+// INV_ROPE: fuse the inverse GPT-J RoPE into the final BF16 store (see MladecInvRope).
+template <bool INV_ROPE = false>
 __global__ __launch_bounds__(64) void sm80_sparse_mla_decode_reduce_kernel(
     const float* __restrict__ part_m_ptr,
     const float* __restrict__ part_l_ptr,
@@ -1502,7 +1585,8 @@ __global__ __launch_bounds__(64) void sm80_sparse_mla_decode_reduce_kernel(
     int64_t out_stride0,
     int64_t out_stride1,
     int num_splits,
-    int has_attn_sink) {
+    int has_attn_sink,
+    MladecInvRope rope) {
     const int q_idx = static_cast<int>(blockIdx.x);
     const int h_idx = static_cast<int>(blockIdx.y);
     const int d_half = static_cast<int>(blockIdx.z);
@@ -1511,6 +1595,7 @@ __global__ __launch_bounds__(64) void sm80_sparse_mla_decode_reduce_kernel(
 
     const int64_t pm_q_base = static_cast<int64_t>(q_idx) * num_splits * 16 + h_idx;
     const int d_off = d_half * 256 + tid * 4;
+
     const float* acc_q_base =
         part_acc_ptr + static_cast<int64_t>(q_idx) * num_splits * MLADEC_SPLIT_ACC_STRIDE +
         static_cast<int64_t>(h_idx) * 512 + d_off;
@@ -1573,8 +1658,28 @@ __global__ __launch_bounds__(64) void sm80_sparse_mla_decode_reduce_kernel(
     }
 
     const float inv_l = (l_final > 0.0f) ? (1.0f / fmaxf(l_final, 1.0e-30f)) : 0.0f;
-    const uint32_t p0 = mladec_pack_bf16x2(a0 * inv_l, a1 * inv_l);
-    const uint32_t p1 = mladec_pack_bf16x2(a2 * inv_l, a3 * inv_l);
+    float v0 = a0 * inv_l, v1 = a1 * inv_l, v2 = a2 * inv_l, v3 = a3 * inv_l;
+    if constexpr (INV_ROPE) {
+        // This thread owns dims d_off .. d_off + 3 = pairs (d_off, d_off + 1) and (d_off + 2, d_off + 3);
+        // rel = d_off - nope is even and a pair with rel >= 0 is a RoPE pair with k = rel / 2. The loads stay
+        // here (not hoisted above the split loop): hoisting them cost registers and occupancy, and with
+        // thousands of reducer CTAs in flight their latency is hidden anyway.
+        const int rel = d_off - rope.nope;
+        if (rel + 2 >= 0) {
+            const int64_t pos = mladec_rope_pos(rope, q_idx);
+            if (pos >= 0) {
+                const float* cs = rope.cos_sin + pos * rope.cs_stride;
+                if (rel >= 0) {
+                    mladec_inv_rope_pair(v0, v1, __ldg(cs + (rel >> 1)), __ldg(cs + rope.half + (rel >> 1)),
+                                         rope.unfused_rounding);
+                }
+                mladec_inv_rope_pair(v2, v3, __ldg(cs + ((rel + 2) >> 1)), __ldg(cs + rope.half + ((rel + 2) >> 1)),
+                                     rope.unfused_rounding);
+            }
+        }
+    }
+    const uint32_t p0 = mladec_pack_bf16x2(v0, v1);
+    const uint32_t p1 = mladec_pack_bf16x2(v2, v3);
     uint16_t* dst = out_ptr + static_cast<int64_t>(q_idx) * out_stride0 +
                     static_cast<int64_t>(h_idx) * out_stride1 + d_off;
     *reinterpret_cast<uint2*>(dst) = make_uint2(p0, p1);
@@ -1651,7 +1756,9 @@ static inline int64_t mladec_workspace_need(int num_queries, int splits) {
     return 2 * pm_bytes + pa_bytes;
 }
 
-template <bool SINGLE_SPLIT, bool HAS_EXTRA, bool VEC16, bool EXACT_P>
+// INV_ROPE selects where the inverse RoPE is fused: the attention kernel's epilogue when SINGLE_SPLIT,
+// otherwise the reducer (the multi-split attention kernel is the very same instantiation as without RoPE).
+template <bool SINGLE_SPLIT, bool HAS_EXTRA, bool VEC16, bool EXACT_P, bool INV_ROPE>
 static int mladec_dispatch(
     const uint16_t* q_ptr, const uint8_t* main_cache_ptr, const int32_t* main_indices_ptr,
     const int32_t* main_indptr_ptr, const uint8_t* extra_cache_ptr, const int32_t* extra_indices_ptr,
@@ -1661,9 +1768,10 @@ static int mladec_dispatch(
     int64_t main_cache_stride0, int64_t extra_cache_stride0,
     int main_num_rows, int extra_num_rows, int main_block_size, int extra_block_size,
     int main_bs_shift, int extra_bs_shift, int num_queries, int num_heads,
-    float scale, int has_attn_sink, int num_splits, cudaStream_t stream) {
+    float scale, int has_attn_sink, int num_splits, const MladecInvRope& rope, cudaStream_t stream) {
+    constexpr bool KERNEL_ROPE = SINGLE_SPLIT && INV_ROPE;
     static std::atomic<uint64_t> mask{0};
-    auto kernel = sm80_sparse_mla_decode_8w_kernel<SINGLE_SPLIT, HAS_EXTRA, VEC16, EXACT_P>;
+    auto kernel = sm80_sparse_mla_decode_8w_kernel<SINGLE_SPLIT, HAS_EXTRA, VEC16, EXACT_P, KERNEL_ROPE>;
     if (mladec_ensure_smem(kernel, MLADEC_SMEM_BYTES, mask) != 0) return -2;
 
     dim3 grid(static_cast<unsigned int>(num_queries), static_cast<unsigned int>(num_splits), 1u);
@@ -1674,18 +1782,128 @@ static int mladec_dispatch(
         q_stride0, q_stride1, out_stride0, out_stride1,
         main_cache_stride0, extra_cache_stride0,
         main_num_rows, extra_num_rows, main_block_size, extra_block_size,
-        main_bs_shift, extra_bs_shift, num_heads, scale, has_attn_sink, num_splits);
+        main_bs_shift, extra_bs_shift, num_heads, scale, has_attn_sink, num_splits, rope);
     if constexpr (!SINGLE_SPLIT) {
         dim3 rgrid(static_cast<unsigned int>(num_queries), static_cast<unsigned int>(num_heads), 2u);
-        sm80_sparse_mla_decode_reduce_kernel<<<rgrid, 64, 0, stream>>>(
+        sm80_sparse_mla_decode_reduce_kernel<INV_ROPE><<<rgrid, 64, 0, stream>>>(
             part_m_ptr, part_l_ptr, part_acc_ptr, attn_sink_ptr, out_ptr,
-            out_stride0, out_stride1, num_splits, has_attn_sink);
+            out_stride0, out_stride1, num_splits, has_attn_sink, rope);
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
 // Process-wide accuracy mode (see EXACT_P above).  Default: two-term P.
 static std::atomic<int> g_mladec_exact_p{1};
+
+// Shared body of sm80_sparse_mla_decode and sm80_sparse_mla_decode_inv_rope (rope == nullptr: plain).
+static int mladec_run(
+    const void* q_ptr,
+    const void* main_cache_ptr,
+    const void* main_indices_ptr,
+    const void* main_indptr_ptr,
+    const void* extra_cache_ptr,
+    const void* extra_indices_ptr,
+    const void* extra_indptr_ptr,
+    const void* attn_sink_ptr,
+    void* out_ptr,
+    void* workspace_ptr,
+    int64_t workspace_bytes,
+    int64_t q_stride0,
+    int64_t q_stride1,
+    int64_t out_stride0,
+    int64_t out_stride1,
+    int64_t main_cache_stride0,
+    int64_t extra_cache_stride0,
+    int main_num_rows,
+    int extra_num_rows,
+    int main_block_size,
+    int extra_block_size,
+    int num_queries,
+    int num_heads,
+    float scale,
+    int has_extra,
+    int has_attn_sink,
+    int num_splits,
+    const MladecInvRope* rope,
+    void* stream_ptr) {
+    if (num_queries <= 0 || num_heads <= 0 || num_heads > 16 || main_block_size <= 0) return -1;
+    if (num_splits < 0 || num_splits > 64) return -1;
+    if (has_extra && (extra_cache_ptr == nullptr || extra_indices_ptr == nullptr ||
+                      extra_indptr_ptr == nullptr || extra_block_size <= 0)) {
+        return -1;
+    }
+    if (has_attn_sink && attn_sink_ptr == nullptr) return -1;
+
+    const uintptr_t q_u = reinterpret_cast<uintptr_t>(q_ptr);
+    const uintptr_t mc_u = reinterpret_cast<uintptr_t>(main_cache_ptr);
+    const uintptr_t ec_u = has_extra ? reinterpret_cast<uintptr_t>(extra_cache_ptr) : 0u;
+    const uintptr_t out_u = reinterpret_cast<uintptr_t>(out_ptr);
+    if ((q_u & 15u) != 0u || (q_stride0 & 7LL) != 0LL || (q_stride1 & 7LL) != 0LL ||
+        (mc_u & 7u) != 0u || (main_cache_stride0 & 7LL) != 0LL ||
+        (has_extra && ((ec_u & 7u) != 0u || (extra_cache_stride0 & 7LL) != 0LL)) ||
+        (out_u & 15u) != 0u || (out_stride0 & 7LL) != 0LL || (out_stride1 & 7LL) != 0LL) {
+        return -1;
+    }
+
+    const int s = mladec_pick_splits(num_queries, has_extra, num_splits);
+    float* part_m = nullptr;
+    float* part_l = nullptr;
+    float* part_acc = nullptr;
+    if (s > 1) {
+        const int64_t qs = static_cast<int64_t>(num_queries) * s;
+        const int64_t pm_bytes = align128(qs * 16LL * static_cast<int64_t>(sizeof(float)));
+        if (workspace_ptr == nullptr || workspace_bytes < mladec_workspace_need(num_queries, s) ||
+            (reinterpret_cast<uintptr_t>(workspace_ptr) & 15u) != 0u) {
+            return -1;
+        }
+        uint8_t* ws = reinterpret_cast<uint8_t*>(workspace_ptr);
+        part_m = reinterpret_cast<float*>(ws);
+        part_l = reinterpret_cast<float*>(ws + pm_bytes);
+        part_acc = reinterpret_cast<float*>(ws + 2 * pm_bytes);
+    }
+
+    const bool vec16 = ((mc_u & 15u) == 0u) && ((main_cache_stride0 & 15LL) == 0LL) &&
+                       (!has_extra || (((ec_u & 15u) == 0u) && ((extra_cache_stride0 & 15LL) == 0LL)));
+
+    const int main_bs_shift = mladec_pow2_shift(main_block_size);
+    const int extra_bs_shift = has_extra ? mladec_pow2_shift(extra_block_size) : -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+
+    const MladecInvRope rope_args = rope ? *rope : MladecInvRope{nullptr, nullptr, 0, 512, 0, 0, 0};
+    auto run5 = [&](auto single_tag, auto extra_tag, auto vec16_tag, auto exact_tag, auto rope_tag) -> int {
+        return mladec_dispatch<
+            decltype(single_tag)::value, decltype(extra_tag)::value,
+            decltype(vec16_tag)::value, decltype(exact_tag)::value, decltype(rope_tag)::value>(
+            reinterpret_cast<const uint16_t*>(q_ptr),
+            reinterpret_cast<const uint8_t*>(main_cache_ptr),
+            reinterpret_cast<const int32_t*>(main_indices_ptr),
+            reinterpret_cast<const int32_t*>(main_indptr_ptr),
+            reinterpret_cast<const uint8_t*>(extra_cache_ptr),
+            reinterpret_cast<const int32_t*>(extra_indices_ptr),
+            reinterpret_cast<const int32_t*>(extra_indptr_ptr),
+            reinterpret_cast<const float*>(attn_sink_ptr),
+            reinterpret_cast<uint16_t*>(out_ptr),
+            part_m, part_l, part_acc,
+            q_stride0, q_stride1, out_stride0, out_stride1,
+            main_cache_stride0, extra_cache_stride0,
+            main_num_rows, extra_num_rows, main_block_size, extra_block_size,
+            main_bs_shift, extra_bs_shift, num_queries, num_heads, scale, has_attn_sink, s, rope_args, stream);
+    };
+    // Expand the five runtime flags into template arguments, one level per flag.
+    auto pick = [](bool v, auto&& f) -> int {
+        return v ? f(std::true_type{}) : f(std::false_type{});
+    };
+    const bool exact_p = g_mladec_exact_p.load(std::memory_order_relaxed) != 0;
+    return pick(s == 1, [&](auto t1) {
+        return pick(has_extra != 0, [&](auto t2) {
+            return pick(vec16, [&](auto t3) {
+                return pick(exact_p, [&](auto t4) {
+                    return pick(rope != nullptr, [&](auto t5) { return run5(t1, t2, t3, t4, t5); });
+                });
+            });
+        });
+    });
+}
 
 }  // namespace
 
@@ -1760,91 +1978,87 @@ int sm80_sparse_mla_decode(
     int has_attn_sink,
     int num_splits,
     void* stream_ptr) {
-    if (num_queries <= 0 || num_heads <= 0 || num_heads > 16 || main_block_size <= 0) return -1;
-    if (num_splits < 0 || num_splits > 64) return -1;
-    if (has_extra && (extra_cache_ptr == nullptr || extra_indices_ptr == nullptr ||
-                      extra_indptr_ptr == nullptr || extra_block_size <= 0)) {
+    return mladec_run(q_ptr, main_cache_ptr, main_indices_ptr, main_indptr_ptr,
+                      extra_cache_ptr, extra_indices_ptr, extra_indptr_ptr, attn_sink_ptr,
+                      out_ptr, workspace_ptr, workspace_bytes,
+                      q_stride0, q_stride1, out_stride0, out_stride1,
+                      main_cache_stride0, extra_cache_stride0,
+                      main_num_rows, extra_num_rows, main_block_size, extra_block_size,
+                      num_queries, num_heads, scale, has_extra, has_attn_sink, num_splits,
+                      nullptr, stream_ptr);
+}
+
+// sm80_sparse_mla_decode + the inverse GPT-J RoPE of vLLM's _fused_inverse_rope_gptj, fused into the final
+// BF16 store (single-split: attention epilogue, multi-split: reducer) -- no extra kernel, no extra pass:
+//   out[q, h, d] for d < 512 - rope_head_dim : unchanged (bit-identical to sm80_sparse_mla_decode)
+//   for k in [0, rope_head_dim / 2), (a, b) = attention output dims (NOPE + 2k, NOPE + 2k + 1):
+//       out[.., NOPE + 2k]     = a * cos_sin[pos][k] + b * cos_sin[pos][HALF + k]
+//       out[.., NOPE + 2k + 1] = b * cos_sin[pos][k] - a * cos_sin[pos][HALF + k]
+//   with pos = positions[q]; pos < 0 leaves row q unrotated.  See MladecInvRope for the exact rounding:
+//   unfused_rounding = 1 reproduces sm80_sparse_mla_decode -> _fused_inverse_rope_gptj bit for bit,
+//   unfused_rounding = 0 rotates the FP32 values (one BF16 rounding, like the prefill inv-RoPE kernel).
+// All other arguments, the workspace size (sm80_sparse_mla_decode_workspace_bytes) and the return codes are
+// those of sm80_sparse_mla_decode.  positions / cos_sin_cache are only read on the device: CUDA-Graph safe.
+// Returns -1 for rope_head_dim not even in [2, 512], cos_sin_stride < rope_head_dim, NULL or misaligned
+// positions / cos_sin_cache.
+int sm80_sparse_mla_decode_inv_rope(
+    const void* q_ptr,
+    const void* main_cache_ptr,
+    const void* main_indices_ptr,
+    const void* main_indptr_ptr,
+    const void* extra_cache_ptr,
+    const void* extra_indices_ptr,
+    const void* extra_indptr_ptr,
+    const void* attn_sink_ptr,
+    void* out_ptr,
+    void* workspace_ptr,
+    int64_t workspace_bytes,
+    int64_t q_stride0,
+    int64_t q_stride1,
+    int64_t out_stride0,
+    int64_t out_stride1,
+    int64_t main_cache_stride0,
+    int64_t extra_cache_stride0,
+    int main_num_rows,
+    int extra_num_rows,
+    int main_block_size,
+    int extra_block_size,
+    int num_queries,
+    int num_heads,
+    float scale,
+    int has_extra,
+    int has_attn_sink,
+    int num_splits,
+    const void* positions_ptr,      // [num_queries] int64 (pos_is_i32 = 0) or int32 (pos_is_i32 = 1)
+    const void* cos_sin_cache_ptr,  // [max_pos, rope_head_dim] float32, row = [cos(HALF) | sin(HALF)]
+    int64_t cos_sin_stride,         // cos_sin_cache.stride(0) in floats (>= rope_head_dim)
+    int rope_head_dim,              // DeepSeek-V4.1: 64 (dims 448..511)
+    int pos_is_i32,
+    int unfused_rounding,           // 1: bit-identical to the unfused pipeline, 0: single rounding
+    void* stream_ptr) {
+    if (rope_head_dim < 2 || rope_head_dim > 512 || (rope_head_dim & 1) != 0 ||
+        cos_sin_stride < rope_head_dim ||
+        positions_ptr == nullptr || cos_sin_cache_ptr == nullptr ||
+        ((reinterpret_cast<uintptr_t>(cos_sin_cache_ptr) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(positions_ptr) & (pos_is_i32 ? 3u : 7u)) != 0u)) {
         return -1;
     }
-    if (has_attn_sink && attn_sink_ptr == nullptr) return -1;
-
-    const uintptr_t q_u = reinterpret_cast<uintptr_t>(q_ptr);
-    const uintptr_t mc_u = reinterpret_cast<uintptr_t>(main_cache_ptr);
-    const uintptr_t ec_u = has_extra ? reinterpret_cast<uintptr_t>(extra_cache_ptr) : 0u;
-    const uintptr_t out_u = reinterpret_cast<uintptr_t>(out_ptr);
-    if ((q_u & 15u) != 0u || (q_stride0 & 7LL) != 0LL || (q_stride1 & 7LL) != 0LL ||
-        (mc_u & 7u) != 0u || (main_cache_stride0 & 7LL) != 0LL ||
-        (has_extra && ((ec_u & 7u) != 0u || (extra_cache_stride0 & 7LL) != 0LL)) ||
-        (out_u & 15u) != 0u || (out_stride0 & 7LL) != 0LL || (out_stride1 & 7LL) != 0LL) {
-        return -1;
-    }
-
-    const int s = mladec_pick_splits(num_queries, has_extra, num_splits);
-    float* part_m = nullptr;
-    float* part_l = nullptr;
-    float* part_acc = nullptr;
-    if (s > 1) {
-        const int64_t qs = static_cast<int64_t>(num_queries) * s;
-        const int64_t pm_bytes = align128(qs * 16LL * static_cast<int64_t>(sizeof(float)));
-        if (workspace_ptr == nullptr || workspace_bytes < mladec_workspace_need(num_queries, s) ||
-            (reinterpret_cast<uintptr_t>(workspace_ptr) & 15u) != 0u) {
-            return -1;
-        }
-        uint8_t* ws = reinterpret_cast<uint8_t*>(workspace_ptr);
-        part_m = reinterpret_cast<float*>(ws);
-        part_l = reinterpret_cast<float*>(ws + pm_bytes);
-        part_acc = reinterpret_cast<float*>(ws + 2 * pm_bytes);
-    }
-
-    const bool vec16 = ((mc_u & 15u) == 0u) && ((main_cache_stride0 & 15LL) == 0LL) &&
-                       (!has_extra || (((ec_u & 15u) == 0u) && ((extra_cache_stride0 & 15LL) == 0LL)));
-
-    const int main_bs_shift = mladec_pow2_shift(main_block_size);
-    const int extra_bs_shift = has_extra ? mladec_pow2_shift(extra_block_size) : -1;
-    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-
-    auto run = [&](auto single_tag, auto extra_tag, auto vec16_tag, auto exact_tag) -> int {
-        return mladec_dispatch<
-            decltype(single_tag)::value, decltype(extra_tag)::value,
-            decltype(vec16_tag)::value, decltype(exact_tag)::value>(
-            reinterpret_cast<const uint16_t*>(q_ptr),
-            reinterpret_cast<const uint8_t*>(main_cache_ptr),
-            reinterpret_cast<const int32_t*>(main_indices_ptr),
-            reinterpret_cast<const int32_t*>(main_indptr_ptr),
-            reinterpret_cast<const uint8_t*>(extra_cache_ptr),
-            reinterpret_cast<const int32_t*>(extra_indices_ptr),
-            reinterpret_cast<const int32_t*>(extra_indptr_ptr),
-            reinterpret_cast<const float*>(attn_sink_ptr),
-            reinterpret_cast<uint16_t*>(out_ptr),
-            part_m, part_l, part_acc,
-            q_stride0, q_stride1, out_stride0, out_stride1,
-            main_cache_stride0, extra_cache_stride0,
-            main_num_rows, extra_num_rows, main_block_size, extra_block_size,
-            main_bs_shift, extra_bs_shift, num_queries, num_heads, scale, has_attn_sink, s, stream);
-    };
-
-    using T = std::true_type;
-    using F = std::false_type;
-    const int variant = ((s == 1) ? 8 : 0) | (has_extra ? 4 : 0) | (vec16 ? 2 : 0) |
-                        (g_mladec_exact_p.load(std::memory_order_relaxed) ? 1 : 0);
-    switch (variant) {
-        case 0:  return run(F{}, F{}, F{}, F{});
-        case 1:  return run(F{}, F{}, F{}, T{});
-        case 2:  return run(F{}, F{}, T{}, F{});
-        case 3:  return run(F{}, F{}, T{}, T{});
-        case 4:  return run(F{}, T{}, F{}, F{});
-        case 5:  return run(F{}, T{}, F{}, T{});
-        case 6:  return run(F{}, T{}, T{}, F{});
-        case 7:  return run(F{}, T{}, T{}, T{});
-        case 8:  return run(T{}, F{}, F{}, F{});
-        case 9:  return run(T{}, F{}, F{}, T{});
-        case 10: return run(T{}, F{}, T{}, F{});
-        case 11: return run(T{}, F{}, T{}, T{});
-        case 12: return run(T{}, T{}, F{}, F{});
-        case 13: return run(T{}, T{}, F{}, T{});
-        case 14: return run(T{}, T{}, T{}, F{});
-        default: return run(T{}, T{}, T{}, T{});
-    }
+    MladecInvRope rope;
+    rope.positions = positions_ptr;
+    rope.cos_sin = reinterpret_cast<const float*>(cos_sin_cache_ptr);
+    rope.cs_stride = cos_sin_stride;
+    rope.nope = 512 - rope_head_dim;
+    rope.half = rope_head_dim >> 1;
+    rope.pos_i32 = pos_is_i32 ? 1 : 0;
+    rope.unfused_rounding = unfused_rounding ? 1 : 0;
+    return mladec_run(q_ptr, main_cache_ptr, main_indices_ptr, main_indptr_ptr,
+                      extra_cache_ptr, extra_indices_ptr, extra_indptr_ptr, attn_sink_ptr,
+                      out_ptr, workspace_ptr, workspace_bytes,
+                      q_stride0, q_stride1, out_stride0, out_stride1,
+                      main_cache_stride0, extra_cache_stride0,
+                      main_num_rows, extra_num_rows, main_block_size, extra_block_size,
+                      num_queries, num_heads, scale, has_extra, has_attn_sink, num_splits,
+                      &rope, stream_ptr);
 }
 
 }  // extern "C"

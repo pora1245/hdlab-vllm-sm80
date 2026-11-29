@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Idempotently wire HDLAB SM80 custom compute kernels and runtime hardware tunings:
 1. MarlinMxfp8LinearKernel.apply_weights: for high-M prefill (M >= HDLAB_MXFP8_CUBLAS_MIN_M,
    default 512) with BF16 input, no bias, and e8m0 scales, unrepack+dequant Marlin MXFP8
@@ -588,11 +589,22 @@ if eplb_p.exists():
                     pack = int(np.argmin(weights_row / sm_cap))
                 else:
                     pack = int(np.argmin(weights_row))"""
-        assert s4.count(old4) == 1, "eplb/policy/default.py anchor not found"
-        eplb_p.write_text(s4.replace(old4, new4, 1))
-        print("Patched eplb/policy/default.py for asymmetric SM-weighted packing")
+        if s4.count(old4) == 1:
+            eplb_p.write_text(s4.replace(old4, new4, 1))
+            print("Patched eplb/policy/default.py for asymmetric SM-weighted packing")
+        else:
+            print("WARNING: skipping legacy SM-weighted packing; missing default policy anchor")
     else:
         print("eplb/policy/default.py already patched")
+
+if Path(__file__).with_name("patch_eplb_dsv41.py").is_file():
+    from patch_eplb_dsv41 import install as _install_dsv41_eplb
+    _install_dsv41_eplb(VLLM)
+else:
+    import os
+    if os.environ.get("HDLAB_ENABLE_EPLB_PATCH") == "1":
+        raise FileNotFoundError("Missing sibling patch_eplb_dsv41.py")
+    print("WARNING: skipping bounded V4.1 EPLB; installer is absent")
 
 # ---------------------------------------------------------------------------
 # 4. Shared Compressed-KV Prefill Dequant Cache (rocm.py)
@@ -1120,6 +1132,14 @@ def _get_hdlab_mhc_lib():
         _ct.c_float, _ct.c_int, _ct.c_void_p,
     ]
     lib.hdlab_mhc_sinkhorn_24.restype = _ct.c_int
+    if hasattr(lib, "hdlab_mhc_mix_gemm_sinkhorn_fused"):
+        lib.hdlab_mhc_mix_gemm_sinkhorn_fused.argtypes = [
+            _ct.c_void_p, _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
+            _ct.c_void_p, _ct.c_void_p, _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
+            _ct.c_int, _ct.c_int, _ct.c_int,
+            _ct.c_float, _ct.c_float, _ct.c_float, _ct.c_int, _ct.c_void_p,
+        ]
+        lib.hdlab_mhc_mix_gemm_sinkhorn_fused.restype = _ct.c_int
     _HDLAB_MHC_LIB = lib
     return lib
 
@@ -1213,6 +1233,18 @@ def dsv41_mhc_post_pre(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc
             else:
                 splits = 32 if num_tokens <= 16 else (16 if num_tokens <= 64 else 8)
                 mix_buf = torch.empty((splits, num_tokens, 24), dtype=torch.float32, device=dev)
+                _fused = getattr(_mlib, "hdlab_mhc_mix_gemm_sinkhorn_fused", None)
+                if _fused is not None and os.environ.get("HDLAB_MHC_MIX_SK_FUSED", "1") != "0":
+                    if _fused(
+                        res_out.data_ptr(), fn.data_ptr(), mix_buf.data_ptr(), inv_rms.data_ptr(),
+                        hc_scale.data_ptr(), hc_base.data_ptr(),
+                        pre_out.data_ptr(), post_out.data_ptr(), comb_out.data_ptr(),
+                        num_tokens, 4 * hidden, splits,
+                        float(hc_pre_eps), float(hc_sinkhorn_eps),
+                        float(hc_post_mult_value), int(sinkhorn_repeat), st,
+                    ) == 0:
+                        return (res_out, post_out.unsqueeze(-1), comb_out.view(num_tokens, 4, 4),
+                                layer_input, pre_out)
                 rc2 = _mlib.hdlab_mhc_mix_gemm_splitk(
                     res_out.data_ptr(), fn.data_ptr(), mix_buf.data_ptr(),
                     num_tokens, 4 * hidden, splits, st,
@@ -2032,6 +2064,41 @@ if mqa_p.exists():
         print("mqa_logits_triton.py already has HDLAB_MQA_TC_CUDA")
 
 # ---------------------------------------------------------------------------
+# Track F. The CUDA launcher and split workspace must use the tensor's device.
+# Upgrade earlier installs as well as images built from a clean Marlin source.
+# ---------------------------------------------------------------------------
+_decode_src = mxfp8_p.read_text()
+_decode_device_anchor = '            if 1 <= _dm <= _dmax:'
+_decode_device_guard = '            if 1 <= _dm <= _dmax and torch.cuda.current_device() == x.device.index:'
+if _decode_device_guard not in _decode_src:
+    if _decode_src.count(_decode_device_anchor) != 1:
+        raise ValueError("Missing MXFP8 decode device guard anchor")
+    _decode_src = _decode_src.replace(_decode_device_anchor, _decode_device_guard)
+
+# TP-replicated projections (including disable_tp column linears) can feed
+# indexer top-k or draft acceptance. Use one rank-independent plan for these.
+_sig = "                    lib.sm80_mxfp8_decode_gemm.restype = ctypes.c_int"
+_sig_hook = _sig + '''
+                    if hasattr(lib, "sm80_mxfp8_decode_gemm_replicated"):
+                        lib.sm80_mxfp8_decode_gemm_replicated.argtypes = lib.sm80_mxfp8_decode_gemm.argtypes
+                        lib.sm80_mxfp8_decode_gemm_replicated.restype = ctypes.c_int'''
+_call = "                        _rc = _dlib.sm80_mxfp8_decode_gemm("
+_call_hook = '''                        _decode = _dlib.sm80_mxfp8_decode_gemm
+                        if (os.environ.get("HDLAB_MXFP8_ASYM_WAVE") == "1"
+                                and _dk == getattr(layer, "input_size", None)
+                                and _dn == getattr(layer, "output_size", None)
+                                and hasattr(_dlib, "sm80_mxfp8_decode_gemm_replicated")):
+                            _decode = _dlib.sm80_mxfp8_decode_gemm_replicated
+                        _rc = _decode('''
+for _before, _after in ((_sig, _sig_hook), (_call, _call_hook)):
+    if _after not in _decode_src:
+        if _decode_src.count(_before) != 1:
+            raise ValueError("Missing replicated MXFP8 decode anchor")
+        _decode_src = _decode_src.replace(_before, _after)
+if _decode_src != mxfp8_p.read_text():
+    mxfp8_p.write_text(_decode_src)
+
+# ---------------------------------------------------------------------------
 # 5 & 6. Fused Router+TopK+Align (router_align_sm80.cu) + Small-M MXFP4 MoE
 #        (mxfp4_moe_decode_sm80.cu) in marlin_moe.py & moe_runner.py
 # ---------------------------------------------------------------------------
@@ -2199,12 +2266,221 @@ _HDLAB_SMALL_M_WS: dict[int, torch.Tensor] = {}
     else:
         print("marlin_moe.py already has HDLAB_MXFP4_MOE_SMALL_M_HOOK")
 
+    # Install independently so rerunning the patch also upgrades small-M images.
+    if "sm80_mxfp4_moe_mid_m_aligned" not in s:
+        # Replace just the v1 helper and dispatch. The optional epilogue helper
+        # can be on either side, depending on patch installation order.
+        if "HDLAB_SM80_MID_M_MOE" in s:
+            start = s.index("_HDLAB_MID_LIB = None")
+            end = s.index("        return slots\n", start) + len("        return slots\n")
+            s = s[:start] + s[end:].lstrip("\n")
+            start = s.index('    if (_hdlab_sm_os.environ.get("HDLAB_SM80_MID_M_MOE"')
+            end = s.index("    _sm_max = ", start)
+            s = s[:start] + s[end:]
+        helpers = '''
+_HDLAB_MID_LIB = None
+_HDLAB_MID_WARM = set()
+_HDLAB_MID_WS = {}
+
+
+def _hdlab_mid_bucket(m, env):
+    try:
+        low = int(env.get("HDLAB_SM80_MID_M_MIN", "48"))
+        high = int(env.get("HDLAB_SM80_MID_M_MAX", "192"))
+        buckets = env.get("HDLAB_SM80_MID_M_BUCKETS", "").strip()
+        return low <= m <= high and (not buckets or m in {int(b) for b in buckets.split(",")})
+    except ValueError:
+        return False
+
+
+def _hdlab_mid_lib():
+    global _HDLAB_MID_LIB
+    if _HDLAB_MID_LIB is None:
+        import ctypes as ct
+        import os
+        try:
+            lib = ct.CDLL(os.environ.get("HDLAB_SM80_KERNELS_LIB", "/opt/sm80-kernels/libsm80_kernels.so"))
+            lib.sm80_mxfp4_moe_mid_m_workspace_bytes.argtypes = [ct.c_int] * 5
+            lib.sm80_mxfp4_moe_mid_m_workspace_bytes.restype = ct.c_size_t
+            lib.sm80_mxfp4_moe_mid_m.argtypes = (
+                [ct.c_void_p] * 10 + [ct.c_size_t] + [ct.c_int] * 6 + [ct.c_float, ct.c_void_p]
+            )
+            lib.sm80_mxfp4_moe_mid_m.restype = ct.c_int
+            if hasattr(lib, "sm80_mxfp4_moe_mid_m_v2"):
+                lib.sm80_mxfp4_moe_mid_m_v2.argtypes = (
+                    lib.sm80_mxfp4_moe_mid_m.argtypes[:-1] + [ct.c_int, ct.c_void_p]
+                )
+                lib.sm80_mxfp4_moe_mid_m_v2.restype = ct.c_int
+            if hasattr(lib, "sm80_mxfp4_moe_mid_m_aligned"):
+                lib.sm80_mxfp4_moe_mid_m_aligned.argtypes = (
+                    lib.sm80_mxfp4_moe_mid_m.argtypes[:-1] + [ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p]
+                )
+                lib.sm80_mxfp4_moe_mid_m_aligned.restype = ct.c_int
+            _HDLAB_MID_LIB = lib
+        except (OSError, AttributeError):
+            _HDLAB_MID_LIB = False
+    return _HDLAB_MID_LIB
+
+
+def _hdlab_mid_slots(x, w1, s1, w2, s2, ids, expert_map, weights, cache13, cache2, output, limit, masked=False):
+    # A successful call supplies weighted BF16 slots to the ordinary epilogue.
+    m, hidden = x.shape
+    experts, topk = w1.size(0), ids.size(1)
+    inter = marlin_moe_intermediate_size(w1, w2)
+    device = x.device
+    if (not x.is_cuda or expert_map is None or expert_map.ndim != 1 or not expert_map.numel()
+            or ids.shape != (m, topk) or weights.shape != ids.shape
+            or w1.shape != (experts, hidden // 16, 4 * inter)
+            or w2.shape != (experts, inter // 16, 2 * hidden)
+            or s1.shape != (experts, hidden // 32, 2 * inter)
+            or s2.shape != (experts, inter // 32, hidden)
+            or w1.dtype != torch.int32 or w2.dtype != torch.int32
+            or ids.dtype != torch.int32 or expert_map.dtype != torch.int32
+            or weights.dtype != torch.float32
+            or any(t.device != device or not t.is_contiguous()
+                   for t in (x, w1, s1, w2, s2, ids, expert_map, weights))
+            or any(t.data_ptr() % 16 for t in (x, w1, s1, w2, s2))):
+        return None
+    if output is not None and (output.shape != x.shape or output.dtype != x.dtype
+                               or output.device != device or not output.is_contiguous()):
+        return None
+
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing and (device not in _HDLAB_MID_WARM or cache13 is None or output is None):
+            return None
+        lib = _hdlab_mid_lib()
+        if not lib or torch.cuda.get_device_capability(device)[0] < 8:
+            return None
+        ws_bytes = lib.sm80_mxfp4_moe_mid_m_workspace_bytes
+        need = ws_bytes(m, topk, experts, hidden, inter)
+        if not need:
+            return None
+        if cache13 is None:
+            slots = torch.empty((m, topk, hidden), device=device, dtype=x.dtype)
+        elif (cache13.device == device and cache13.dtype == x.dtype and cache13.is_contiguous()
+              and cache13.numel() >= m * topk * hidden and cache13.data_ptr() % 16 == 0):
+            slots = _resize_cache(cache13, (m, topk, hidden))
+        else:
+            return None
+
+        def overlaps(ptr, length, other):
+            return (ptr < other.data_ptr() + other.nbytes and other.data_ptr() < ptr + length)
+
+        live = (x, w1, s1, w2, s2, ids, expert_map, weights)
+        pa = _HDLAB_PREALIGNED_MOE
+        aligned = (isinstance(pa, tuple) and len(pa) == 5 and pa[0] == ids.data_ptr()
+                   and pa[1] in (8, 16) and hasattr(lib, "sm80_mxfp4_moe_mid_m_aligned")
+                   and all(isinstance(t, torch.Tensor) and t.device == device and t.ndim == 1
+                           and t.is_contiguous() and t.dtype == torch.int32 for t in pa[2:])
+                   and pa[4].numel() == 1)
+        if aligned:
+            pairs = m * topk
+            max_blocks = (pairs + (pa[1] - 1) * min(pairs, experts)) // pa[1]
+            aligned = min(pa[2].numel() // pa[1], pa[3].numel()) >= max_blocks
+        if aligned:
+            live += pa[2:5]
+        if output is not None:
+            live += (output,)
+        if any(overlaps(slots.data_ptr(), slots.nbytes, t) for t in live):
+            return None
+        stream = torch.cuda.current_stream(device).cuda_stream
+        # Modular Marlin's second cache normally has M*topk*max(I,H) BF16
+        # entries. Borrow its address and give the full slot tensor to cache13.
+        ws = cache2
+        if (ws is None or ws.device != device or not ws.is_contiguous()
+                or ws.nbytes < need or ws.data_ptr() % 16
+                or any(overlaps(ws.data_ptr(), need, t) for t in (*live, slots))):
+            # Replay may run on a different stream. Only caller-owned scratch
+            # participates in capture, so independent graphs cannot alias it.
+            if capturing:
+                return None
+            key = (device, stream, topk, experts, hidden, inter)
+            ws = _HDLAB_MID_WS.get(key)
+            if ws is None:
+                ws = torch.empty(ws_bytes(192, topk, experts, hidden, inter),
+                                 device=device, dtype=torch.uint8)
+                _HDLAB_MID_WS[key] = ws
+            elif any(overlaps(ws.data_ptr(), need, t) for t in (*live, slots)):
+                return None
+        launch = lib.sm80_mxfp4_moe_mid_m
+        tail = (stream,)
+        route_ids, route_map, capacity = ids, expert_map, expert_map.numel()
+        if aligned:
+            launch = lib.sm80_mxfp4_moe_mid_m_aligned
+            route_ids, route_map = pa[2], pa[3]
+            capacity = min(route_ids.numel() // pa[1], route_map.numel())
+            tail = (int(not masked), pa[4].data_ptr(), pa[1], stream)
+        elif masked and hasattr(lib, "sm80_mxfp4_moe_mid_m_v2"):
+            launch = lib.sm80_mxfp4_moe_mid_m_v2
+            tail = (0, stream)
+        rc = launch(
+            x.data_ptr(), w1.data_ptr(), s1.data_ptr(), w2.data_ptr(), s2.data_ptr(),
+            route_ids.data_ptr(), route_map.data_ptr(), weights.data_ptr(), slots.data_ptr(),
+            ws.data_ptr(), ws.nbytes, m, topk, experts, capacity, hidden, inter, limit, *tail)
+        if rc:
+            raise RuntimeError(f"sm80_mxfp4_moe_mid_m failed with CUDA status {rc}")
+        if not capturing:
+            _HDLAB_MID_WARM.add(device)
+        return slots
+
+
+'''
+        anchor = "def fused_marlin_moe("
+        assert s.count(anchor) == 1, "mid-M helper anchor missing"
+        s = s.replace(anchor, helpers + anchor, 1)
+        anchor = '    _sm_max = int(_hdlab_sm_os.environ.get("HDLAB_MXFP4_MOE_SMALL_M_MAX", "8"))'
+        dispatch = '''    if (_hdlab_sm_os.environ.get("HDLAB_SM80_MID_M_MOE", "1") == "1"
+            and 16 <= _sm_M <= 192 and _hdlab_mid_bucket(_sm_M, _hdlab_sm_os.environ)):
+        _mid_act = activation_config if activation_func is None else getattr(
+            getattr(activation_func, "__self__", None), "activation_config", None)
+        if (K == 5120 and hidden_states.dtype == torch.bfloat16
+                and quant_type == scalar_types.float4_e2m1f and input_dtype is None
+                and w1_scale is not None and w1_scale.dtype == torch.float8_e8m0fnu
+                and w2_scale is not None and w2_scale.dtype == torch.float8_e8m0fnu
+                and all(v is None for v in (bias1, bias2, w1_zeros, w2_zeros, global_scale1,
+                                            global_scale2, input_global_scale1, input_global_scale2))
+                and all(v is None or v.numel() == 0 for v in (g_idx1, g_idx2, sort_indices1, sort_indices2))
+                and is_k_full and not apply_router_weight_on_input and activation == MoEActivation.SILU
+                and (activation_func is None or getattr(activation_func, "__func__", None) is MarlinExperts.activation)
+                and (_mid_act is None or (_mid_act.alpha == 1.0 and _mid_act.beta == 0.0
+                     and (_mid_act.clamp_limit is None or _mid_act.clamp_limit > 0.0)))):
+            _limit = _mid_act.clamp_limit if _mid_act is not None else None
+            _masked = (moe_sum is None or moe_sum is ops.moe_sum
+                       or getattr(moe_sum, "__func__", None) is MarlinExperts.moe_sum)
+            _slots = _hdlab_mid_slots(hidden_states, w1, w1_scale, w2, w2_scale, topk_ids, expert_map,
+                                      topk_weights, intermediate_cache13, intermediate_cache2, output,
+                                      float(_limit or 0.0), _masked)
+            if _slots is not None:
+                _HDLAB_PREALIGNED_MOE = _HDLAB_SMALL_M_SHARED_IN = None
+                _HDLAB_SMALL_M_SHARED_FUSED_PTR = 0
+                if output is None:
+                    output = torch.empty_like(hidden_states)
+                _stash = globals().get("_hdlab_try_stash_moe_sum")
+                if _stash is not None and _stash(_slots, output, topk_ids, expert_map, moe_sum):
+                    return output
+                if moe_sum is not None:
+                    return moe_sum(_slots, output, topk_ids, expert_map)
+                ops.moe_sum(_slots, output, topk_ids, expert_map)
+                return output
+'''
+        assert s.count(anchor) == 1, "mid-M dispatch anchor missing"
+        mm_p.write_text(s.replace(anchor, dispatch + anchor, 1))
+        print("Patched marlin_moe.py for grouped mid-M MXFP4 MoE")
+
 # ---------------------------------------------------------------------------
 # 5c & 6b. moe_runner.py: fused 2-kernel router+topk+align & small-M shared_out fusion
 # ---------------------------------------------------------------------------
 mr_p = VLLM / "model_executor/layers/fused_moe/runner/moe_runner.py"
 if mr_p.exists():
-    s = mr_p.read_text()
+    original_runner = s = mr_p.read_text()
+    # Reserve the maximum supported shape once so captured workspace pointers stay valid.
+    cached_ws = """                            _ws_b = int(_rlib.sm80_fused_gate_topk_align_workspace_bytes(512, 512))
+                            _HDLAB_ROUTER_WS[_dev_idx] = torch.empty(_ws_b, dtype=torch.uint8, device=_dev)
+                            _HDLAB_ROUTER_INIT_DEVS.add(_dev_idx)
+                    _rws = _HDLAB_ROUTER_WS.get(_dev_idx)
+                    _need_rws = int(_rlib.sm80_fused_gate_topk_align_workspace_bytes(_rm, _re))
+                    if _rws is not None and _rws.numel() >= _need_rws:"""
     if "HDLAB_ROUTER_ALIGN_HOOK" not in s:
         helper_fn = '''
 # HDLAB_ROUTER_ALIGN_HOOK: lazy loader + per-device state for sm80_fused_gate_topk_align
@@ -2313,16 +2589,7 @@ def _hdlab_get_router_lib():
                     _dev_idx = _dev.index
                     if _dev_idx not in _HDLAB_ROUTER_INIT_DEVS and not torch.cuda.is_current_stream_capturing():
                         if _rlib.sm80_router_align_init(_dev_idx) == 0:
-                            _ws_b = int(_rlib.sm80_fused_gate_topk_align_workspace_bytes(192, max(384, _re)))
-                            _HDLAB_ROUTER_WS[_dev_idx] = torch.empty(_ws_b, dtype=torch.uint8, device=_dev)
-                            _HDLAB_ROUTER_INIT_DEVS.add(_dev_idx)
-                    _rws = _HDLAB_ROUTER_WS.get(_dev_idx)
-                    _need_rws = int(_rlib.sm80_fused_gate_topk_align_workspace_bytes(_rm, _re))
-                    if (_rws is None or _rws.numel() < _need_rws) and not torch.cuda.is_current_stream_capturing():
-                        _ws_b = int(_rlib.sm80_fused_gate_topk_align_workspace_bytes(max(192, _rm), max(384, _re)))
-                        _rws = torch.empty(_ws_b, dtype=torch.uint8, device=_dev)
-                        _HDLAB_ROUTER_WS[_dev_idx] = _rws
-                    if _dev_idx in _HDLAB_ROUTER_INIT_DEVS and _rws is not None and _rws.numel() >= _need_rws:
+""" + cached_ws + """
                         _bm = 64
                         for _cand_bm in (8, 16, 32, 48, 64):
                             if _rm * _rtk / _rel / _cand_bm < 0.9:
@@ -2502,7 +2769,89 @@ def _hdlab_get_router_lib():
         else:
             raise AssertionError("moe_runner.py shared_output + fused_output anchor not found")
 
+    # Apply the top-k hook to both clean and already-patched vLLM bases.
+    if "HDLAB_ROUTER_TOPK_ONLY" not in s:
+        bind_at = "                    _HDLAB_ROUTER_LIB = lib"
+        bind_topk = """                    _rlib = lib
+                    if hasattr(_rlib, "sm80_router_topk_only"):
+                        _rlib.sm80_router_topk_only.argtypes = (
+                            [ctypes.c_void_p] * 8 + [ctypes.c_int] * 4
+                            + [ctypes.c_float, ctypes.c_int64, ctypes.c_void_p]
+                        )
+                        _rlib.sm80_router_topk_only.restype = ctypes.c_int
+                    _HDLAB_ROUTER_LIB = _rlib"""
+        align_outputs = """                        _si = torch.empty((_max_tok_pad,), dtype=torch.int32, device=_dev)
+                        _ei = torch.empty((_max_m_blk,), dtype=torch.int32, device=_dev)
+                        _np = torch.empty((1,), dtype=torch.int32, device=_dev)
+"""
+        align_call = """                        _rrc = _rlib.sm80_fused_gate_topk_align(
+                            _x_c.data_ptr(), _w_c.data_ptr(), _eb.data_ptr(),
+                            _em.data_ptr(), _bvl_ptr, _ids_ptr,
+                            _tw.data_ptr(), _ti.data_ptr(),
+                            _si.data_ptr(), _ei.data_ptr(), _np.data_ptr(),
+                            _rws.data_ptr(),
+                            _rm, _rk, _re, _rel, _rtk, _bm, _max_tok_pad, _max_m_blk,
+                            float(self.router.routed_scaling_factor), 1, _img_lo, _st,
+                        )"""
+        dispatch_topk = """                        _hdlab_topk_only = (
+                            hasattr(_rlib, "sm80_router_topk_only")
+                            and _rm <= int(_hdlab_ra_os.environ.get("HDLAB_MXFP4_MOE_SMALL_M_MAX", "8"))
+                            and _hdlab_ra_os.environ.get("HDLAB_MXFP4_MOE_SMALL_M", "1") != "0"
+                            and _hdlab_ra_os.environ.get("HDLAB_ROUTER_TOPK_ONLY", "1") != "0"
+                            and (_rk, _re, _rel, _rtk) == (5120, 384, 96, 6)
+                        )
+                        if _hdlab_topk_only:
+                            _si = _ei = _np = None
+                            _rrc = _rlib.sm80_router_topk_only(
+                                _x_c.data_ptr(), _w_c.data_ptr(), _eb.data_ptr(), _bvl_ptr, _ids_ptr,
+                                _tw.data_ptr(), _ti.data_ptr(), _rws.data_ptr(), _rm, _rk, _re, _rtk,
+                                float(self.router.routed_scaling_factor), _img_lo, _st,
+                            )
+                        else:
+                            _si = torch.empty((_max_tok_pad,), dtype=torch.int32, device=_dev)
+                            _ei = torch.empty((_max_m_blk,), dtype=torch.int32, device=_dev)
+                            _np = torch.empty((1,), dtype=torch.int32, device=_dev)
+                            _rrc = _rlib.sm80_fused_gate_topk_align(
+                                _x_c.data_ptr(), _w_c.data_ptr(), _eb.data_ptr(), _em.data_ptr(), _bvl_ptr, _ids_ptr,
+                                _tw.data_ptr(), _ti.data_ptr(), _si.data_ptr(), _ei.data_ptr(), _np.data_ptr(),
+                                _rws.data_ptr(), _rm, _rk, _re, _rel, _rtk, _bm, _max_tok_pad, _max_m_blk,
+                                float(self.router.routed_scaling_factor), 1, _img_lo, _st,
+                            )"""
+        # Older libraries can share internal tickets across invocations.
+        legacy_gate = """            if _rlib is not None:
+                _rm, _rk ="""
+        ordered_gate = """            if _rlib is not None and (
+                hasattr(_rlib, "sm80_router_topk_only")
+                or _hdlab_ra_os.environ.get("HDLAB_ROUTER_LEGACY_ORDERED") == "1"
+            ):
+                _rm, _rk ="""
+        aligned_handoff = "                _hdlab_mm._HDLAB_PREALIGNED_MOE = (_fr[1].data_ptr(), _fr[2], _fr[3], _fr[4], _fr[5])"
+        optional_handoff = """                _hdlab_mm._HDLAB_PREALIGNED_MOE = (
+                    None if _fr[3] is None else (_fr[1].data_ptr(), _fr[2], _fr[3], _fr[4], _fr[5])
+                )"""
+        for before, after in (
+            (bind_at, bind_topk),
+            (legacy_gate, ordered_gate),
+            (align_outputs, ""),
+            (align_call, dispatch_topk),
+            (aligned_handoff, optional_handoff),
+        ):
+            if s.count(before) != 1:
+                raise ValueError("Missing router top-k hook anchor in moe_runner.py")
+            s = s.replace(before, after, 1)
+
+    # Upgrade W7-v2 installations which already have the top-k hook.
+    cached_ws_decl = "_HDLAB_ROUTER_WS: dict[int, torch.Tensor] = {}\n"
+    if cached_ws_decl not in s:
+        call_ws = """                            _HDLAB_ROUTER_INIT_DEVS.add(_dev_idx)
+                    if _dev_idx in _HDLAB_ROUTER_INIT_DEVS:
+                        # Concurrent streams and graph captures need distinct GEMM partials.
+                        _need_rws = int(_rlib.sm80_fused_gate_topk_align_workspace_bytes(_rm, _re))
+                        _rws = torch.empty(_need_rws, dtype=torch.uint8, device=_dev)"""
+        init_decl = "_HDLAB_ROUTER_INIT_DEVS: set[int] = set()\n"
+        if s.count(init_decl) != 1 or s.count(call_ws) != 1:
+            raise ValueError("Missing W7-v2 router workspace anchor in moe_runner.py")
+        s = s.replace(init_decl, init_decl + cached_ws_decl, 1).replace(call_ws, cached_ws, 1)
+    if s != original_runner:
         mr_p.write_text(s)
-        print("Patched moe_runner.py for HDLAB fused router+align & small-M shared_out fusion")
-    else:
-        print("moe_runner.py already has HDLAB_ROUTER_ALIGN_HOOK")
+        print("Patched moe_runner.py for cached fused router workspace and top-k dispatch")

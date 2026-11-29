@@ -48,9 +48,9 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
 
 - **Run DeepSeek-V4.1-Flash with 32–128 GiB of host RAM instead of 256+ GiB**: stream Engram embedding tables from NVMe with optional RAM caching (`hybrid` cuts container RAM from ~204 GiB to ~128–131 GiB including 16 GiB CPU KV cache; pure `nvme` runs in **~20.5 GiB** container RAM post page-cache eviction while still achieving **`1,325.3 tok/s`** at `c=32` and **`8,111.4 tok/s`** on 32K prefill). Cross-chunk L14 NVMe prefetch, non-power-of-2 CLOCK `RowCache` (`1.85x` capacity), lock-free async I/O error checks, and `io_uring` `IORING_OP_READ_FIXED` + `IOSQE_FIXED_FILE` + CQ batching keep cold 32K natural-text prefill at **`7,315.7 tok/s`** in `hybrid`.
 - **Accelerate 4-GPU TP4 inference on non-NVLink PCIe servers**: replace BF16 NCCL AllReduce across decode and prefill (`24..3072` rows) with vectorized block-64 INT8 Copy-Engine DMA collectives — 1-round one-shot CE-DMA for small decode batches (`M <= 64`, `46.5–84.2 µs`/AR), 2-round single-shot for `M=65..3072`, fused `q8_begin` + `q8_sync` barriers, fused `q8_unpack + signal(q8_done) + mHC post-collapse + RMSNorm`, and fused MoE `q8_moe_sum_pack` (`HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `bit_diff=0` across all 4 ranks). Supports `ce-int8`, dual-PEX `ce-int8-hier`, or `auto` topology detection via `nvidia-smi topo -m`.
-- **Offload evicted KV caches to host CPU RAM (`/dev/shm`)**: `patches/patch_offload_dsv41.py` unlocks vLLM's native `OffloadingConnector` on DeepSeek-V4.1 (`UniformTypeKVCacheSpecs(CircularBufferSpec)` + 4x deduplicated replicated MLA `/dev/shm` mmap at `21–25 GB/s`), reloading a 32K VRAM-evicted prompt in **`0.179 s`** (`25.6x` faster vs `4.583 s` cold prefill) and a 66K prompt in **`0.365 s`** (`42.3x` faster).
-- **Replace slow SM80 fallbacks with 8 custom Apache-2.0 CUDA kernel modules & Causal 4-Edge Compute↔CE-DMA prefill overlap**: compiled from source into `libsm80_kernels.so` (`mxfp4_moe_sm80.cu`, `mxfp8_sm80.cu`, `woa_sm80.cu`, `router_align_sm80.cu`, `mla_sm80.cu`, `mqa_sm80.cu`, `mhc_sm80.cu`, `kv_dequant_sm80.cu` + `sm80_common.cuh`, `0 B` spill on `sm_80`) plus TP-local greedy argmax (`patch_v2_greedy_argmax.py`, eliminating `49.6 MB` full-vocab AllGather in both target verification and DSpark Markov drafting), Causal Edge-4 Compute↔CE-DMA prefill overlap (`patch_prefill_tbo.py`), and DSpark adaptive verification (`c=1` non-Korean **`251.7 tok/s`**, `c=32` non-Korean **`1,488.2 tok/s`** with Coding **`1,633.1 tok/s`**, `8K` prefill **`8,452.2 tok/s`**, `32K` prefill **`8,194.4 tok/s`**, `Xid=0`, `0` OOM retries).
-- **Use only the pieces you need**: each extension has its own `Makefile` and idempotent patch script; compiled module flags are recorded to `/opt/hdlab-capabilities.env` and automatically respected by `scripts/run-hdlab.sh`.
+- **Offload evicted KV caches to host CPU RAM (shared memory)**: `patches/patch_offload_dsv41.py` unlocks vLLM's native `OffloadingConnector` on DeepSeek-V4.1 (`UniformTypeKVCacheSpecs(CircularBufferSpec)` + 4x deduplicated replicated MLA shared memory mmap at `21–25 GB/s`), reloading a 32K VRAM-evicted prompt in **`0.179 s`** (`25.6x` faster vs `4.583 s` cold prefill) and a 66K prompt in **`0.365 s`** (`42.3x` faster).
+- **Accelerate SM80 decode and prefill** with 8 Apache-2.0 CUDA kernel modules, TP-local greedy argmax, Causal Edge-4 Compute↔CE-DMA prefill overlap, and DSpark adaptive verification. v8 reaches **`1,569.3 tok/s`** at `c=32` (non-Korean average) and **`15,906.4 tok/s`** on synthetic 32K prefill with exact CED.
+- **Use only the pieces you need**: each extension has its own `Makefile` and idempotent patch script; compiled module flags are recorded to `hdlab-capabilities.env` and automatically respected by `scripts/run-hdlab.sh`.
 - **Keep interactive chat fast during heavy batch loads** *(separate branch)*: see [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive).
 
 ## Modules
@@ -73,10 +73,10 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
   - Compiled as a fatbin (`sm_80`, `sm_86`, `sm_89`, `compute_89` PTX).
 
 ### 3. Native CPU RAM KV Cache Offloading — `patches/patch_offload_dsv41.py`
-- **What it solves**: Upstream vLLM's `OffloadingConnector` fails on DeepSeek-V4.1 because `CompressorStateCache` wraps `CircularBufferSpec(block_size=8)` inside `UniformTypeKVCacheSpecs`, and multi-group replicated MLA does not automatically enable `/dev/shm` deduplication.
+- **What it solves**: Upstream vLLM's `OffloadingConnector` fails on DeepSeek-V4.1 because `CompressorStateCache` wraps `CircularBufferSpec(block_size=8)` inside `UniformTypeKVCacheSpecs`, and multi-group replicated MLA does not automatically enable shared memory deduplication.
 - **What it does**:
-  - Unwraps `UniformTypeKVCacheSpecs` in `offloading/config.py` and `offloading/scheduler.py`, marks `CircularBufferSpec` groups `skip_offload=True` while preserving `group_sizes`/`block_indices` alignment, and enables `replicated_layout=True` for single-node TP4 replicated MLA models (4x CPU KV capacity in a single deduplicated `/dev/shm` mmap).
-  - Controlled via `HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>` (default `16`, storing ~18.5M tokens in ~17.2 GiB `/dev/shm` and reloading a 32K VRAM-evicted prompt in **`0.179 s`** vs `4.583 s` cold prefill).
+  - Unwraps `UniformTypeKVCacheSpecs` in `offloading/config.py` and `offloading/scheduler.py`, marks `CircularBufferSpec` groups `skip_offload=True` while preserving `group_sizes`/`block_indices` alignment, and enables `replicated_layout=True` for single-node TP4 replicated MLA models (4x CPU KV capacity in a single deduplicated shared memory mmap).
+  - Controlled via `HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>` (default `16`, storing ~18.5M tokens in ~17.2 GiB shared memory and reloading a 32K VRAM-evicted prompt in **`0.179 s`** vs `4.583 s` cold prefill).
 
 ### 4. SM80 Adaptive Verification & Custom Compute Kernels — [`extensions/sm80_kernels/`](extensions/sm80_kernels/README.md)
 - **What it solves**: Upstream vLLM disables DSpark adaptive verification on SM80, routes MXFP8/MXFP4/MLA/WoA/Router ops through generic or Triton fallbacks, redundantly gathers `[M, 129280]` logits across PCIe during greedy sampling and DSpark drafting, and hits wave-quantization stragglers on asymmetric SM counts (`128/126/110/108` on CMP 170HX).
@@ -95,16 +95,26 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
   - `patches/patch_prefill_tbo.py`: 4-edge 2-microbatch Compute↔CE-DMA prefill overlap + Causal Edge-4 MLA overlap with 10-field `ragged_key` alignment.
   - `patches/patch_v2_greedy_argmax.py`: TP-local greedy argmax for V2 `GPUModelRunner` + DSpark speculator (16B/row `small_ag_lastdim` + TP-sliced `markov_w2`, eliminating `49.6 MB` full-vocab AllGather).
   - `patches/patch_moe_epilogue.py`: Fused MoE weighted sum + shared expert add + INT8 block-64 pack (`q8_moe_sum_pack`, `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`).
-  - `patches/patch_prefill_layer20.py`: **Causal Encoder-Decoder (CED) prefill acceleration (`HDLAB_PREFILL_CED_MODE=exact|fast|off`, default `exact`)** with zero cache pollution under GPU prefix caching and CPU RAM KV offloading. Because DeepSeek-V4.1-Flash's `kv_source_layer_ids = [2, 8, 14, 20]`, `engram_layer_ids = [1, 14]`, and upper layers `20..39` share layer 20's KV/indexer-K cache and only maintain local `128`-token sliding-window caches, `exact` runs layers `0..20` (`write_kv_only()` at L20) on prefix tokens `[0 .. split_pos)` and runs all 40 layers on the trailing exact receptive-field tail (`2,560` tokens = `20 × 128`, covering all `20 × 127 + 1 = 2,541` causal SWA hops -> mathematically exact final-token/decode state), lifting 32K prefill to **`16,155.7 tok/s`** (`+79%` vs full 40L). The scheduler tracks verified full-SWA block hashes so multi-turn hits require **0 replay tokens**, while mid-prefix branches roll back via capped lookup (both GPU prefix cache and `OffloadingConnector`) and clamp per-request upper-layer SWA to `>= swa_valid_from`. Opt-in `fast` (`128`-token tail, still zero cache pollution) reaches **`16,285.6 tok/s`** on 33.6K and **`16,242.7 tok/s`** on 47K; `off` runs full 40 layers on every token.
+  - `patches/patch_prefill_layer20.py`: **Causal Encoder-Decoder (CED) prefill acceleration (`HDLAB_PREFILL_CED_MODE=exact|fast|off`, default `exact`)** with zero cache pollution under GPU prefix caching and CPU RAM KV offloading. Because DeepSeek-V4.1-Flash's `kv_source_layer_ids = [2, 8, 14, 20]`, `engram_layer_ids = [1, 14]`, and upper layers `20..39` share layer 20's KV/indexer-K cache and only maintain local `128`-token sliding-window caches, `exact` runs layers `0..20` (`write_kv_only()` at L20) on prefix tokens `[0 .. split_pos)` and runs all 40 layers on the trailing exact receptive-field tail (`2,560` tokens = `20 × 128`, covering all `20 × 127 + 1 = 2,541` causal SWA hops -> mathematically exact final-token/decode state), lifting v7 32K prefill to **`16,155.7 tok/s`** (`+79%` vs full 40L). The scheduler tracks verified full-SWA block hashes so multi-turn hits require **0 replay tokens**, while mid-prefix branches roll back via capped lookup (both GPU prefix cache and `OffloadingConnector`) and clamp per-request upper-layer SWA to `>= swa_valid_from`. Opt-in `fast` (`128`-token tail, still zero cache pollution) reaches **`16,285.6 tok/s`** on 33.6K and **`16,242.7 tok/s`** on 47K; `off` runs full 40 layers on every token.
   - Plain-text Apache-2.0 SM80 base patches under `patches/sm80/` (`apply_sm80_patches.sh`) for transparent from-source builds on upstream vLLM.
 
 ### 5. Host RAM Launcher & Verification — [`scripts/run-hdlab.sh`](scripts/run-hdlab.sh), [`tests/verify_all.sh`](tests/verify_all.sh)
 - Exposes single-env toggles for Engram mode (`HDLAB_ENGRAM_MODE`), PCIe collective mode (`HDLAB_PCIE_AR_IMPL=auto|off|ce-int8|ce-int8-hier`), CPU KV cache size (`HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>`), adaptive verification (`HDLAB_ADAPTIVE_VERIFICATION=true|false`), CED prefill mode (`HDLAB_PREFILL_CED_MODE=exact|fast|off`, default `exact`), and SM-weighted EPLB (`HDLAB_SM_EPLB=auto|on|off`).
-- Automatically reads `/opt/hdlab-capabilities.env` from the target image so disabled build modules are cleanly gated at launch time, and passes `--init` to prevent zombie process leaks on shutdown.
+- Automatically reads `hdlab-capabilities.env` from the target image so disabled build modules are cleanly gated at launch time, and passes `--init` to prevent zombie process leaks on shutdown.
 - Includes `tools/drop-model-pagecache.c` (`posix_fadvise(..., POSIX_FADV_DONTNEED)`) and one-click `tests/verify_all.sh`.
 
 ### 6. Interactive Priority-Exclusive Lane *(optional branch)* — [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive)
 - Kept off `main` intentionally. Temporarily pauses background batch workers (`c=16..32`) when a high-priority interactive request arrives (via `"priority": -10` or the single-endpoint `-priority` model suffix proxy `tools/pm_proxy.py`).
+
+## v8 Decode Optimizations
+
+The v8 additions are Apache-2.0 clean-room implementations. The CUDA kernels have 0 B of local-memory spill on `sm_80`.
+
+- **Graph-safe mid-M grouped MXFP4 MoE** (`M=48..192`, `HDLAB_SM80_MID_M_MOE=1` by default) uses 4-stage `cp.async`, `ldmatrix.x4`, and fused router BM8/BM16 handoff with 0 B of extra capture VRAM. A warp-uniform `__all_sync` scale vote fixes latent divergence in `small_m::dot`. The path preserves `MarlinExperts.moe_sum` and `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`.
+- **Native SM80 paged decode MQA logits** (`HDLAB_PAGED_MQA_CUDA=1` by default) run up to `2.87x` faster than Triton on `B=96` flattened adaptive verification shapes.
+- **Large-M `wo_a` inter-CTA Split-K** (`M >= 48`) uses swapped-MMA shared memory and fixed-order FP32 reduction with one reusable `8 MiB` workspace per device. Decode MLA can fuse inverse GPT-J RoPE via `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` (default `0`).
+- **Fused mHC Split-K mix with register-resident Sinkhorn-24** (`HDLAB_MHC_MIX_SK_FUSED=1` by default) saves 84 launches per step. The **top-K-only small-M router** (`HDLAB_ROUTER_TOPK_ONLY=1` by default) saves 40 launches per step.
+- **Bounded DeepSeek-V4.1 EPLB** is opt-in via `--enable-eplb` (`HDLAB_SM_EPLB=on` in the launcher). It uses at most `8 MiB` of pinned host memory for cycle swaps, zero GPU staging, and a per-step move budget. `mxfp8_sm80.cu` also caches SM counts atomically per device. [`patch_eplb_dsv41.py`](patches/patch_eplb_dsv41.py)
 
 ## Build
 
@@ -114,13 +124,13 @@ The `Dockerfile` supports per-module build arguments:
 # Full build on an SM80-patched vLLM base
 docker build \
   --build-arg BASE_IMAGE=<sm80-vllm-base-image> \
-  -t hdlab:v7 .
+  -t hdlab:v8 .
 
 # Stock upstream vLLM base (also apply plain-text SM80 patches under patches/sm80/)
 docker build \
   --build-arg BASE_IMAGE=<upstream-vllm-cf1584f373d0-image> \
   --build-arg ENABLE_SM80_PATCHES=1 \
-  -t hdlab:v7 .
+  -t hdlab:v8 .
 
 # NVLink SXM build (omit PCIe collectives)
 docker build \
@@ -133,9 +143,10 @@ Each extension under `extensions/` also provides a standalone `Makefile` and pat
 
 ## Usage
 
+Set and export `MODEL_DIR` to the checkpoint directory before running the launcher.
+
 ```bash
 # Auto-detect PCIe/NVLink topology + hybrid Engram + 16 GiB CPU KV offload + SM80 adaptive verification
-MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 \
 GPU_DEVICES=0,1,2,3 \
 HDLAB_ENGRAM_MODE=hybrid \
 HDLAB_PCIE_AR_IMPL=auto \
@@ -143,21 +154,18 @@ HDLAB_KV_OFFLOADING_SIZE=16 \
 ./scripts/run-hdlab.sh
 
 # Auto-size CPU KV cache from available host RAM (or set 0 to disable)
-MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 \
 GPU_DEVICES=0,1,2,3 \
 HDLAB_ENGRAM_MODE=hybrid \
 HDLAB_KV_OFFLOADING_SIZE=auto \
 ./scripts/run-hdlab.sh
 
 # Dual-PEX (PXB pairs 0-1 and 2-3: explicit hierarchical ce-int8-hier)
-MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 \
 GPU_DEVICES=0,1,2,3 \
 HDLAB_ENGRAM_MODE=hybrid \
 HDLAB_PCIE_AR_IMPL=ce-int8-hier \
 ./scripts/run-hdlab.sh
 
 # 64 GiB host RAM server (pure NVMe Engram, disable CPU KV offload, ~20.5 GiB container RAM)
-MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 \
 GPU_DEVICES=0,1,2,3 \
 HDLAB_ENGRAM_MODE=nvme \
 HDLAB_KV_OFFLOADING_SIZE=0 \
@@ -165,14 +173,34 @@ HDLAB_PCIE_AR_IMPL=auto \
 ./scripts/run-hdlab.sh
 
 # Verify a running server (health, deterministic math, optional GSM8K, Xid count)
-URL=http://127.0.0.1:8000 ./tests/verify_all.sh
+./tests/verify_all.sh
 ```
 
 Non-`ram` Engram modes use Linux `io_uring_setup`, which requires `--security-opt seccomp=unconfined` (added automatically by `scripts/run-hdlab.sh`).
 
 ## Measurements
 
-### End-to-end serving
+### v8 end-to-end serving
+
+Measured on `hdlab:v8` with four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NODE` topology), DeepSeek-V4.1-Flash, TP4+EP4, DSpark 5-token adaptive verification, and `HDLAB_PREFILL_CED_MODE=exact`.
+
+| Decode concurrency | Non-Korean avg | Coding | Math/JSON | EN Prose | KR Mixed |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `c=32` | **1,569.3** | 1,704.1 | 1,639.5 | 1,364.4 | 1,460.0 |
+| `c=8` | **732.0** | 789.3 | 770.7 | — | — |
+| `c=1` | **244.6** | 239.8 | 310.7 | 183.2 | — |
+
+Decode rates are in tok/s. The non-Korean average covers Coding, Math/JSON, and EN Prose. At `c=32`, v8 gains **81.1–91.3 tok/s** over v7 runs at `1,488.2` and `1,478.0 tok/s`. The gain over the historical v7 result of `1,492.1 tok/s` is **77.2 tok/s**.
+
+| Exact CED prefill | Throughput |
+| :--- | ---: |
+| `SYN_8K` | 13,460.9 tok/s |
+| `SYN_32K` | 15,906.4 tok/s |
+| `NAT_32K` | 14,683.9 tok/s |
+
+GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed at `13,135.5 tok/s`, and all `8/8` 32K long-context quality checks passed. All five prefix-cache branches passed with `0%` pollution, and CPU KV offload passed exact-match verification. The run recorded `Xid=0` and zero OOM retries.
+
+### Historical end-to-end serving (v1–v7)
 
 Hardware: 4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE` topology), NUMA-pinned, TP4+EP4, DeepSeek-V4.1-Flash (`MXFP8` linear + `MXFP4` MoE), DSpark 5-token speculative decoding (`enable_adaptive_verification=true`), `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8`, `rows=24..3072`, 1R-CE + 2-bank FIFO ping-pong + fused `q8_begin`/`q8_sync`/`q8_mHC` + `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `HDLAB_PCIE_CE_FANOUT=0`), `HDLAB_PREFILL_TBO=1`, `HDLAB_PREFILL_CAUSAL_EDGE4=1`, `HDLAB_PREFILL_PRUNE_LAYER=0` (100% exact 40-layer prefill), `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`, `HDLAB_V2_GREEDY_ARGMAX=1`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`.
 
@@ -189,7 +217,7 @@ Primary decode throughput is measured via exact `usage.completion_tokens` on **3
 | Prefill 8K *(synthetic, ~8.4K tok, exact 40L)* | 4,280 tok/s | 8,439.3 tok/s | **9,144.0 tok/s** (`0.922 s` TTFT) | **9,160.4 tok/s** (`0.920 s`) | **6,002.9 tok/s** (`1.383 s`) | **+113.6% vs v1 / +8.4% vs v6** |
 | Prefill 32K *(synthetic, ~33.6K tok, exact 40L)* | 3,942 tok/s | 8,209.1 tok/s | **9,008.7 tok/s** (`3.733 s` TTFT) | **9,053.8 tok/s** (`3.714 s`) | **8,111.4 tok/s** (`4.074 s`) | **+128.5% vs v1 / +9.7% vs v6** |
 | Prefill 32K *(natural prose, ~31–37K tok, exact 40L)* | — | 7,256.4 tok/s | **8,279.3 tok/s** (`3.788 s` warm; cold `8,191.0`) | **8,329.0 tok/s** (`36,873` tok) | — | **+14.1% vs v6** |
-| CPU KV offload (`16 GiB`, `/dev/shm`) | N/A | `21.1 GB/s` D2H | **`0.179 s` reload** (`17.1x–25.6x`, `exact=True`, `21.5 GB/s` D2H) | Disabled (`0`) | Disabled (`0`) | 4x deduplicated replicated MLA |
+| CPU KV offload (`16 GiB`, shared memory) | N/A | `21.1 GB/s` D2H | **`0.179 s` reload** (`17.1x–25.6x`, `exact=True`, `21.5 GB/s` D2H) | Disabled (`0`) | Disabled (`0`) | 4x deduplicated replicated MLA |
 | Container RAM / GPU Free VRAM | 113.4 GiB | 132.3 GiB | **128.5–131.2 GiB** *(GPU free `825–997 MiB`)* | **204.2 GiB** *(free `437–549 MiB`)* | **20.5 GiB** *(free `531–643 MiB`)* | `73 GiB` / `184 GiB` lower RAM than `ram` |
 
 Per-category `c=32` non-Korean breakdown (`v7 hybrid`, `320` completion tokens × 32 workers = `10,240` tokens per category):

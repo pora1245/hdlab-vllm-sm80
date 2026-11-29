@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # dsv41: token-blocked fused mHC post + delayed pre for small batches (sm80).
 #
 # Upstream on sm80 runs three kernels per sublayer boundary: mhc_post (one
@@ -8,6 +9,8 @@
 #      read once per token tile;
 #   B: split reduction + sinkhorn (chunk 0) + RMSNorm over hidden chunks.
 # Same bf16 rounding points as upstream; only fp32 summation order differs.
+# HDLAB_MHC_SMALL_M=1 swaps A + B for a CUDA kernel at 1 <= T <= 16
+# (_hdlab_mhc_small_m, opt-in).
 import os
 
 import torch
@@ -170,7 +173,7 @@ def _config(num_tokens):
 _SIDE: dict = {}
 _EVENTS: dict = {}
 _PENDING: list = []   # (event, keep-alive tensors) forked onto the side stream
-_DEFERRED: list = []  # sinkhorn launches waiting for the next all-reduce
+_DEFERRED: list = []  # Triton arguments or an opt-in CUDA launch waiting for all-reduce
 
 
 def _side_mode() -> str:
@@ -214,6 +217,38 @@ def dsv41_mhc_flush(on_side: bool = True) -> None:
             _dsv41_mhc_b[(num_tokens, 1)](*b_args, 2, num_warps=bw)
 
 
+_HDLAB_SMALL_M = os.environ.get("HDLAB_MHC_SMALL_M", "0") == "1"
+
+if _HDLAB_SMALL_M:
+    def _fork_cuda_sinkhorn(dev, launch, keep):
+        main = torch.cuda.current_stream(dev)
+        side = _SIDE.get(dev.index)
+        if side is None:
+            side = _SIDE[dev.index] = torch.cuda.Stream(device=dev)
+            _EVENTS[dev.index] = torch.cuda.Event()
+        ev = _EVENTS[dev.index]
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            launch()
+            ev.record(side)
+        _PENDING.append((ev, keep))
+
+
+    def dsv41_mhc_flush(on_side: bool = True) -> None:
+        """Launch deferred sinkhorns: forked beside the caller's next kernel, or inline."""
+        while _DEFERRED:
+            dev, num_tokens, b_args, bw, keep = _DEFERRED.pop(0)
+            if num_tokens is None:
+                if on_side:
+                    _fork_cuda_sinkhorn(dev, b_args, keep)
+                else:
+                    b_args()
+            elif on_side:
+                _fork_sinkhorn(dev, num_tokens, b_args, bw, keep)
+            else:
+                _dsv41_mhc_b[(num_tokens, 1)](*b_args, 2, num_warps=bw)
+
+
 def dsv41_mhc_join() -> None:
     """Make post/comb/pre_out safe to read on the current stream."""
     dsv41_mhc_flush(on_side=False)
@@ -246,11 +281,146 @@ except Exception:  # no vLLM (offline tests): "ar" degrades to a launch at the j
     pass
 
 
+# Small-M (1 <= T <= 16) CUDA chain (mhc_sm80.cu hdlab_mhc_fused_small_m):
+# post mapping + residual + collapse + mix GEMM + RMSNorm in one kernel, the
+# sinkhorn in hdlab_mhc_fused_small_m_sinkhorn deferred like B part 2 (or
+# inline in the same kernel when DSV41_MHC_SIDE=0).  Opt-in with
+# HDLAB_MHC_SMALL_M=1: on sm80 the Triton A + B(part 1) critical path measured
+# shorter (5.8 vs 7.8 us per boundary at T=1), so Triton stays the default.
+# HDLAB_MHC_SMALL_M_MAX caps T (<= 16).
+_HDLAB_SMALL_LIB = None
+_HDLAB_SMALL_READY: set = set()
+
+
+def _hdlab_small_lib():
+    global _HDLAB_SMALL_LIB
+    if _HDLAB_SMALL_LIB is None:
+        _HDLAB_SMALL_LIB = False
+        so = os.environ.get("HDLAB_SM80_KERNELS_LIB", "/opt/sm80-kernels/libsm80_kernels.so")
+        if os.path.isfile(so):
+            try:
+                import ctypes as ct
+                lib = ct.CDLL(so)
+                if all(hasattr(lib, n) for n in ("hdlab_mhc_fused_small_m", "hdlab_mhc_fused_small_m_sinkhorn",
+                                                 "hdlab_mhc_fused_small_m_workspace_bytes", "hdlab_mhc_fused_init")):
+                    lib.hdlab_mhc_fused_init.argtypes = [ct.c_int]
+                    lib.hdlab_mhc_fused_init.restype = ct.c_int
+                    lib.hdlab_mhc_fused_small_m_workspace_bytes.argtypes = [ct.c_int, ct.c_int]
+                    lib.hdlab_mhc_fused_small_m_workspace_bytes.restype = ct.c_size_t
+                    lib.hdlab_mhc_fused_small_m.argtypes = (
+                        [ct.c_void_p] * 16
+                        + [ct.c_size_t, ct.c_int, ct.c_int, ct.c_int]
+                        + [ct.c_float] * 5
+                        + [ct.c_int, ct.c_int, ct.c_void_p]
+                    )
+                    lib.hdlab_mhc_fused_small_m.restype = ct.c_int
+                    lib.hdlab_mhc_fused_small_m_sinkhorn.argtypes = (
+                        [ct.c_void_p] * 7 + [ct.c_int, ct.c_int] + [ct.c_float] * 4 + [ct.c_int, ct.c_void_p]
+                    )
+                    lib.hdlab_mhc_fused_small_m_sinkhorn.restype = ct.c_int
+                    _HDLAB_SMALL_LIB = lib
+            except OSError:
+                pass
+    return _HDLAB_SMALL_LIB
+
+
+def _hdlab_mhc_small_m(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
+                       rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value,
+                       sinkhorn_repeat, norm_weight, norm_eps, do_post):
+    """Opt-in CUDA path for 1 <= T <= 16, or None to use the Triton kernels."""
+    num_tokens, hc_mult, hidden = residual.shape
+    if not (1 <= num_tokens <= min(16, int(os.environ.get("HDLAB_MHC_SMALL_M_MAX", "16")))):
+        return None
+    dev = residual.device
+    inputs = (fn, hc_scale, hc_base, norm_weight, pre_mix)
+    if do_post:
+        inputs += (x, post_mix, res_mix)
+    if any(t is None or t.device != dev for t in inputs):
+        raise ValueError("mHC inputs must all be on the residual device")
+    if (tuple(fn.shape) != (24, 4 * hidden) or hc_scale.numel() != 3
+            or hc_base.numel() != 24 or norm_weight.numel() != hidden
+            or pre_mix.numel() != num_tokens * 4):
+        raise ValueError("invalid mHC input shape or element count")
+    if not (
+        hc_mult == 4 and hidden % 64 == 0 and int(sinkhorn_repeat) >= 1
+        and hidden > 0 and residual.is_cuda and residual.dtype == torch.bfloat16 and residual.is_contiguous()
+        and fn.dtype == torch.float32 and fn.is_contiguous()
+        and norm_weight.dtype == torch.bfloat16 and norm_weight.is_contiguous()
+        and pre_mix.dtype == torch.float32 and pre_mix.is_contiguous()
+        and hc_scale.dtype == torch.float32 and hc_scale.is_contiguous()
+        and hc_base.dtype == torch.float32 and hc_base.is_contiguous()
+    ):
+        return None
+    lib = _hdlab_small_lib()
+    if not lib:
+        return None
+    if torch.cuda.current_device() != dev.index:
+        return None
+    if dev.index not in _HDLAB_SMALL_READY:
+        if torch.cuda.is_current_stream_capturing() or lib.hdlab_mhc_fused_init(dev.index) != 0:
+            return None
+        _HDLAB_SMALL_READY.add(dev.index)
+    if do_post:
+        if x is None or x.dtype != torch.bfloat16 or post_mix.dtype != torch.float32 or res_mix.dtype != torch.float32:
+            return None
+        xin = x.reshape(num_tokens, hidden).contiguous()
+        post_in = post_mix.reshape(num_tokens, 4).contiguous()
+        comb_in = res_mix.reshape(num_tokens, 16).contiguous()
+        res_out = torch.empty_like(residual)
+        x_ptr, pm_ptr, cm_ptr, ro_ptr = xin.data_ptr(), post_in.data_ptr(), comb_in.data_ptr(), res_out.data_ptr()
+    else:
+        res_out = residual
+        x_ptr = pm_ptr = cm_ptr = ro_ptr = 0
+    ws_bytes = int(lib.hdlab_mhc_fused_small_m_workspace_bytes(num_tokens, hidden))
+    ws = torch.empty((ws_bytes + 3) // 4, dtype=torch.float32, device=dev)
+    layer_input = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=dev)
+    post = torch.empty(num_tokens, 4, dtype=torch.float32, device=dev)
+    comb = torch.empty(num_tokens, 16, dtype=torch.float32, device=dev)
+    pre_out = torch.empty(num_tokens, 4, dtype=torch.float32, device=dev)
+    # Same side-stream policy as the Triton path: the Sinkhorn (only needed by
+    # the next boundary) leaves the critical path unless DSV41_MHC_SIDE=0.
+    mode = _side_mode()
+    rc = lib.hdlab_mhc_fused_small_m(
+        x_ptr, residual.data_ptr(), pm_ptr, cm_ptr, pre_mix.data_ptr(), fn.data_ptr(),
+        hc_scale.data_ptr(), hc_base.data_ptr(), norm_weight.data_ptr(),
+        ro_ptr, layer_input.data_ptr(), post.data_ptr(), comb.data_ptr(), pre_out.data_ptr(), 0,
+        ws.data_ptr(), ws_bytes, num_tokens, hidden, 1 if do_post else 0,
+        float(rms_eps), float(norm_eps), float(hc_pre_eps), float(hc_sinkhorn_eps),
+        float(hc_post_mult_value), int(sinkhorn_repeat), 0 if mode == "0" else 1,
+        torch.cuda.current_stream(dev).cuda_stream,
+    )
+    if rc != 0:
+        return None
+    if mode != "0":
+        sk_args = (ws.data_ptr(), hc_scale.data_ptr(), hc_base.data_ptr(), post.data_ptr(), comb.data_ptr(),
+                   pre_out.data_ptr(), 0, num_tokens, hidden, float(rms_eps), float(hc_pre_eps),
+                   float(hc_sinkhorn_eps), float(hc_post_mult_value), int(sinkhorn_repeat))
+
+        def launch():
+            with torch.cuda.device(dev):
+                _rc = lib.hdlab_mhc_fused_small_m_sinkhorn(*sk_args, torch.cuda.current_stream(dev).cuda_stream)
+                if _rc != 0:
+                    raise RuntimeError(f"deferred mHC Sinkhorn failed on {dev} (rc={_rc})")
+
+        keep = (ws, post, comb, pre_out, hc_scale, hc_base)
+        if mode == "ar":
+            _DEFERRED.append((dev, None, launch, None, keep))
+        else:
+            _fork_cuda_sinkhorn(dev, launch, keep)
+    return (res_out, post.unsqueeze(-1), comb.view(num_tokens, 4, 4), layer_input, pre_out)
+
+
 def dsv41_mhc_post_pre(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
                        rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value,
                        sinkhorn_repeat, norm_weight, norm_eps, do_post=True):
     """Returns (residual_out, post_mix (T,4,1), comb (T,4,4), layer_input, pre_mix_out)."""
     num_tokens, hc_mult, hidden = residual.shape
+    if _HDLAB_SMALL_M:
+        _small = _hdlab_mhc_small_m(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
+                                    rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value,
+                                    sinkhorn_repeat, norm_weight, norm_eps, do_post)
+        if _small is not None:
+            return _small
     assert hc_mult == 4 and residual.is_contiguous() and residual.dtype == torch.bfloat16
     n_out = fn.shape[0]
     assert fn.dtype == torch.float32 and fn.is_contiguous() and fn.shape[1] == 4 * hidden

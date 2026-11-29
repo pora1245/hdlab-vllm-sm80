@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Install optional SM80 decode inverse RoPE after the prefill TBO patch."""
+import ast
+from pathlib import Path
+import sys
+import tempfile
+
+
+def _sub(text, old, new, what):
+    # Validate installed forms too. A marker alone cannot establish a signature.
+    installed = text.count(new)
+    remaining = text.replace(new, "") if installed else text
+    if installed == 1 and old not in remaining:
+        return text
+    if installed or text.count(old) != 1:
+        raise RuntimeError(f"Decode inverse RoPE: missing, duplicate or partial anchor ({what})")
+    return text.replace(old, new, 1)
+
+
+def patch_ops(s):
+    _ir_kw = """    inv_rope_positions: torch.Tensor | None = None,
+    inv_rope_cos_sin: torch.Tensor | None = None,
+    inv_rope_done: list | None = None,
+"""
+    # (a) _rocm_sparse_attn_decode_ragged_triton signature
+    s = _sub(s, """    out: torch.Tensor | None = None,
+    extra_cache_nan_free: bool = False,
+    adaptive_splits: bool = False,
+) -> torch.Tensor:
+    fp8_lut = get_e4m3fn_bf16_lut(q.device)""", """    out: torch.Tensor | None = None,
+    extra_cache_nan_free: bool = False,
+    adaptive_splits: bool = False,
+""" + _ir_kw + """) -> torch.Tensor:
+    fp8_lut = get_e4m3fn_bf16_lut(q.device)""", "ragged signature")
+    # (b) bind the fused entry point when the library is loaded
+    s = _sub(s, """                    _mdlib.sm80_sparse_mla_decode.restype = _ct.c_int
+""", """                    _mdlib.sm80_sparse_mla_decode.restype = _ct.c_int
+                    # HDLAB_MLA_DECODE_INV_ROPE: same arguments + positions, cos_sin, cs_stride, rope_dim,
+                    # pos_is_i32, unfused_rounding, stream
+                    if hasattr(_mdlib, "sm80_sparse_mla_decode_inv_rope"):
+                        _mdlib.sm80_sparse_mla_decode_inv_rope.argtypes = (
+                            _mdlib.sm80_sparse_mla_decode.argtypes[:-1]
+                            + [_ct.c_void_p, _ct.c_void_p, _ct.c_int64, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_void_p]
+                        )
+                        _mdlib.sm80_sparse_mla_decode_inv_rope.restype = _ct.c_int
+""", "argtypes")
+    # (c) the call: try the fused entry point first
+    s = _sub(s, """            _rc = _mdlib.sm80_sparse_mla_decode(
+                q.data_ptr(),
+                main_cache.data_ptr(),""", """            _dec_args = (
+                q.data_ptr(),
+                main_cache.data_ptr(),""", "call head")
+    s = _sub(s, """                _he,
+                1 if has_attn_sink else 0,
+                0,
+                torch.cuda.current_stream(q.device).cuda_stream,
+            )
+            if _rc == 0:
+                return out""", """                _he,
+                1 if has_attn_sink else 0,
+                0,
+            )
+            _dec_stream = torch.cuda.current_stream(q.device).cuda_stream
+            if (
+                inv_rope_positions is not None
+                and inv_rope_cos_sin is not None
+                and _hdlab_mlad_os.environ.get("HDLAB_MLA_DECODE_FUSE_INV_ROPE", "0") == "1"
+                and hasattr(_mdlib, "sm80_sparse_mla_decode_inv_rope")
+                and inv_rope_cos_sin.dtype == torch.float32
+                and inv_rope_cos_sin.dim() == 2
+                and inv_rope_cos_sin.shape[-1] == rope_head_dim
+                and inv_rope_cos_sin.stride(-1) == 1
+                and inv_rope_cos_sin.device == q.device
+                and inv_rope_positions.dtype in (torch.int64, torch.int32)
+                and inv_rope_positions.is_contiguous()
+                and inv_rope_positions.device == q.device
+                and inv_rope_positions.numel() >= num_queries
+            ):
+                # HDLAB_MLA_DECODE_INV_ROPE: inverse GPT-J RoPE fused into the decode's final BF16 store
+                _rc = _mdlib.sm80_sparse_mla_decode_inv_rope(
+                    *_dec_args,
+                    inv_rope_positions.data_ptr(),
+                    inv_rope_cos_sin.data_ptr(),
+                    int(inv_rope_cos_sin.stride(0)),
+                    int(rope_head_dim),
+                    1 if inv_rope_positions.dtype == torch.int32 else 0,
+                    0 if _hdlab_mlad_os.environ.get("HDLAB_MLA_DECODE_INV_ROPE_EXACT", "1") == "0" else 1,
+                    _dec_stream,
+                )
+                if _rc == 0:
+                    if inv_rope_done is not None:
+                        inv_rope_done[0] = True
+                    return out
+            _rc = _mdlib.sm80_sparse_mla_decode(*_dec_args, _dec_stream)
+            if _rc == 0:
+                return out""", "call tail")
+    # (d) _rocm_sparse_attn_decode_triton: signature + pass-through
+    s = _sub(s, """    out: torch.Tensor | None = None,
+    extra_cache_nan_free: bool = False,
+    adaptive_splits: bool = False,
+) -> torch.Tensor:
+    if main_ragged_indices is None or main_ragged_indptr is None:""", """    out: torch.Tensor | None = None,
+    extra_cache_nan_free: bool = False,
+    adaptive_splits: bool = False,
+""" + _ir_kw + """) -> torch.Tensor:
+    if main_ragged_indices is None or main_ragged_indptr is None:""", "triton signature")
+    s = _sub(s, """        out=out,
+        extra_cache_nan_free=extra_cache_nan_free,
+        adaptive_splits=adaptive_splits,
+    )""", """        out=out,
+        extra_cache_nan_free=extra_cache_nan_free,
+        adaptive_splits=adaptive_splits,
+        inv_rope_positions=inv_rope_positions,
+        inv_rope_cos_sin=inv_rope_cos_sin,
+        inv_rope_done=inv_rope_done,
+    )""", "triton -> ragged call")
+    # (e) rocm_sparse_attn_decode: signature + pass-through (only when writing straight into `output`)
+    s = _sub(s, """    output: torch.Tensor,
+    extra_cache_nan_free: bool = False,
+    adaptive_splits: bool = False,
+) -> None:""", """    output: torch.Tensor,
+    extra_cache_nan_free: bool = False,
+    adaptive_splits: bool = False,
+""" + _ir_kw + """) -> None:""", "public signature")
+    s = _sub(s, """        out=direct_out,
+        extra_cache_nan_free=extra_cache_nan_free,
+        adaptive_splits=adaptive_splits,
+    )""", """        out=direct_out,
+        extra_cache_nan_free=extra_cache_nan_free,
+        adaptive_splits=adaptive_splits,
+        inv_rope_positions=inv_rope_positions if direct_out is not None else None,
+        inv_rope_cos_sin=inv_rope_cos_sin if direct_out is not None else None,
+        inv_rope_done=inv_rope_done if direct_out is not None else None,
+    )""", "public -> triton call")
+    return s
+
+
+def patch_rocm(s):
+    s = _sub(s, """        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
+
+        if attn_metadata is None:""", """        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
+        # HDLAB_MLA_DECODE_INV_ROPE: set below only when the whole step was rotated by the decode kernel
+        self._hdlab_skip_inv_rope = False
+
+        if attn_metadata is None:""", "forward_mqa head")
+    s = _sub(s, """        if num_decodes > 0:
+            self._forward_decode(
+                q=q[:num_decode_tokens],
+                kv_cache=self_kv_cache,
+                swa_metadata=swa_metadata,
+                attn_metadata=rocm_metadata,
+                swa_only=swa_only,
+                output=output[:num_decode_tokens],
+            )""", """        if num_decodes > 0:
+            # Decode-only steps hand positions + cos|sin to the decode kernel (fused inverse RoPE); a mixed
+            # step keeps the separate _o_proj rotation because its prefill rows are not rotated.
+            import os
+            _ir_dec = [False]
+            self._hdlab_decode_inv_rope = (
+                (positions[:num_decode_tokens], self.rotary_emb.cos_sin_cache, _ir_dec)
+                if num_prefills == 0 and os.environ.get("HDLAB_MLA_DECODE_FUSE_INV_ROPE", "0") == "1"
+                else None
+            )
+            try:
+                self._forward_decode(
+                    q=q[:num_decode_tokens],
+                    kv_cache=self_kv_cache,
+                    swa_metadata=swa_metadata,
+                    attn_metadata=rocm_metadata,
+                    swa_only=swa_only,
+                    output=output[:num_decode_tokens],
+                )
+            finally:
+                self._hdlab_decode_inv_rope = None
+            self._hdlab_skip_inv_rope = num_prefills == 0 and bool(_ir_dec[0])""", "forward_mqa decode call")
+    s = _sub(s, """        rocm_sparse_attn_decode(
+            q=q,
+            kv_cache=kv_cache,
+            swa_k_cache=self.swa_cache_layer.kv_cache,""", """        _hdlab_ir = getattr(self, "_hdlab_decode_inv_rope", None)
+        rocm_sparse_attn_decode(
+            inv_rope_positions=_hdlab_ir[0] if _hdlab_ir else None,
+            inv_rope_cos_sin=_hdlab_ir[1] if _hdlab_ir else None,
+            inv_rope_done=_hdlab_ir[2] if _hdlab_ir else None,
+            q=q,
+            kv_cache=kv_cache,
+            swa_k_cache=self.swa_cache_layer.kv_cache,""", "_forward_decode call")
+    return s
+
+
+def patch_attention(s):
+    s = _sub(s, """        # Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
+        return self._o_proj(o, positions)""", """        # Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
+        # HDLAB_MLA_DECODE_INV_ROPE: the flag set by forward_mqa applies to this one _o_proj call only.
+        try:
+            return self._o_proj(o, positions)
+        finally:
+            self._hdlab_skip_inv_rope = False""", "attention forward tail")
+    return s
+
+
+def _check_signatures(source):
+    tree = ast.parse(source)
+    for name in ("rocm_sparse_attn_decode", "_rocm_sparse_attn_decode_triton",
+                 "_rocm_sparse_attn_decode_ragged_triton"):
+        functions = [f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == name]
+        if len(functions) != 1:
+            raise RuntimeError(f"Expected one definition of {name}")
+        args = functions[0].args
+        defaults = dict(zip((a.arg for a in reversed(args.args)), reversed(args.defaults)))
+        for kw in ("inv_rope_positions", "inv_rope_cos_sin", "inv_rope_done"):
+            default = defaults.get(kw)
+            if not isinstance(default, ast.Constant) or default.value is not None:
+                raise RuntimeError(f"{name} requires optional keyword {kw}")
+
+
+def install(root):
+    ops = root / "v1/attention/ops/rocm_aiter_mla_sparse.py"
+    model = root / "models/deepseek_v4_1"
+    attention = model / "attention.py"
+    rocm = model / "amd/rocm.py"
+    source = ops.read_text() if ops.exists() else ""
+    if "HDLAB_MLA_DECODE_CUDA" not in source:
+        if any(p.exists() and "HDLAB_MLA_DECODE_INV_ROPE" in p.read_text() for p in (ops, attention, rocm)):
+            raise RuntimeError("Installed decode inverse RoPE wiring is missing its CUDA ops prerequisite")
+        return
+
+    patched_ops = patch_ops(source)
+    _check_signatures(patched_ops)
+    # These consumers must already honor the prefill projection skip flag.
+    for path, anchor in (
+        (rocm, 'skip_inv_rope=bool(getattr(self, "_hdlab_skip_inv_rope", False))'),
+        (model / "ampere/ampere_sparse.py", 'o_ref = o if getattr(self, "_hdlab_skip_inv_rope", False) else'),
+    ):
+        if not path.is_file() or path.read_text().count(anchor) != 1:
+            raise RuntimeError(f"Missing projection skip hook in {path.name}")
+    if not attention.is_file():
+        raise RuntimeError("Missing attention.py")
+
+    # Preflight all three files before the first write. Publish complete files,
+    # callee and projection cleanup first, caller last (safe across interruption).
+    edits = {ops: patched_ops, attention: patch_attention(attention.read_text()), rocm: patch_rocm(rocm.read_text())}
+    for path, updated in edits.items():
+        compile(updated, str(path), "exec")
+    for path, updated in edits.items():
+        if updated == path.read_text():
+            continue
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+            staged = Path(tmp.name)
+            try:
+                tmp.write(updated)
+                tmp.flush()
+                staged.chmod(path.stat().st_mode)
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    install(Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/usr/local/lib/python3.12/dist-packages/vllm"))
