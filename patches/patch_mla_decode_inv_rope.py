@@ -136,6 +136,13 @@ def patch_ops(s):
 
 
 def patch_rocm(s):
+    s = _sub(s, "from vllm.forward_context import get_forward_context",
+             "from vllm.config import CompilationMode, CUDAGraphMode\n"
+             "from vllm.forward_context import get_forward_context", "graph modes")
+    s = _sub(s, "        self._has_kv_transfer = vllm_config.kv_transfer_config is not None",
+             "        self._has_kv_transfer = vllm_config.kv_transfer_config is not None\n"
+             "        self._hdlab_uncompiled = vllm_config.compilation_config.mode == CompilationMode.NONE",
+             "projection compilation mode")
     s = _sub(s, """        forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
 
@@ -145,6 +152,24 @@ def patch_rocm(s):
         self._hdlab_skip_inv_rope = False
 
         if attn_metadata is None:""", "forward_mqa head")
+    # Upgrade an already-installed v8 caller as well as a fresh image.
+    v8_gate = 'if num_prefills == 0 and os.environ.get("HDLAB_MLA_DECODE_FUSE_INV_ROPE", "0") == "1"'
+    mode_terms = """                    and getattr(self, "_hdlab_uncompiled", False)
+                    and getattr(forward_context, "cudagraph_runtime_mode", None) in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)"""
+    gate = """if (
+                    num_prefills == 0
+                    and num_decode_tokens == output.shape[0]
+                    and os.environ.get("HDLAB_MLA_DECODE_FUSE_INV_ROPE", "0") == "1"
+                    # The Python skip flag can only couple kernels executed eagerly
+                    # together or recorded together in one FULL graph.
+""" + mode_terms + """
+                )"""
+    if v8_gate in s:
+        s = _sub(s, v8_gate, gate, "v8 decode fusion gate")
+    previous_terms = """                    and self._hdlab_uncompiled
+                    and forward_context.cudagraph_runtime_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)"""
+    if previous_terms in s:
+        s = _sub(s, previous_terms, mode_terms, "decode fusion gate attributes")
     s = _sub(s, """        if num_decodes > 0:
             self._forward_decode(
                 q=q[:num_decode_tokens],
@@ -160,7 +185,7 @@ def patch_rocm(s):
             _ir_dec = [False]
             self._hdlab_decode_inv_rope = (
                 (positions[:num_decode_tokens], self.rotary_emb.cos_sin_cache, _ir_dec)
-                if num_prefills == 0 and os.environ.get("HDLAB_MLA_DECODE_FUSE_INV_ROPE", "0") == "1"
+                """ + gate + """
                 else None
             )
             try:

@@ -9,7 +9,7 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
 - **Run DeepSeek-V4.1-Flash with 32–128 GiB of host RAM instead of 256+ GiB**: stream Engram embedding tables from NVMe with optional RAM caching (`hybrid` cuts container RAM from ~204 GiB to ~128–131 GiB including 16 GiB CPU KV cache; pure `nvme` runs in **~20.5 GiB** container RAM post page-cache eviction while still achieving **`1,325.3 tok/s`** at `c=32` and **`8,111.4 tok/s`** on 32K prefill). Cross-chunk L14 NVMe prefetch, non-power-of-2 CLOCK `RowCache` (`1.85x` capacity), lock-free async I/O error checks, and `io_uring` `IORING_OP_READ_FIXED` + `IOSQE_FIXED_FILE` + CQ batching keep cold 32K natural-text prefill at **`7,315.7 tok/s`** in `hybrid`.
 - **Accelerate 4-GPU TP4 inference on non-NVLink PCIe servers**: replace BF16 NCCL AllReduce across decode and prefill (`24..3072` rows) with vectorized block-64 INT8 Copy-Engine DMA collectives — 1-round one-shot CE-DMA for small decode batches (`M <= 64`, `46.5–84.2 µs`/AR), 2-round single-shot for `M=65..3072`, fused `q8_begin` + `q8_sync` barriers, fused `q8_unpack + signal(q8_done) + mHC post-collapse + RMSNorm`, and fused MoE `q8_moe_sum_pack` (`HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `bit_diff=0` across all 4 ranks). Supports `ce-int8`, dual-PEX `ce-int8-hier`, or `auto` topology detection via `nvidia-smi topo -m`.
 - **Offload evicted KV caches to host CPU RAM (shared memory)**: `patches/patch_offload_dsv41.py` unlocks vLLM's native `OffloadingConnector` on DeepSeek-V4.1 (`UniformTypeKVCacheSpecs(CircularBufferSpec)` + 4x deduplicated replicated MLA shared memory mmap at `21–25 GB/s`), reloading a 32K VRAM-evicted prompt in **`0.179 s`** (`25.6x` faster vs `4.583 s` cold prefill) and a 66K prompt in **`0.365 s`** (`42.3x` faster).
-- **Accelerate SM80 decode and prefill** with 8 Apache-2.0 CUDA kernel modules, TP-local greedy argmax, Causal Edge-4 Compute↔CE-DMA prefill overlap, and DSpark adaptive verification. v8 reaches **`1,569.3 tok/s`** at `c=32` (non-Korean average) and **`15,906.4 tok/s`** on synthetic 32K prefill with exact CED.
+- **Accelerate SM80 decode and prefill** with 8 Apache-2.0 CUDA kernel modules, TP-local greedy argmax, Causal Edge-4 Compute↔CE-DMA prefill overlap, and DSpark adaptive verification. v8 reaches **`1,598.4 tok/s`** at `c=32` (non-Korean average) and **`15,985.9 tok/s`** on synthetic 32K prefill with exact CED.
 - **Use only the pieces you need**: each extension has its own `Makefile` and idempotent patch script; compiled module flags are recorded to `hdlab-capabilities.env` and automatically respected by `scripts/run-hdlab.sh`.
 - **Keep interactive chat fast during heavy batch loads** *(separate branch)*: see [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive).
 
@@ -70,9 +70,13 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
 
 The v8 additions are Apache-2.0 clean-room implementations. The CUDA kernels have 0 B of local-memory spill on `sm_80`.
 
+With SM80 kernels enabled, `scripts/run-hdlab.sh` sets `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` and `HDLAB_MHC_SMALL_M=1` by default. The runtime patches use `0` for either variable when it is unset.
+
 - **Graph-safe mid-M grouped MXFP4 MoE** (`M=48..192`, `HDLAB_SM80_MID_M_MOE=1` by default) uses 4-stage `cp.async`, `ldmatrix.x4`, and fused router BM8/BM16 handoff with 0 B of extra capture VRAM. A warp-uniform `__all_sync` scale vote fixes latent divergence in `small_m::dot`. The path preserves `MarlinExperts.moe_sum` and `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`.
 - **Native SM80 paged decode MQA logits** (`HDLAB_PAGED_MQA_CUDA=1` by default) run up to `2.87x` faster than Triton on `B=96` flattened adaptive verification shapes.
-- **Large-M `wo_a` inter-CTA Split-K** (`M >= 48`) uses swapped-MMA shared memory and fixed-order FP32 reduction with one reusable `8 MiB` workspace per device. Decode MLA can fuse inverse GPT-J RoPE via `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` (default `0`).
+- **Large-M `wo_a` inter-CTA Split-K** (`M >= 48`) uses swapped-MMA shared memory and fixed-order FP32 reduction with one reusable `8 MiB` workspace per device.
+- **Fix #3, piecewise-graph-safe decode inverse RoPE fusion**, fuses inverse GPT-J RoPE into the sparse MLA BF16 store for decode-only batches under `CompilationMode.NONE` and CUDA graph runtime mode `FULL` or `NONE`. Piecewise CUDA graphs retain the separate rotation.
+- **Fix #7, split-token small-M mHC chain**, uses `hdlab_mhc_small_m_split_norm` for eligible post-mapped boundaries at `T ∈ {1, 4, 6, 8}`, followed by deferred Sinkhorn. The split-norm kernel has 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 - **Fused mHC Split-K mix with register-resident Sinkhorn-24** (`HDLAB_MHC_MIX_SK_FUSED=1` by default) saves 84 launches per step. The **top-K-only small-M router** (`HDLAB_ROUTER_TOPK_ONLY=1` by default) saves 40 launches per step.
 - **Bounded DeepSeek-V4.1 EPLB** is opt-in via `--enable-eplb` (`HDLAB_SM_EPLB=on` in the launcher). It uses at most `8 MiB` of pinned host memory for cycle swaps, zero GPU staging, and a per-step move budget. `mxfp8_sm80.cu` also caches SM counts atomically per device. [`patch_eplb_dsv41.py`](patches/patch_eplb_dsv41.py)
 
@@ -142,23 +146,24 @@ Non-`ram` Engram modes use Linux `io_uring_setup`, which requires `--security-op
 
 ### v8 end-to-end serving
 
-Measured on `hdlab:v8` with four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NODE` topology), DeepSeek-V4.1-Flash, TP4+EP4, DSpark 5-token adaptive verification, and `HDLAB_PREFILL_CED_MODE=exact`.
+Measured on `hdlab:v8` with four NVIDIA CMP 170HX GPUs (SM80, PCIe Gen4 x16, `NODE` topology), DeepSeek-V4.1-Flash, TP4+EP4, DSpark 5-token adaptive verification, and `HDLAB_PREFILL_CED_MODE=exact`.
 
 | Decode concurrency | Non-Korean avg | Coding | Math/JSON | EN Prose | KR Mixed |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `c=32` | **1,569.3** | 1,704.1 | 1,639.5 | 1,364.4 | 1,460.0 |
-| `c=8` | **732.0** | 789.3 | 770.7 | — | — |
-| `c=1` | **244.6** | 239.8 | 310.7 | 183.2 | — |
+| `c=32` | **1,598.4** | 1,750.5 | 1,638.0 | 1,406.8 | 1,448.0 |
+| `c=16` | **1,120.4** | 1,227.0 | 1,182.0 | 952.3 | 971.0 |
+| `c=8` | **722.8** | 790.1 | 775.8 | 602.4 | 630.2 |
+| `c=1` | **237.2** | 233.7 | 306.8 | 171.2 | 163.8 |
 
-Decode rates are in tok/s. The non-Korean average covers Coding, Math/JSON, and EN Prose. At `c=32`, v8 gains **81.1–91.3 tok/s** over v7 runs at `1,488.2` and `1,478.0 tok/s`. The gain over the historical v7 result of `1,492.1 tok/s` is **77.2 tok/s**.
+Decode rates are in tok/s. The non-Korean average covers Coding, Math/JSON, and EN Prose. At `c=32`, v8 gains **106–120 tok/s** over v7 (`1,478–1,492 tok/s`). At `c=1`, steady decode took `15.3 ms/step`, and the fixed-prompt run reached `250.8 tok/s`. Variation in speculative `accept_len` drove the throughput variance.
 
 | Exact CED prefill | Throughput |
 | :--- | ---: |
-| `SYN_8K` | 13,460.9 tok/s |
-| `SYN_32K` | 15,906.4 tok/s |
-| `NAT_32K` | 14,683.9 tok/s |
+| `SYN_8K` | 13,421.1 tok/s |
+| `SYN_32K` | 15,985.9 tok/s |
+| `NAT_32K` | 14,653.8 tok/s |
 
-GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed at `13,135.5 tok/s`, and all `8/8` 32K long-context quality checks passed. All five prefix-cache branches passed with `0%` pollution, and CPU KV offload passed exact-match verification. The run recorded `Xid=0` and zero OOM retries.
+GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed at `14,394.0 tok/s`, and all `8/8` 32K quality checks passed. Exact CED recorded `0%` cache pollution (`ALL_PASS=True`). CPU KV offload verification returned `exact=True` and `exact_match=True`. The run recorded `Xid=0` and `OOM=0`.
 
 ### Historical end-to-end serving (v1–v7)
 
