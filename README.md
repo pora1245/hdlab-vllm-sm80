@@ -55,11 +55,11 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
   - `patches/patch_prefill_tbo.py`: 4-edge 2-microbatch Compute↔CE-DMA prefill overlap + Causal Edge-4 MLA overlap with 10-field `ragged_key` alignment.
   - `patches/patch_v2_greedy_argmax.py`: TP-local greedy argmax for V2 `GPUModelRunner` + DSpark speculator (16B/row `small_ag_lastdim` + TP-sliced `markov_w2`, eliminating `49.6 MB` full-vocab AllGather).
   - `patches/patch_moe_epilogue.py`: Fused MoE weighted sum + shared expert add + INT8 block-64 pack (`q8_moe_sum_pack`, `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`).
-  - `patches/patch_prefill_layer20.py`: Opt-in (`HDLAB_PREFILL_LAYER20_PRUNE=1`, default `0`) experimental approximate intermediate-chunk Layer-20 prefill pruning (disabled by default to preserve exact 40-layer Prefix Cache / CPU KV Offload semantics).
+  - `patches/patch_prefill_layer20.py`: **Causal Encoder-Decoder (CED) prefill acceleration (`HDLAB_PREFILL_CED_MODE=exact|fast|off`, default `exact`)** with zero cache pollution under GPU prefix caching and CPU RAM KV offloading. Because DeepSeek-V4.1-Flash's `kv_source_layer_ids = [2, 8, 14, 20]`, `engram_layer_ids = [1, 14]`, and upper layers `20..39` share layer 20's KV/indexer-K cache and only maintain local `128`-token sliding-window caches, `exact` runs layers `0..20` (`write_kv_only()` at L20) on prefix tokens `[0 .. split_pos)` and runs all 40 layers on the trailing exact receptive-field tail (`2,560` tokens = `20 × 128`, covering all `20 × 127 + 1 = 2,541` causal SWA hops -> mathematically exact final-token/decode state), lifting 32K prefill to **`16,155.7 tok/s`** (`+79%` vs full 40L). The scheduler tracks verified full-SWA block hashes so multi-turn hits require **0 replay tokens**, while mid-prefix branches roll back via capped lookup (both GPU prefix cache and `OffloadingConnector`) and clamp per-request upper-layer SWA to `>= swa_valid_from`. Opt-in `fast` (`128`-token tail, still zero cache pollution) reaches **`16,285.6 tok/s`** on 33.6K and **`16,242.7 tok/s`** on 47K; `off` runs full 40 layers on every token.
   - Plain-text Apache-2.0 SM80 base patches under `patches/sm80/` (`apply_sm80_patches.sh`) for transparent from-source builds on upstream vLLM.
 
 ### 5. Host RAM Launcher & Verification — [`scripts/run-hdlab.sh`](scripts/run-hdlab.sh), [`tests/verify_all.sh`](tests/verify_all.sh)
-- Exposes single-env toggles for Engram mode (`HDLAB_ENGRAM_MODE`), PCIe collective mode (`HDLAB_PCIE_AR_IMPL=auto|off|ce-int8|ce-int8-hier`), CPU KV cache size (`HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>`), adaptive verification (`HDLAB_ADAPTIVE_VERIFICATION=true|false`), and SM-weighted EPLB (`HDLAB_SM_EPLB=auto|on|off`).
+- Exposes single-env toggles for Engram mode (`HDLAB_ENGRAM_MODE`), PCIe collective mode (`HDLAB_PCIE_AR_IMPL=auto|off|ce-int8|ce-int8-hier`), CPU KV cache size (`HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>`), adaptive verification (`HDLAB_ADAPTIVE_VERIFICATION=true|false`), CED prefill mode (`HDLAB_PREFILL_CED_MODE=exact|fast|off`, default `exact`), and SM-weighted EPLB (`HDLAB_SM_EPLB=auto|on|off`).
 - Automatically reads `/opt/hdlab-capabilities.env` from the target image so disabled build modules are cleanly gated at launch time, and passes `--init` to prevent zombie process leaks on shutdown.
 - Includes `tools/drop-model-pagecache.c` (`posix_fadvise(..., POSIX_FADV_DONTNEED)`) and one-click `tests/verify_all.sh`.
 
@@ -155,15 +155,15 @@ Primary decode throughput is measured via exact `usage.completion_tokens` on **3
 Per-category `c=32` non-Korean breakdown (`v7 hybrid`, `320` completion tokens × 32 workers = `10,240` tokens per category):
 - `CODING`: **`1,597.4 tok/s`** (`49.92 tok/s/worker`) · `MATH_JSON`: **`1,561.9 tok/s`** (`48.81 tok/s/worker`) · `EN_PROSE`: **`1,317.1 tok/s`** (`41.16 tok/s/worker`) · 3-category mean: **`1,492.1 tok/s`** (`46.63 tok/s/worker`).
 
-#### Opt-in intermediate-chunk prefill pruning (`HDLAB_PREFILL_PRUNE_LAYER=0|20..39`, default `0`)
+#### Causal Encoder-Decoder (CED) prefill acceleration (`HDLAB_PREFILL_CED_MODE=exact|fast|off`, default `exact`)
 
-Evaluated on 8 identical 32K natural-prose QA prompts (`33.1K–34.4K` tokens, `--no-enable-prefix-caching`, `temperature=0.0`, `max_tokens=512`, `v7 hybrid`; automatically disabled when prefix caching or KV offloading is active):
+Measured on `v7 hybrid` with `--enable-prefix-caching` and `16 GiB` CPU RAM KV offloading both **ON** (4x CMP 170HX, TP4+EP4):
 
-| Mode | Pure 32K Prefill (`34,348` tok) | Speedup vs `L0` | 32K QA Pass | Top-1 Token Match vs `L0` | Exact Full-Answer Match vs `L0` | Mean Token Position Match / Common Prefix |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`L0` (Default, 100% Exact 40L)** | **8,366.4 tok/s** (`4.105 s`) | 1.00x | **8/8** | 8/8 (ref) | 8/8 (ref) | 100.0% |
-| `L30` (`HDLAB_PREFILL_PRUNE_LAYER=30`) | **11,194.3 tok/s** (`3.068 s`) | **1.34x** | **8/8** | **8/8** | **6/8** | 52.5% / 60.1 tok |
-| `L20` (`HDLAB_PREFILL_PRUNE_LAYER=20`) | **16,333.6 tok/s** (`2.103 s`) | **1.95x** | **8/8** | **8/8** | **6/8** | 60.1% / 78.6 tok |
+| Mode | `SYN_8K` Prefill | `SYN_32K` Prefill | `NAT_32K` Prefill | 32K QA / 43K Needle | Multi-Turn / Mid-Prefix / CPU KV Reload | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`exact` *(default)*** | **13,342.4 tok/s** (`0.632 s`) | **16,155.7 tok/s** (`2.082 s`, **1.79x**) | **14,793.2 tok/s** (`2.120 s`, **1.79x**) | **8/8 QA** + **43K Needle PASS** | **ALL PASS** (`0` replay on multi-turn, `0.393 s` CPU reload, `0` pollution) | Exact `2,560`-tok 40L SWA tail (`\|Δlp0\| <= 1.7e-5` vs `off`, `Decode c=32 1,478.0 tok/s`) |
+| `fast` *(opt-in max speed)* | **14,500.3 tok/s** *(11.6K)* | **16,285.6 tok/s** *(33.6K)* / **16,242.7** *(47K)* | — | **PASS** | **ALL PASS** (`0.383 s` CPU reload, `0` pollution) | `128`-tok 40L SWA tail, zero unpopulated SWA reads |
+| `off` *(opt-in full 40L)* | **9,144.0 tok/s** (`0.922 s`) | **9,008.7 tok/s** (`3.733 s`) | **8,279.3 tok/s** (`3.788 s`) | **8/8 QA** + **37K Needle PASS** | **ALL PASS** (`0.179 s` CPU reload) | Runs all 40 layers on every prefill token |
 
 ### 4-GPU PCIe AllReduce microbenchmark
 
