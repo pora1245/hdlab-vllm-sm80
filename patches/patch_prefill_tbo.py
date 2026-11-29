@@ -77,6 +77,7 @@ if "HDLAB_PREFILL_TBO_EDGE1" not in s2:
                 _comm = _tbo_ctx["comm"]
                 _q8_fuse = _tbo_ctx.get("q8_fuse", False)
                 _kv_3d = kv.view(-1, 1, q.shape[-1])
+                _ir_A = [False]
                 rocm_sparse_attn_prefill(
                     q=q[:_m0],
                     kv=_kv_3d,
@@ -90,7 +91,11 @@ if "HDLAB_PREFILL_TBO_EDGE1" not in s2:
                     output=output[:_m0],
                     ragged_indices=ragged_indices,
                     ragged_indptr=ragged_indptr[: _m0 + 1],
+                    inv_rope_positions=positions[:_m0],
+                    inv_rope_cos_sin=self.rotary_emb.cos_sin_cache,
+                    inv_rope_done=_ir_A,
                 )
+                self._hdlab_skip_inv_rope = _ir_A[0]
                 _comm._hdlab_defer_ar_active = True
                 _comm._hdlab_defer_ar_count = 0
                 try:
@@ -99,6 +104,7 @@ if "HDLAB_PREFILL_TBO_EDGE1" not in s2:
                     )
                 finally:
                     _comm._hdlab_defer_ar_active = False
+                    self._hdlab_skip_inv_rope = False
                 assert _comm._hdlab_defer_ar_count == 1, (
                     f"HDLAB TBO Edge1A expected 1 deferred AR, got {_comm._hdlab_defer_ar_count}"
                 )
@@ -107,6 +113,7 @@ if "HDLAB_PREFILL_TBO_EDGE1" not in s2:
                 else:
                     _h_attn_A = _pcie_ce.all_reduce_async_start(_a_part_A)
 
+                _ir_B = [False]
                 rocm_sparse_attn_prefill(
                     q=q[_m0:query_end],
                     kv=_kv_3d,
@@ -120,8 +127,12 @@ if "HDLAB_PREFILL_TBO_EDGE1" not in s2:
                     output=output[_m0:query_end],
                     ragged_indices=ragged_indices,
                     ragged_indptr=ragged_indptr[_m0:],
+                    inv_rope_positions=positions[_m0:query_end],
+                    inv_rope_cos_sin=self.rotary_emb.cos_sin_cache,
+                    inv_rope_done=_ir_B,
                 )
                 self._hdlab_skip_wo_a_dequant = True
+                self._hdlab_skip_inv_rope = _ir_B[0]
                 _comm._hdlab_defer_ar_active = True
                 _comm._hdlab_defer_ar_count = 0
                 try:
@@ -132,6 +143,7 @@ if "HDLAB_PREFILL_TBO_EDGE1" not in s2:
                 finally:
                     _comm._hdlab_defer_ar_active = False
                     self._hdlab_skip_wo_a_dequant = False
+                    self._hdlab_skip_inv_rope = False
                 assert _comm._hdlab_defer_ar_count == 1, (
                     f"HDLAB TBO Edge1B expected 1 deferred AR, got {_comm._hdlab_defer_ar_count}"
                 )
@@ -329,17 +341,20 @@ def _hdlab_maybe_get_tbo_env(model, hidden_states):
     return (m0, pcie_ce, comm)
 
 
-def _hdlab_call_ffn_deferred(layer, x_slice, ids_slice, comm):
+def _hdlab_call_ffn_deferred(layer, x_slice, ids_slice, comm, pcie_ce, split_async=True):
     comm._hdlab_defer_ar_active = True
+    comm._hdlab_defer_ar_allow_moe_epilogue = True
     comm._hdlab_defer_ar_count = 0
     try:
         out = layer.ffn(x_slice, ids_slice)
     finally:
         comm._hdlab_defer_ar_active = False
+        comm._hdlab_defer_ar_allow_moe_epilogue = False
     assert comm._hdlab_defer_ar_count == 1, (
         f"HDLAB TBO MoE expected 1 deferred AR, got {comm._hdlab_defer_ar_count}"
     )
-    return out
+    moe_ep = pcie_ce.moe_epilogue_take(comm, out, split_async=split_async)
+    return out, moe_ep
 
 
 def _hdlab_can_causal_edge4(attn, M):
@@ -426,6 +441,7 @@ def _hdlab_run_causal_edge4_attn(
     comm,
     q8_fuse,
     f_out_A,
+    moe_A_fused,
     h_moe_B,
     moe_B_fused,
     res_A,
@@ -480,14 +496,15 @@ def _hdlab_run_causal_edge4_attn(
         )
     split = swa_splits[split_key]
 
-    # --- EDGE 4 (overlapped with AR_moe(B) on comm_stream): mHC(A) + qkv/wq_b(A) + QNormRope(A) + MLA(A) ---
+    # --- EDGE 4 (overlapped with AR_moe(B) on comm_stream): fused q8_unpack+mHC(A) + qkv/wq_b(A) + QNormRope(A) + MLA(A) ---
     res_A, post_A, comb_A, x_A, attn_pre_A = _dsv41_mhc_post_pre(
-        f_out_A, res_A, post_A, comb_A, pre_A,
+        None if moe_A_fused else f_out_A, res_A, post_A, comb_A, pre_A,
         layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base,
         layer.rms_norm_eps, layer.hc_eps, layer.hc_eps,
         layer.hc_post_alpha, layer.hc_sinkhorn_iters,
         layer.attn_norm.weight, layer.attn_norm.variance_epsilon,
         do_post=True,
+        q8_fused_pcie=(pcie_ce if moe_A_fused else None),
     )
     f_out_A = None
     qr_kv_A, _, _ = attn._run_parallel_input_projections(x_A)
@@ -512,24 +529,38 @@ def _hdlab_run_causal_edge4_attn(
     if retain is not None:
         kv_ws, _ = retain(key, *shape_dtype)
     elif split is not None:
-        # Legacy get_simultaneous returns overlapping scratch views. A live
-        # tensor (even the same data_ptr) cannot prove its bytes survived
-        # o_proj(A), mHC or the B projections. Guard with 32 MiB VRAM headroom.
-        _need_b = rows * attn.head_dim * 2
-        _free_b, _ = torch.cuda.mem_get_info(q_A.device)
-        _cached_free = max(
-            0,
-            torch.cuda.memory_reserved(q_A.device)
-            - torch.cuda.memory_allocated(q_A.device),
-        )
-        if (_free_b + _cached_free) > (_need_b + (32 << 20)):
-            try:
-                kv_ws = torch.empty(shape, dtype=torch.bfloat16, device=q_A.device)
-                private_ws = True
-            except torch.OutOfMemoryError:
-                kv_ws = manager.get_simultaneous(shape_dtype)[0]
+        # Persistent per-device TBO KV workspace: allocated/grown lazily ONCE
+        # (zero per-layer mem_get_info() or torch.empty() allocator churn!).
+        _ws_map = getattr(DeepseekV41ROCMAiterMLAAttention, "_hdlab_tbo_kv_ws", None)
+        if _ws_map is None:
+            _ws_map = {}
+            DeepseekV41ROCMAiterMLAAttention._hdlab_tbo_kv_ws = _ws_map
+        _dev_idx = q_A.device.index
+        _tbo_ws = _ws_map.get(_dev_idx)
+        if _tbo_ws is not None and _tbo_ws.shape[1] >= rows and _tbo_ws.shape[2] == attn.head_dim:
+            kv_ws = _tbo_ws[:, :rows, :]
+            private_ws = True
         else:
-            kv_ws = manager.get_simultaneous(shape_dtype)[0]
+            if _tbo_ws is not None:
+                _ws_map.pop(_dev_idx, None)
+                _tbo_ws = None
+            _need_b = rows * attn.head_dim * 2
+            _free_b, _ = torch.cuda.mem_get_info(q_A.device)
+            _cached_free = max(
+                0,
+                torch.cuda.memory_reserved(q_A.device)
+                - torch.cuda.memory_allocated(q_A.device),
+            )
+            if (_free_b + _cached_free) > (_need_b + (32 << 20)):
+                try:
+                    _tbo_ws = torch.empty(shape, dtype=torch.bfloat16, device=q_A.device)
+                    _ws_map[_dev_idx] = _tbo_ws
+                    kv_ws = _tbo_ws
+                    private_ws = True
+                except torch.OutOfMemoryError:
+                    kv_ws = manager.get_simultaneous(shape_dtype)[0]
+            else:
+                kv_ws = manager.get_simultaneous(shape_dtype)[0]
     else:
         kv_ws = manager.get_simultaneous(shape_dtype)[0]
 
@@ -573,6 +604,7 @@ def _hdlab_run_causal_edge4_attn(
         use_fnuz=False,
     )
     o_A = torch.empty((m0, attn.padded_heads, attn.head_dim), dtype=q_A.dtype, device=q_A.device)
+    _ir_A = [False]
     rocm_sparse_attn_prefill(
         q=q_A,
         kv=kv_ws.view(-1, 1, attn.head_dim),
@@ -586,10 +618,25 @@ def _hdlab_run_causal_edge4_attn(
         output=o_A,
         ragged_indices=ragged_indices,
         ragged_indptr=ragged_indptr[: m0 + 1],
+        inv_rope_positions=positions[:m0],
+        inv_rope_cos_sin=cos_sin,
+        inv_rope_done=_ir_A,
     )
     q_A = None
 
-    # --- Wait AR_moe(B) (already complete!) -> fused q8_unpack + mHC_attn(B) (signals q8_done) ---
+    # --- Run _o_proj_local(A) BEFORE waiting AR_moe(B) to hide o_proj(A) behind MoE straggler tail ---
+    attn._hdlab_skip_inv_rope = _ir_A[0]
+    comm._hdlab_defer_ar_active = True
+    comm._hdlab_defer_ar_count = 0
+    try:
+        a_part_A = attn._o_proj(o_A[:, : attn.n_local_heads, :], positions[:m0])
+    finally:
+        comm._hdlab_defer_ar_active = False
+        attn._hdlab_skip_inv_rope = False
+    assert comm._hdlab_defer_ar_count == 1
+    o_A = None
+
+    # --- Wait AR_moe(B) -> fused q8_unpack + mHC_attn(B) (signals q8_done) ---
     if moe_B_fused:
         pcie_ce.all_reduce_gather_only_async_wait(h_moe_B)
         f_out_B = None
@@ -608,15 +655,7 @@ def _hdlab_run_causal_edge4_attn(
     )
     f_out_B = None
 
-    # --- Launch AR_attn(A) (Edge 1) right after _o_proj_local(A) ---
-    comm._hdlab_defer_ar_active = True
-    comm._hdlab_defer_ar_count = 0
-    try:
-        a_part_A = attn._o_proj(o_A[:, : attn.n_local_heads, :], positions[:m0])
-    finally:
-        comm._hdlab_defer_ar_active = False
-    assert comm._hdlab_defer_ar_count == 1
-    o_A = None
+    # --- Launch AR_attn(A) (Edge 1) ---
     if q8_fuse:
         h_attn_A = pcie_ce.all_reduce_gather_only_async_start(a_part_A)
     else:
@@ -657,6 +696,7 @@ def _hdlab_run_causal_edge4_attn(
         use_fnuz=False,
     )
     o_B = torch.empty((M - m0, attn.padded_heads, attn.head_dim), dtype=q_B.dtype, device=q_B.device)
+    _ir_B = [False]
     rocm_sparse_attn_prefill(
         q=q_B,
         kv=kv_ws.view(-1, 1, attn.head_dim),
@@ -670,9 +710,13 @@ def _hdlab_run_causal_edge4_attn(
         output=o_B,
         ragged_indices=ragged_indices,
         ragged_indptr=ragged_indptr[m0:],
+        inv_rope_positions=positions[m0:],
+        inv_rope_cos_sin=cos_sin,
+        inv_rope_done=_ir_B,
     )
     q_B = None
     attn._hdlab_skip_wo_a_dequant = True
+    attn._hdlab_skip_inv_rope = _ir_B[0]
     comm._hdlab_defer_ar_active = True
     comm._hdlab_defer_ar_count = 0
     try:
@@ -680,6 +724,7 @@ def _hdlab_run_causal_edge4_attn(
     finally:
         comm._hdlab_defer_ar_active = False
         attn._hdlab_skip_wo_a_dequant = False
+        attn._hdlab_skip_inv_rope = False
     assert comm._hdlab_defer_ar_count == 1
     o_B = None
 
@@ -727,8 +772,9 @@ def _hdlab_run_layers_tbo(
     )
 
     # Pipelined split state across consecutive non-Engram layers:
-    # when in_split is True, f_out_A is ready and h_moe_B is in-flight on comm_stream.
+    # when in_split is True, f_out_A (or bank-b gather) is ready and h_moe_B is in-flight on comm_stream.
     in_split = False
+    moe_A_fused = False
     moe_B_fused = False
     f_out_A = h_moe_B = None
     res_A = res_B = post_A = post_B = comb_A = comb_B = pre_A = pre_B = None
@@ -757,11 +803,12 @@ def _hdlab_run_layers_tbo(
                 attn_pre_A, attn_pre_B, attn_res,
             ) = _hdlab_run_causal_edge4_attn(
                 layer, positions, m0, M, pcie_ce, comm, q8_fuse,
-                f_out_A, h_moe_B, moe_B_fused,
+                f_out_A, moe_A_fused, h_moe_B, moe_B_fused,
                 res_A, res_B, post_A, post_B, comb_A, comb_B, pre_A, pre_B,
                 causal_info, swa_splits,
             )
             f_out_A = h_moe_B = None
+            moe_A_fused = False
             moe_B_fused = False
         else:
             tbo_ctx = {
@@ -773,15 +820,17 @@ def _hdlab_run_layers_tbo(
                 "pre_qkv": None,
             }
             if in_split:
-                # --- EDGE 4 (indexer/kv-source layers): overlap AR_moe(B) with mHC_attn(A) + qkv/wq_b(A) ---
+                # --- EDGE 4 (indexer/kv-source layers): overlap AR_moe(B) with fused q8+mHC_attn(A) + qkv/wq_b(A) ---
                 res_A, post_A, comb_A, x_A, attn_pre_A = _dsv41_mhc_post_pre(
-                    f_out_A, res_A, post_A, comb_A, pre_A,
+                    None if moe_A_fused else f_out_A, res_A, post_A, comb_A, pre_A,
                     layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base,
                     layer.rms_norm_eps, layer.hc_eps, layer.hc_eps,
                     layer.hc_post_alpha, layer.hc_sinkhorn_iters,
                     layer.attn_norm.weight, layer.attn_norm.variance_epsilon,
                     do_post=True,
+                    q8_fused_pcie=(pcie_ce if moe_A_fused else None),
                 )
+                moe_A_fused = False
                 qr_kv_A, kv_score_A, idx_w_A = layer.attn._run_parallel_input_projections(x_A)
                 qr_A, qr_scale_A, kv_A = layer.attn._split_qkv_and_norm(qr_kv_A)
                 q_A = layer.attn._wq_b_proj(qr_A, qr_scale_A)
@@ -933,12 +982,12 @@ def _hdlab_run_layers_tbo(
             attn_pre_A = None
             h_attn_B = pcie_ce.all_reduce_gather_only_async_start(attn_B_payload)
             attn_B_payload = None
-            f_part_A = _hdlab_call_ffn_deferred(layer, ffn_in_A, ids_A, comm)
+            f_part_A, moe_ep_A = _hdlab_call_ffn_deferred(layer, ffn_in_A, ids_A, comm, pcie_ce, split_async=True)
             ffn_in_A = None
             pcie_ce.all_reduce_gather_only_async_wait(h_attn_B)
             h_attn_B = None
 
-            # --- EDGE 3: fused q8_unpack+mHC_ffn(B) -> launch AR_moe(A) [regular async] || MoE_local(B) ---
+            # --- EDGE 3: fused q8_unpack+mHC_ffn(B) -> launch AR_moe(A) [fused moe_sum_pack async] || MoE_local(B) ---
             res_B, post_B, comb_B, ffn_in_B, pre_B = _dsv41_mhc_post_pre(
                 None, res_B, post_B, comb_B, attn_pre_B,
                 layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base,
@@ -949,11 +998,37 @@ def _hdlab_run_layers_tbo(
                 q8_fused_pcie=pcie_ce,
             )
             attn_pre_B = None
-            h_moe_A = pcie_ce.all_reduce_async_start(f_part_A)
-            f_part_A = None
-            f_part_B = _hdlab_call_ffn_deferred(layer, ffn_in_B, ids_B, comm)
+            # 2-bank FIFO gather-only Edge 3: AR_moe(A) stays in bank b while AR_moe(B) uses bank 1-b,
+            # so Layer idx+1 Edge 4 fuses q8_unpack+mHC_attn for BOTH A and B (zero unpack_and_signal!).
+            q8_2bank_moe = (
+                q8_fuse
+                and not need_full_exit
+                and m0 <= 1536
+                and m1 <= 1536
+                and _dsv41_os.environ.get("HDLAB_PCIE_Q8_PINGPONG", "1") != "0"
+            )
+            if q8_2bank_moe:
+                if moe_ep_A is not None:
+                    h_moe_A = pcie_ce.all_reduce_q8_gather_only_from_moe_async_start(*moe_ep_A)
+                else:
+                    h_moe_A = pcie_ce.all_reduce_gather_only_async_start(f_part_A)
+            else:
+                if moe_ep_A is not None:
+                    h_moe_A = pcie_ce.all_reduce_from_moe_async_start(*moe_ep_A)
+                else:
+                    h_moe_A = pcie_ce.all_reduce_async_start(f_part_A)
+            f_part_A = moe_ep_A = None
+            f_part_B, moe_ep_B = _hdlab_call_ffn_deferred(
+                layer, ffn_in_B, ids_B, comm, pcie_ce, split_async=(not need_full_exit)
+            )
             ffn_in_B = None
-            f_out_A = pcie_ce.all_reduce_async_wait(h_moe_A)
+            if q8_2bank_moe:
+                pcie_ce.all_reduce_gather_only_async_wait(h_moe_A)
+                f_out_A = None
+                moe_A_fused = True
+            else:
+                f_out_A = pcie_ce.all_reduce_async_wait(h_moe_A)
+                moe_A_fused = False
             h_moe_A = None
         else:
             h_attn_B = attn_B_payload
@@ -967,13 +1042,16 @@ def _hdlab_run_layers_tbo(
                 do_post=True,
             )
             a_out_A = attn_pre_A = None
-            f_part_A = _hdlab_call_ffn_deferred(layer, ffn_in_A, ids_A, comm)
+            f_part_A, moe_ep_A = _hdlab_call_ffn_deferred(layer, ffn_in_A, ids_A, comm, pcie_ce, split_async=True)
             ffn_in_A = None
             a_out_B = pcie_ce.all_reduce_async_wait(h_attn_B)
             h_attn_B = None
 
-            h_moe_A = pcie_ce.all_reduce_async_start(f_part_A)
-            f_part_A = None
+            if moe_ep_A is not None:
+                h_moe_A = pcie_ce.all_reduce_from_moe_async_start(*moe_ep_A)
+            else:
+                h_moe_A = pcie_ce.all_reduce_async_start(f_part_A)
+            f_part_A = moe_ep_A = None
             res_B, post_B, comb_B, ffn_in_B, pre_B = _dsv41_mhc_post_pre(
                 a_out_B, res_B, post_B, comb_B, attn_pre_B,
                 layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base,
@@ -983,7 +1061,9 @@ def _hdlab_run_layers_tbo(
                 do_post=True,
             )
             a_out_B = attn_pre_B = None
-            f_part_B = _hdlab_call_ffn_deferred(layer, ffn_in_B, ids_B, comm)
+            f_part_B, moe_ep_B = _hdlab_call_ffn_deferred(
+                layer, ffn_in_B, ids_B, comm, pcie_ce, split_async=(not need_full_exit)
+            )
             ffn_in_B = None
             f_out_A = pcie_ce.all_reduce_async_wait(h_moe_A)
             h_moe_A = None
@@ -991,16 +1071,25 @@ def _hdlab_run_layers_tbo(
         if not need_full_exit:
             # Launch AR_moe(B) asynchronously into Layer idx+1 Edge 4!
             if q8_fuse:
-                h_moe_B = pcie_ce.all_reduce_gather_only_async_start(f_part_B)
+                if moe_ep_B is not None:
+                    h_moe_B = pcie_ce.all_reduce_q8_gather_only_from_moe_async_start(*moe_ep_B)
+                else:
+                    h_moe_B = pcie_ce.all_reduce_gather_only_async_start(f_part_B)
                 moe_B_fused = True
             else:
-                h_moe_B = pcie_ce.all_reduce_async_start(f_part_B)
+                if moe_ep_B is not None:
+                    h_moe_B = pcie_ce.all_reduce_from_moe_async_start(*moe_ep_B)
+                else:
+                    h_moe_B = pcie_ce.all_reduce_async_start(f_part_B)
                 moe_B_fused = False
-            f_part_B = None
+            f_part_B = moe_ep_B = None
             in_split = True
         else:
-            f_out_B = pcie_ce.all_reduce(f_part_B)
-            f_part_B = None
+            if moe_ep_B is not None:
+                f_out_B = pcie_ce.all_reduce_from_moe(*moe_ep_B)
+            else:
+                f_out_B = pcie_ce.all_reduce(f_part_B)
+            f_part_B = moe_ep_B = None
             hidden_states = torch.cat((f_out_A, f_out_B), dim=0)
             f_out_A = f_out_B = None
             residual = torch.cat((res_A, res_B), dim=0)

@@ -134,26 +134,36 @@ Non-`ram` Engram modes use Linux `io_uring_setup`, which requires `--security-op
 
 ### End-to-end serving
 
-Hardware: 4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE` topology), NUMA-pinned, TP4+EP4, DeepSeek-V4.1-Flash (`MXFP8` linear + `MXFP4` MoE), DSpark 5-token speculative decoding (`enable_adaptive_verification=true`), `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8`, `rows=24..3072`, 1R-CE + fused `q8_begin`/`q8_sync`/`q8_mHC` + `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `HDLAB_PCIE_CE_FANOUT=0`), `HDLAB_PREFILL_TBO=1`, `HDLAB_PREFILL_CAUSAL_EDGE4=1`, `HDLAB_PREFILL_LAYER20_PRUNE=0` (100% exact 40-layer prefill), `HDLAB_V2_GREEDY_ARGMAX=1`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`.
+Hardware: 4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE` topology), NUMA-pinned, TP4+EP4, DeepSeek-V4.1-Flash (`MXFP8` linear + `MXFP4` MoE), DSpark 5-token speculative decoding (`enable_adaptive_verification=true`), `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8`, `rows=24..3072`, 1R-CE + 2-bank FIFO ping-pong + fused `q8_begin`/`q8_sync`/`q8_mHC` + `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `HDLAB_PCIE_CE_FANOUT=0`), `HDLAB_PREFILL_TBO=1`, `HDLAB_PREFILL_CAUSAL_EDGE4=1`, `HDLAB_PREFILL_PRUNE_LAYER=0` (100% exact 40-layer prefill), `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`, `HDLAB_V2_GREEDY_ARGMAX=1`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`.
 
 Primary decode throughput is measured via exact `usage.completion_tokens` on **3 uniform non-Korean categories** (English technical prose, Coding/algorithms, and Math/structured JSON); Korean-included mixed multilingual throughput is listed separately below.
 
 | Metric | HDLAB v1 (`hybrid`) | HDLAB v6 (`hybrid`, `16 GiB KV`) | **HDLAB v7 (`hybrid`, `16 GiB KV`)** | **HDLAB v7 (`ram`, `kv=0`)** | **HDLAB v7 (`nvme`, `kv=0`)** | Delta (`v7 hybrid` vs `v1` / `v6`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| GSM8K (`c=1` / `c=24`) & 37K Needle | 12/12 & 24/24 | 12/12 & 24/24 + PASS | **12/12 & 24/24** + 37K Needle PASS | 4/4 sanity PASS | 4/4 sanity PASS | PASS (`Xid=0`, `0` OOM retries) |
-| Decode `c=1` *(non-Korean 3-cat avg)* | — | 213.3 tok/s | **251.7 tok/s** *(Math/JSON `305.6`, Code `286.6`)* | **194.3 tok/s** | **199.7 tok/s** | **+18.0% vs v6** |
-| Decode `c=8` *(non-Korean 3-cat avg)* | 557.7 tok/s | 656.3 tok/s | **710.7 tok/s** *(Code `764.2`, Math/JSON `743.3`)* | **656.8 tok/s** | — | **+27.4% / +8.3%** |
-| Decode `c=16` *(non-Korean 3-cat avg)* | 679.4 tok/s | 935.5 tok/s | **1,066.8 tok/s** *(mean `66.7/w`; Math/JSON `1,159.8`, Code `1,151.8`)* | **971.2 tok/s** | — | **+57.0% / +14.0%** |
-| Decode `c=32` *(non-Korean 3-cat avg)* | 864.9 tok/s | 1,317.5 tok/s | **1,488.2 tok/s** *(mean `46.5/w`; Code `1,633.1`, Math/JSON `1,527.9`)* | **1,456.5 tok/s** *(Code `1,501.9`)* | **1,325.3 tok/s** *(Math/JSON `1,437.9`)* | **+72.1% / +13.0%** |
-| Decode `c=32` *(Korean-included mixed)* | — | 1,162.1 tok/s | **1,366.6 tok/s** *(mean `42.7/w`)* | **1,316.4 tok/s** | **1,213.9 tok/s** | **+17.6% vs v6** (separate ref) |
-| Prefill 8K *(synthetic, ~8.4K tok)* | 4,280 tok/s | 8,439.3 tok/s | **8,452.2 tok/s** (`0.997 s` TTFT) | — | **6,002.9 tok/s** (`1.383 s`) | **+97.5% vs v1** (exact 40L) |
-| Prefill 32K *(synthetic, ~33.6K tok)* | 3,942 tok/s | 8,209.1 tok/s | **8,194.4 tok/s** (`4.104 s` TTFT) | — | **8,111.4 tok/s** (`4.074 s`) | **+107.9% vs v1** (exact 40L) |
-| Prefill 32K *(cold natural, 31,358 tok)* | — | 7,256.4 tok/s | **7,315.7 tok/s** (`4.286 s`; warm `7,340.6`) | — | — | **+0.8% vs v6** |
-| CPU KV offload (`16 GiB`, `/dev/shm`) | N/A | `21.1 GB/s` D2H | **`0.179 s` 32K reload** (`25.6x`, `cached=32,512`, `21.5 GB/s` D2H) | Disabled (`0`) | Disabled (`0`) | 4x deduplicated replicated MLA |
-| Container RAM / GPU Free VRAM | 113.4 GiB | 132.3 GiB | **128.5–131.2 GiB** *(GPU free `211–323 MiB`)* | **204.2 GiB** *(free `437–549 MiB`)* | **20.5 GiB** *(free `531–643 MiB`)* | `73 GiB` / `184 GiB` lower RAM than `ram` |
+| GSM8K (`c=1` / `c=24`) & 37K Needle | 12/12 & 24/24 | 12/12 & 24/24 + PASS | **12/12 & 24/24** + 37K Needle PASS (`8,223 tok/s`) | 4/4 sanity PASS | 4/4 sanity PASS | PASS (`Xid=0`, `0` OOM retries) |
+| Decode `c=1` *(non-Korean 3-cat avg)* | — | 213.3 tok/s | **229.2–244.6 tok/s** *(Math/JSON `306.6`, Code `282.5`)* | **194.3 tok/s** | **199.7 tok/s** | **+7.5%–14.7% vs v6** |
+| Decode `c=8` *(non-Korean 3-cat avg)* | 557.7 tok/s | 656.3 tok/s | **701.3–733.2 tok/s** *(Code `748.6–769.3`, Math/JSON `750.0–788.6`)* | **656.8 tok/s** | — | **+25.7% / +6.9%** |
+| Decode `c=16` *(non-Korean 3-cat avg)* | 679.4 tok/s | 935.5 tok/s | **1,068.6–1,088.7 tok/s** *(mean `66.8–68.0/w`; Math/JSON `1,152–1,168`, Code `1,145–1,182`)* | **971.2 tok/s** | — | **+57.3% / +14.2%** |
+| Decode `c=32` *(non-Korean 3-cat avg)* | 864.9 tok/s | 1,317.5 tok/s | **1,492.1 tok/s** *(mean `46.6/w`; Code `1,597.4`, Math/JSON `1,561.9`, EN Prose `1,317.1`)* | **1,456.5 tok/s** *(Code `1,501.9`)* | **1,325.3 tok/s** *(Math/JSON `1,437.9`)* | **+72.5% / +13.3%** |
+| Decode `c=32` *(Korean-included mixed)* | — | 1,162.1 tok/s | **1,363.4–1,390.4 tok/s** *(mean `42.6–43.5/w`)* | **1,316.4 tok/s** | **1,213.9 tok/s** | **+17.3% vs v6** (separate ref) |
+| Prefill 8K *(synthetic, ~8.4K tok, exact 40L)* | 4,280 tok/s | 8,439.3 tok/s | **9,144.0 tok/s** (`0.922 s` TTFT) | **9,160.4 tok/s** (`0.920 s`) | **6,002.9 tok/s** (`1.383 s`) | **+113.6% vs v1 / +8.4% vs v6** |
+| Prefill 32K *(synthetic, ~33.6K tok, exact 40L)* | 3,942 tok/s | 8,209.1 tok/s | **9,008.7 tok/s** (`3.733 s` TTFT) | **9,053.8 tok/s** (`3.714 s`) | **8,111.4 tok/s** (`4.074 s`) | **+128.5% vs v1 / +9.7% vs v6** |
+| Prefill 32K *(natural prose, ~31–37K tok, exact 40L)* | — | 7,256.4 tok/s | **8,279.3 tok/s** (`3.788 s` warm; cold `8,191.0`) | **8,329.0 tok/s** (`36,873` tok) | — | **+14.1% vs v6** |
+| CPU KV offload (`16 GiB`, `/dev/shm`) | N/A | `21.1 GB/s` D2H | **`0.179 s` reload** (`17.1x–25.6x`, `exact=True`, `21.5 GB/s` D2H) | Disabled (`0`) | Disabled (`0`) | 4x deduplicated replicated MLA |
+| Container RAM / GPU Free VRAM | 113.4 GiB | 132.3 GiB | **128.5–131.2 GiB** *(GPU free `825–997 MiB`)* | **204.2 GiB** *(free `437–549 MiB`)* | **20.5 GiB** *(free `531–643 MiB`)* | `73 GiB` / `184 GiB` lower RAM than `ram` |
 
 Per-category `c=32` non-Korean breakdown (`v7 hybrid`, `320` completion tokens × 32 workers = `10,240` tokens per category):
-- `CODING`: **`1,633.1 tok/s`** (`51.03 tok/s/worker`) · `MATH_JSON`: **`1,527.9 tok/s`** (`47.75 tok/s/worker`) · `EN_PROSE`: **`1,303.6 tok/s`** (`40.74 tok/s/worker`) · 3-category mean: **`1,488.2 tok/s`** (`46.51 tok/s/worker`).
+- `CODING`: **`1,597.4 tok/s`** (`49.92 tok/s/worker`) · `MATH_JSON`: **`1,561.9 tok/s`** (`48.81 tok/s/worker`) · `EN_PROSE`: **`1,317.1 tok/s`** (`41.16 tok/s/worker`) · 3-category mean: **`1,492.1 tok/s`** (`46.63 tok/s/worker`).
+
+#### Opt-in intermediate-chunk prefill pruning (`HDLAB_PREFILL_PRUNE_LAYER=0|20..39`, default `0`)
+
+Evaluated on 8 identical 32K natural-prose QA prompts (`33.1K–34.4K` tokens, `--no-enable-prefix-caching`, `temperature=0.0`, `max_tokens=512`, `v7 hybrid`; automatically disabled when prefix caching or KV offloading is active):
+
+| Mode | Pure 32K Prefill (`34,348` tok) | Speedup vs `L0` | 32K QA Pass | Top-1 Token Match vs `L0` | Exact Full-Answer Match vs `L0` | Mean Token Position Match / Common Prefix |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`L0` (Default, 100% Exact 40L)** | **8,366.4 tok/s** (`4.105 s`) | 1.00x | **8/8** | 8/8 (ref) | 8/8 (ref) | 100.0% |
+| `L30` (`HDLAB_PREFILL_PRUNE_LAYER=30`) | **11,194.3 tok/s** (`3.068 s`) | **1.34x** | **8/8** | **8/8** | **6/8** | 52.5% / 60.1 tok |
+| `L20` (`HDLAB_PREFILL_PRUNE_LAYER=20`) | **16,333.6 tok/s** (`2.103 s`) | **1.95x** | **8/8** | **8/8** | **6/8** | 60.1% / 78.6 tok |
 
 ### 4-GPU PCIe AllReduce microbenchmark
 
@@ -169,15 +179,15 @@ Run on 4x CMP 170HX (80 GiB, PCIe Gen4 x16, single-NUMA `NODE`), hidden size 512
 
 | Kernel | Upstream / Baseline | **HDLAB SM80 CUDA (v7)** | Speedup | Accuracy / Contract |
 | :--- | :---: | :---: | :---: | :---: |
-| `mxfp4_moe_sm80.cu` (`40L` prefill `M=3072` / `2x1536`) | 81.9 / 113.9 ms *(Marlin)* | **67.6 / 88.2 ms** *(Adaptive-16 BM=128)* | **1.21x / 1.29x** | Full `e8m0`, 0 extra VRAM, 0B spill |
+| `mxfp4_moe_sm80.cu` (`40L` prefill `M=3072` / `2x1536`) | 81.9 / 113.9 ms *(Marlin)* | **67.6 / 83–88 ms** *(4-warp `BM=32/64` + `BM=128`)* | **1.21x–1.40x** | Full `e8m0`, 0 extra VRAM, 0B spill |
 | `mxfp4_moe_sm80.cu` (`40L` decode `M=6` skewed) | 4.53 ms *(Marlin)* | **4.39 ms** *(persistent `chunk=8`)* | **1.03x** | `rel_l2 <= 2.73e-4`, 0B spill |
 | `mxfp8_sm80.cu` (`208` calls decode `M=192`, 108-SM) | 9.74 ms *(pre-wave)* | **5.92 ms** *(wave-aligned + Engram)* | **1.65x** | Beats Marlin at all `M`, 0B spill |
-| `mxfp8_sm80.cu` (prefill unrepack+cuBLAS `M=3072`) | 999 / 502 µs *(Marlin)* | **718 / 345 µs** *(+2-slot scratch reuse)* | **1.39x / 1.46x** | Subnormal + NaN preserving |
+| `mxfp8_sm80.cu` (prefill unrepack+`cublasLtMatmul` `M=1536..3072`) | 999 / 502 µs *(Marlin)* | **718 / 345 µs** *(+3-slot LRU + Lt auto-tune)* | **1.39x–1.46x** | Subnormal + NaN preserving (`max_diff=0`) |
 | `woa_sm80.cu` (`40L` `G=2, R=1024, D=4096` `M=6`/`48`/`192`) | Triton / old FP8 | **0.357 / 0.695 / 1.608 ms** *(944 GB/s @M=6)* | **1.60x @M=6** | `rel_l2 <= 3.4e-4`, 0B spill |
 | `mhc_sm80.cu` (`80x` mHC post+pre+Sinkhorn) | 88.5 ms *(TileLang)* | **22.0 ms** *(+BF16 `fn` cache)* | **4.02x** | CUDA Graph safe |
-| `mqa_sm80.cu` (`8x` 2-pass SMEM Radix11 TopK-512) | 26.8 ms *(PyTorch)* / 13.1 ms *(4-pass)* | **4.6–7.3 ms** *(1,546 GB/s)* | **1.79x vs 4-pass** | Deterministic 32-bit tie-break |
-| `kv_dequant_sm80.cu` (0-FP integer 16B/32B) | 77.6 / 498.3 µs *(Triton)* | **12.4 / 38.1 µs** *(0-FP integer)* | **6.28x / 13.06x** | `0`-bit diff across `255×256` (incl. `e==0`) |
-| `mla_sm80.cu` (prefill `Q=1536, K=512` / decode 8-warp) | 48.2 ms *(38L Triton BK=16)* | **432.7 µs/layer** prefill / **0.55–1.41 ms** decode | **>1.3x** | `rel_l2=0.00229`, 0B spill |
+| `mqa_sm80.cu` (`8x` 2-pass SMEM Radix11 TopK-512) | 26.8 ms *(PyTorch)* / 13.1 ms *(4-pass)* | **4.6–7.3 ms** *(1,546 GB/s + causal early-exit)* | **1.79x vs 4-pass** | Deterministic 32-bit tie-break |
+| `kv_dequant_sm80.cu` (0-FP integer 16B/32B, `584` B/tok) | 92.4 / 498.3 µs *(Triton)* | **15.4 / 38.1 µs** *(0-FP integer)* | **6.00x / 13.06x** | `0`-bit diff across `255×256` (incl. `e==0`) |
+| `mla_sm80.cu` (prefill `Q=1536, K=512` / decode 8-warp) | 48.2 ms *(38L Triton BK=16)* | **367 µs/layer** *(2-stage `BK=32` + fused inv-RoPE)* / **0.55–1.41 ms** decode | **1.35x** vs v7.0 | `rel_l2 <= 2.06e-3`, 0B spill |
 
 ## License
 

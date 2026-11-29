@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include "layout.h"
 
@@ -20,6 +22,12 @@ constexpr int q8_large_elems = q8_large_rows * hidden;
 constexpr int q8_large_shard_elems = q8_large_elems / ranks;
 constexpr int q8_large_shard_blocks = q8_large_shard_elems / q8_vec_blk;
 constexpr int q8_large_shard_bytes = q8_large_shard_elems + q8_large_shard_blocks * 4;  // 4,177,920 B (256B aligned)
+constexpr int q8_half_rows = q8_large_rows / 2;                                         // 1536
+constexpr int q8_half_elems = q8_half_rows * hidden;                                    // 7,864,320
+constexpr int q8_half_shard_elems = q8_half_elems / ranks;                              // 1,966,080
+constexpr int q8_half_shard_bytes = q8_large_shard_bytes / 2;                           // 2,088,960 B (256B aligned)
+static_assert(q8_half_shard_bytes % 256 == 0 && 24 * q8_half_shard_bytes == 12 * q8_large_shard_bytes,
+              "2-bank 1536-row ping-pong must exactly partition Workspace::q8_large");
 constexpr int q8_pp_shard_elems = max_elements / ranks;                                 // 327,680
 constexpr int q8_pp_shard_blocks = q8_pp_shard_elems / q8_vec_blk;                      // 5,120
 constexpr int q8_pp_shard_bytes = q8_pp_shard_elems + q8_pp_shard_blocks * 4;           // 348,160 B (256B aligned)
@@ -60,7 +68,7 @@ struct Workspace {
     Flag q8_scatter[2][ranks];
     Flag q8_gather[2][ranks];
     Flag q8_done[2][ranks];
-    alignas(128) unsigned int q8_retired;
+    alignas(128) unsigned int q8_retired[2];
     alignas(128) Gen sf32_gen;
     Flag sf32_ready[ranks];
     Flag sf32_done[ranks];
@@ -231,6 +239,8 @@ static cudaError_t ship(const void* src, int src_device, void* dst, int dst_devi
     return vector_copy(src, dst, bytes, stream, false, true);
 }
 
+static void q8_host_state_erase(void* ptr);
+
 extern "C" {
 const char* pcie_error(int error) { return cudaGetErrorString(static_cast<cudaError_t>(error)); }
 size_t pcie_workspace_bytes() { return sizeof(Workspace); }
@@ -244,7 +254,10 @@ int pcie_alloc(void** ptr, size_t bytes) {
     }
     return status;
 }
-int pcie_free(void* ptr) { return cudaFree(ptr); }
+int pcie_free(void* ptr) {
+    q8_host_state_erase(ptr);
+    return cudaFree(ptr);
+}
 int pcie_export(void* ptr, cudaIpcMemHandle_t* handle) { return cudaIpcGetMemHandle(handle, ptr); }
 int pcie_open(void** ptr, const cudaIpcMemHandle_t* handle) {
     return cudaIpcOpenMemHandle(ptr, *handle, cudaIpcMemLazyEnablePeerAccess);
@@ -309,6 +322,14 @@ __host__ __device__ inline unsigned char* q8_large_slot_ptr(Workspace* ws, int s
     return ws->q8_large + static_cast<size_t>(slot_idx) * q8_large_shard_bytes;
 }
 
+// 2-bank 1536-row ping-pong inside Workspace::q8_large (0 extra VRAM):
+//   bank < 0      -> full 3072-row single-shot (12 x 4,177,920 B)
+//   bank in {0,1} -> half 1536-row ping-pong bank (12 x 2,088,960 B per bank)
+__host__ __device__ inline unsigned char* q8_bank_slot_ptr(Workspace* ws, int bank, int slot_idx) {
+    if (bank < 0) return ws->q8_large + static_cast<size_t>(slot_idx) * q8_large_shard_bytes;
+    return ws->q8_large + static_cast<size_t>(bank * 12 + slot_idx) * q8_half_shard_bytes;
+}
+
 __device__ inline float warp_max_abs(float v) {
     float m = fabsf(v);
     #pragma unroll
@@ -347,85 +368,73 @@ __device__ inline float q8_dequantize(unsigned char q, float scale) {
     }
 }
 
-// Single-shot (non-pingpong) generation step: wait until all three peers retired the previous
-// collective (their q8_done covers the receive slots 4..11 that OUR next CE copies overwrite on
-// THEM), then open generation q8_gen + 1. It guards remote receive slots only: this rank's
-// local-only send slots (0..3, and own-shard scratch) are read solely by its own stream-ordered
-// CE copies / reduce kernels, so a pack grid may write them while this wait is still pending.
+// Generation step for both 2-bank (bank in {0, 1}, M <= 1536) and full single-shot
+// (bank < 0, M > 1536) collectives inside Workspace::q8_large.
+// Awaits ALL ranks (0..3, including self) so cross-stream unpack retirement is strictly ordered
+// before any bank slot is overwritten, then publishes generation into q8_last_bank_gen[bank].
 // Must run in exactly ONE thread per collective and complete before the first scatter CE copy.
-__device__ inline void q8_begin_large(Workspace* self, int rank) {
+__device__ inline void q8_begin_bank(Workspace* self, int rank, int bank) {
+    (void)rank;
     const Gen gen = self->q8_gen + 1;
-    const Gen need0 = self->q8_last_bank_gen[0];
-    const Gen need1 = self->q8_last_bank_gen[1];
-    #pragma unroll
-    for (int peer = 0; peer < ranks; ++peer) {
-        if (peer != rank) {
+    if (bank < 0) {
+        const Gen need0 = self->q8_last_bank_gen[0];
+        const Gen need1 = self->q8_last_bank_gen[1];
+        #pragma unroll
+        for (int peer = 0; peer < ranks; ++peer) {
             if (need0 > 0) await(&self->q8_done[0][peer], need0);
             if (need1 > 0) await(&self->q8_done[1][peer], need1);
         }
-    }
-    self->q8_last_large_gen = gen;
-    self->q8_last_bank_gen[0] = gen;
-    self->q8_last_bank_gen[1] = gen;
-    self->q8_gen = gen;
-}
-
-// Standalone generation kernel. The single-shot paths now run q8_begin_large() as the last
-// statement of block 0 / thread 0 of their pack grid (-1 kernel launch per AllReduce); this
-// kernel remains for pingpong banks and for HDLAB_PCIE_Q8_BEGIN_FUSE=0 A/B runs.
-__global__ void q8_begin_pingpong(Workspace* self, int rank, bool use_pingpong) {
-    // Wait for peers to finish reading the buffer bank we are about to overwrite.
-    // Small-M (M <= 256): 2-bank pingpong inside q8_large -> waits only on bank = gen & 1.
-    // Large-M (M > 256): single-shot across q8_large -> waits on both banks' last gens.
-    if (!use_pingpong) {
-        q8_begin_large(self, rank);
-        return;
-    }
-    const Gen prev = self->q8_gen;
-    const Gen gen = prev + 1;
-    const int bank = static_cast<int>(gen & 1ULL);
-    const Gen need_b = self->q8_last_bank_gen[bank];
-    const Gen need = (self->q8_last_large_gen > need_b) ? self->q8_last_large_gen : need_b;
-    if (need > 0) {
-        #pragma unroll
-        for (int peer = 0; peer < ranks; ++peer) {
-            if (peer != rank) await(&self->q8_done[bank][peer], need);
+        self->q8_last_large_gen = gen;
+        self->q8_last_bank_gen[0] = gen;
+        self->q8_last_bank_gen[1] = gen;
+    } else {
+        const Gen need_b = self->q8_last_bank_gen[bank];
+        const Gen need = (self->q8_last_large_gen > need_b) ? self->q8_last_large_gen : need_b;
+        if (need > 0) {
+            #pragma unroll
+            for (int peer = 0; peer < ranks; ++peer) {
+                await(&self->q8_done[bank][peer], need);
+            }
         }
+        self->q8_last_bank_gen[bank] = gen;
     }
-    self->q8_last_bank_gen[bank] = gen;
     self->q8_gen = gen;
 }
 
-__global__ void q8_sync_scatter(Peers peers, int rank, bool use_pingpong) {
+// Standalone generation kernel (used when HDLAB_PCIE_Q8_BEGIN_FUSE=0).
+__global__ void q8_begin_pingpong(Workspace* self, int rank, int bank) {
+    q8_begin_bank(self, rank, bank);
+}
+
+__global__ void q8_sync_scatter(Peers peers, int rank, int bank) {
     const int peer = threadIdx.x;
     if (peer < ranks && peer != rank) {
         Workspace* self = peers.ptr[rank];
-        const Gen gen = self->q8_gen;
-        const int bank = use_pingpong ? static_cast<int>(gen & 1ULL) : 0;
-        publish(&peers.ptr[peer]->q8_scatter[bank][rank], gen);
-        await(&self->q8_scatter[bank][peer], gen);
+        const int b = (bank < 0) ? 0 : bank;
+        const Gen gen = self->q8_last_bank_gen[b];
+        publish(&peers.ptr[peer]->q8_scatter[b][rank], gen);
+        await(&self->q8_scatter[b][peer], gen);
     }
 }
 
-__global__ void q8_sync_gather(Peers peers, int rank, bool use_pingpong) {
+__global__ void q8_sync_gather(Peers peers, int rank, int bank) {
     const int peer = threadIdx.x;
     if (peer < ranks && peer != rank) {
         Workspace* self = peers.ptr[rank];
-        const Gen gen = self->q8_gen;
-        const int bank = use_pingpong ? static_cast<int>(gen & 1ULL) : 0;
-        publish(&peers.ptr[peer]->q8_gather[bank][rank], gen);
-        await(&self->q8_gather[bank][peer], gen);
+        const int b = (bank < 0) ? 0 : bank;
+        const Gen gen = self->q8_last_bank_gen[b];
+        publish(&peers.ptr[peer]->q8_gather[b][rank], gen);
+        await(&self->q8_gather[b][peer], gen);
     }
 }
 
 // Vectorized 16-thread sub-warp Block-64 packer:
 // Each thread loads uint2 (4xBF16) and stores uint32_t (4xINT8/FP8).
-// `fuse_begin` (single-shot only): block 0 / thread 0 runs q8_begin_large() after its own
-// stores, so the peer wait overlaps the rest of the grid and the kernel retires -- releasing the
-// stream-ordered scatter CE copies -- only once both the pack and the wait are done.
-template <bool use_fp8, bool use_pingpong>
+// `fuse_begin`: block 0 / thread 0 runs q8_begin_bank() after its own stores so the peer
+// wait overlaps the rest of the grid (no other block reads q8_gen / q8_last_bank_gen).
+template <bool use_fp8>
 __global__ void q8_pack_remote_shards(Workspace* self, const BF* __restrict__ input,
-                                      int rank, int piece, bool fuse_begin) {
+                                      int rank, int piece, int bank, bool fuse_begin) {
     const int nblocks = piece / q8_vec_blk;
     const int subwarp = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;  // 16 threads per Block-64
     const int slane = threadIdx.x & 15;
@@ -449,13 +458,7 @@ __global__ void q8_pack_remote_shards(Workspace* self, const BF* __restrict__ in
     const float scale = (maxabs > 0.0f) ? (maxabs * (1.0f / qmax)) : 1.0f;
     const float inv_scale = (maxabs > 0.0f) ? (qmax / maxabs) : 0.0f;
 
-    unsigned char* base;
-    if constexpr (use_pingpong) {
-        const int bank = static_cast<int>(self->q8_gen & 1ULL);
-        base = q8_pingpong_ptr(self, bank, peer);
-    } else {
-        base = q8_large_slot_ptr(self, peer);
-    }
+    unsigned char* base = q8_bank_slot_ptr(self, bank, peer);
     const uint32_t q0 = q8_quantize<use_fp8>(f01.x, inv_scale);
     const uint32_t q1 = q8_quantize<use_fp8>(f01.y, inv_scale);
     const uint32_t q2 = q8_quantize<use_fp8>(f23.x, inv_scale);
@@ -464,36 +467,37 @@ __global__ void q8_pack_remote_shards(Workspace* self, const BF* __restrict__ in
     if (slane == 0) {
         reinterpret_cast<float*>(base + piece)[blk] = scale;
     }
-    if constexpr (!use_pingpong) {
-        if (fuse_begin && blockIdx.x == 0 && threadIdx.x == 0) q8_begin_large(self, rank);
-    }
+    if (fuse_begin && blockIdx.x == 0 && threadIdx.x == 0) q8_begin_bank(self, rank, bank);
 }
 
 // 2-round fused MoE epilogue: this rank's own shard enters the reduce as exact BF16 (it is
-// never quantized before the reduce). It is parked in the two q8_large slots the 2-round
+// never quantized before the reduce). It is parked in the two bank slots the 2-round
 // protocol leaves untouched on this rank -- send slot `rank` and receive slot `4 + rank`
-// (408 BF16 rows each, 816 >= 768 rows) -- so no [M, 5120] BF16 tensor and no extra VRAM.
-constexpr int q8_own_slot_vecs = q8_large_shard_bytes / 8;  // uint2 (4 x BF16) per slot
+// (full: 816 >= 768 rows; half-bank: 408 >= 384 rows) -- zero extra VRAM.
+constexpr int q8_own_slot_vecs = q8_large_shard_bytes / 8;  // uint2 (4 x BF16) per full slot
+constexpr int q8_own_half_vecs = q8_half_shard_bytes / 8;   // uint2 (4 x BF16) per half slot
 static_assert(q8_large_shard_bytes % 8 == 0 && 2 * q8_own_slot_vecs >= q8_large_shard_elems / 4,
               "own-shard BF16 scratch must fit in q8_large slots rank and 4 + rank");
+static_assert(q8_half_shard_bytes % 8 == 0 && 2 * q8_own_half_vecs >= q8_half_shard_elems / 4,
+              "own-shard BF16 scratch must fit in q8_large half-bank slots rank and 4 + rank");
 
-__device__ inline uint2* q8_own_vec_ptr(Workspace* ws, int rank, int local_vec) {
-    return local_vec < q8_own_slot_vecs
-        ? reinterpret_cast<uint2*>(q8_large_slot_ptr(ws, rank)) + local_vec
-        : reinterpret_cast<uint2*>(q8_large_slot_ptr(ws, 4 + rank)) + (local_vec - q8_own_slot_vecs);
+__device__ inline uint2* q8_own_vec_ptr(Workspace* ws, int bank, int rank, int local_vec) {
+    const int slot_vecs = (bank < 0) ? q8_own_slot_vecs : q8_own_half_vecs;
+    return local_vec < slot_vecs
+        ? reinterpret_cast<uint2*>(q8_bank_slot_ptr(ws, bank, rank)) + local_vec
+        : reinterpret_cast<uint2*>(q8_bank_slot_ptr(ws, bank, 4 + rank)) + (local_vec - slot_vecs);
 }
 
 // `own_ws`: read the own shard from q8_own_vec_ptr() (written by q8_moe_sum_pack) instead of
 // `input`; everything after the load is the identical reduce + repack.
-template <bool use_fp8, bool use_pingpong, bool own_ws = false>
+template <bool use_fp8, bool own_ws = false>
 __global__ void q8_reduce_and_pack(Workspace* self, const BF* __restrict__ input,
-                                   BF* __restrict__ output, int rank, int piece) {
+                                   BF* __restrict__ output, int rank, int piece, int bank) {
     const int nblocks = piece / q8_vec_blk;
     const int blk = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
     const int slane = threadIdx.x & 15;
     if (blk >= nblocks) return;
 
-    const int bank = use_pingpong ? static_cast<int>(self->q8_gen & 1ULL) : 0;
     const int local_vec = blk * 16 + slane;
     const int global_vec = (rank * piece >> 2) + local_vec;
 
@@ -502,15 +506,13 @@ __global__ void q8_reduce_and_pack(Workspace* self, const BF* __restrict__ input
     for (int p = 0; p < ranks; ++p) {
         if (p == rank) {
             uint2 raw;
-            if constexpr (own_ws) raw = *q8_own_vec_ptr(self, rank, local_vec);
+            if constexpr (own_ws) raw = *q8_own_vec_ptr(self, bank, rank, local_vec);
             else raw = reinterpret_cast<const uint2*>(input)[global_vec];
             const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
             const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
             v0[p] = f01.x; v1[p] = f01.y; v2[p] = f23.x; v3[p] = f23.y;
         } else {
-            const unsigned char* base = use_pingpong
-                ? q8_pingpong_ptr(self, bank, 4 + p)
-                : q8_large_slot_ptr(self, 4 + p);
+            const unsigned char* base = q8_bank_slot_ptr(self, bank, 4 + p);
             const float sc = reinterpret_cast<const float*>(base + piece)[blk];
             const uint32_t qp = reinterpret_cast<const uint32_t*>(base)[local_vec];
             v0[p] = q8_dequantize<use_fp8>(static_cast<unsigned char>(qp & 0xFFu), sc);
@@ -535,9 +537,7 @@ __global__ void q8_reduce_and_pack(Workspace* self, const BF* __restrict__ input
     const unsigned char q2 = q8_quantize<use_fp8>(s2, inv_scale);
     const unsigned char q3 = q8_quantize<use_fp8>(s3, inv_scale);
 
-    unsigned char* gbase = use_pingpong
-        ? q8_pingpong_ptr(self, bank, 8 + rank)
-        : q8_large_slot_ptr(self, 8 + rank);
+    unsigned char* gbase = q8_bank_slot_ptr(self, bank, 8 + rank);
     reinterpret_cast<uint32_t*>(gbase)[local_vec] =
         static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 8) |
         (static_cast<uint32_t>(q2) << 16) | (static_cast<uint32_t>(q3) << 24);
@@ -558,12 +558,12 @@ __global__ void q8_reduce_and_pack(Workspace* self, const BF* __restrict__ input
     }
 }
 
-template <bool use_fp8, bool use_pingpong>
+template <bool use_fp8>
 __global__ void q8_unpack_and_signal(Peers peers, BF* __restrict__ output,
-                                     int rank, int piece) {
+                                     int rank, int piece, int bank) {
     Workspace* self = peers.ptr[rank];
-    const Gen gen = self->q8_gen;
-    const int bank = use_pingpong ? static_cast<int>(gen & 1ULL) : 0;
+    const int b = (bank < 0) ? 0 : bank;
+    const Gen gen = self->q8_last_bank_gen[b];
     const int nblocks = piece / q8_vec_blk;
     const int subwarp = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
     const int slane = threadIdx.x & 15;
@@ -574,9 +574,7 @@ __global__ void q8_unpack_and_signal(Peers peers, BF* __restrict__ output,
         const int blk = subwarp - (step - 1) * nblocks;
         const int peer = (rank + step) % ranks;
 
-        const unsigned char* gbase = use_pingpong
-            ? q8_pingpong_ptr(self, bank, 8 + peer)
-            : q8_large_slot_ptr(self, 8 + peer);
+        const unsigned char* gbase = q8_bank_slot_ptr(self, bank, 8 + peer);
         const float sc = reinterpret_cast<const float*>(gbase + piece)[blk];
         const int local_vec = blk * 16 + slane;
         const uint32_t qp = reinterpret_cast<const uint32_t*>(gbase)[local_vec];
@@ -592,18 +590,17 @@ __global__ void q8_unpack_and_signal(Peers peers, BF* __restrict__ output,
         reinterpret_cast<uint2*>(output + peer * piece)[local_vec] = out_u;
     }
 
-    // Fused completion signal: last retiring block notifies peers that this bank is free
-    // (eliminates a separate signal() kernel launch per AllReduce -> -80 launches/step).
+    // Fused completion signal: last retiring block notifies ALL ranks (including self) that this bank is free.
     __syncthreads();
     if (threadIdx.x < ranks) {
         unsigned int last = 0;
         if (threadIdx.x == 0) {
             __threadfence();
-            last = (atomicInc(&self->q8_retired, gridDim.x - 1) == (gridDim.x - 1)) ? 1u : 0u;
+            last = (atomicInc(&self->q8_retired[b], gridDim.x - 1) == (gridDim.x - 1)) ? 1u : 0u;
         }
         last = __shfl_sync((1u << ranks) - 1, last, 0, ranks);
-        if (last && threadIdx.x != rank) {
-            if constexpr (use_pingpong) {
+        if (last) {
+            if (bank >= 0) {
                 publish(&peers.ptr[threadIdx.x]->q8_done[bank][rank], gen);
             } else {
                 publish(&peers.ptr[threadIdx.x]->q8_done[0][rank], gen);
@@ -619,7 +616,7 @@ __global__ void q8_unpack_and_signal(Peers peers, BF* __restrict__ output,
 // and single quantization -> 22% better accuracy than 2-round INT8).
 template <bool use_fp8>
 __global__ void q8_oneshot_pack_local(Workspace* self, const BF* __restrict__ input,
-                                      int rank, int count, bool fuse_begin) {
+                                      int rank, int count, int bank, bool fuse_begin) {
     const int nblocks = count / q8_vec_blk;
     const int blk = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
     const int slane = threadIdx.x & 15;
@@ -637,19 +634,20 @@ __global__ void q8_oneshot_pack_local(Workspace* self, const BF* __restrict__ in
     const uint32_t q1 = q8_quantize<use_fp8>(f01.y, inv_scale);
     const uint32_t q2 = q8_quantize<use_fp8>(f23.x, inv_scale);
     const uint32_t q3 = q8_quantize<use_fp8>(f23.y, inv_scale);
-    unsigned char* base = q8_large_slot_ptr(self, rank);
+    unsigned char* base = q8_bank_slot_ptr(self, bank, rank);
     reinterpret_cast<uint32_t*>(base)[vec] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
     if (slane == 0) {
         reinterpret_cast<float*>(base + count)[blk] = scale;
     }
-    if (fuse_begin && blockIdx.x == 0 && threadIdx.x == 0) q8_begin_large(self, rank);
+    if (fuse_begin && blockIdx.x == 0 && threadIdx.x == 0) q8_begin_bank(self, rank, bank);
 }
 
 template <bool use_fp8>
 __global__ void q8_oneshot_reduce_and_signal(Peers peers, BF* __restrict__ output,
-                                             int rank, int count) {
+                                             int rank, int count, int bank) {
     Workspace* self = peers.ptr[rank];
-    const Gen gen = self->q8_gen;
+    const int b = (bank < 0) ? 0 : bank;
+    const Gen gen = self->q8_last_bank_gen[b];
     const int nblocks = count / q8_vec_blk;
     const int blk = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
     const int slane = threadIdx.x & 15;
@@ -658,7 +656,7 @@ __global__ void q8_oneshot_reduce_and_signal(Peers peers, BF* __restrict__ outpu
         float v0[ranks], v1[ranks], v2[ranks], v3[ranks];
         #pragma unroll
         for (int p = 0; p < ranks; ++p) {
-            const unsigned char* base = q8_large_slot_ptr(self, (p == rank) ? rank : (4 + p));
+            const unsigned char* base = q8_bank_slot_ptr(self, bank, (p == rank) ? rank : (4 + p));
             const float sc = reinterpret_cast<const float*>(base + count)[blk];
             const uint32_t qp = reinterpret_cast<const uint32_t*>(base)[vec];
             v0[p] = q8_dequantize<use_fp8>(static_cast<unsigned char>(qp & 0xFFu), sc);
@@ -682,12 +680,16 @@ __global__ void q8_oneshot_reduce_and_signal(Peers peers, BF* __restrict__ outpu
         unsigned int last = 0;
         if (threadIdx.x == 0) {
             __threadfence();
-            last = (atomicInc(&self->q8_retired, gridDim.x - 1) == (gridDim.x - 1)) ? 1u : 0u;
+            last = (atomicInc(&self->q8_retired[b], gridDim.x - 1) == (gridDim.x - 1)) ? 1u : 0u;
         }
         last = __shfl_sync((1u << ranks) - 1, last, 0, ranks);
-        if (last && threadIdx.x != rank) {
-            publish(&peers.ptr[threadIdx.x]->q8_done[0][rank], gen);
-            publish(&peers.ptr[threadIdx.x]->q8_done[1][rank], gen);
+        if (last) {
+            if (bank >= 0) {
+                publish(&peers.ptr[threadIdx.x]->q8_done[bank][rank], gen);
+            } else {
+                publish(&peers.ptr[threadIdx.x]->q8_done[0][rank], gen);
+                publish(&peers.ptr[threadIdx.x]->q8_done[1][rank], gen);
+            }
         }
     }
 }
@@ -727,7 +729,7 @@ struct MoeSrc {
 // Expert-parallel: ic3 rows of experts hosted on other ranks are never written by the W2 GEMM,
 // so only slots with expert_map[topk_ids[m, k]] >= 0 are accumulated (one mask per CTA).
 template <bool use_fp8, bool oneshot>
-__global__ void q8_moe_sum_pack(Workspace* self, MoeSrc src, int rank, int count, bool fuse_begin) {
+__global__ void q8_moe_sum_pack(Workspace* self, MoeSrc src, int rank, int count, int bank, bool fuse_begin) {
     __shared__ unsigned s_keep;
     constexpr int row_vecs = hidden / 4;
     const int row = blockIdx.x / q8_row_ctas;
@@ -805,7 +807,7 @@ __global__ void q8_moe_sum_pack(Workspace* self, MoeSrc src, int rank, int count
     const uint32_t packed = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
 
     if constexpr (oneshot) {
-        unsigned char* base = q8_large_slot_ptr(self, rank);
+        unsigned char* base = q8_bank_slot_ptr(self, bank, rank);
         reinterpret_cast<uint32_t*>(base)[vec] = packed;
         if (slane == 0) {
             reinterpret_cast<float*>(base + count)[sub] = scale;
@@ -820,21 +822,22 @@ __global__ void q8_moe_sum_pack(Workspace* self, MoeSrc src, int rank, int count
             uint2 own;
             own.x = *reinterpret_cast<const uint32_t*>(&s01);
             own.y = *reinterpret_cast<const uint32_t*>(&s23);
-            *q8_own_vec_ptr(self, rank, local_vec) = own;
+            *q8_own_vec_ptr(self, bank, rank, local_vec) = own;
         } else {
-            unsigned char* base = q8_large_slot_ptr(self, peer);
+            unsigned char* base = q8_bank_slot_ptr(self, bank, peer);
             reinterpret_cast<uint32_t*>(base)[local_vec] = packed;
             if (slane == 0) {
                 reinterpret_cast<float*>(base + piece)[blk] = scale;
             }
         }
     }
-    if (fuse_begin && blockIdx.x == 0 && threadIdx.x == 0) q8_begin_large(self, rank);
+    if (fuse_begin && blockIdx.x == 0 && threadIdx.x == 0) q8_begin_bank(self, rank, bank);
 }
 
 // Process-wide A/B switches, read once from the environment of this rank's process:
 //   HDLAB_PCIE_Q8_BEGIN_FUSE=0 -> launch the standalone q8_begin_pingpong kernel again
 //   HDLAB_PCIE_CE_FANOUT=1     -> fork every CE phase onto the caller's three `par_streams`
+//   HDLAB_PCIE_Q8_PINGPONG=0   -> disable 2-bank M<=1536 ping-pong (revert to single-bank)
 static bool q8_env_equals(const char* name, const char* expected) {
     const char* value = std::getenv(name);
     return value != nullptr && std::strcmp(value, expected) == 0;
@@ -850,30 +853,85 @@ static bool q8_ce_fanout() {
     return enabled;
 }
 
+static bool q8_pingpong_enabled() {
+    static const bool enabled = !q8_env_equals("HDLAB_PCIE_Q8_PINGPONG", "0");
+    return enabled;
+}
+
+struct Q8HostBankState {
+    int next_bank = 0;
+    int pending_banks[2] = {-1, -1};
+    int pending_head = 0;
+    int pending_count = 0;
+};
+
+static std::mutex& q8_host_state_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+static std::unordered_map<Workspace*, Q8HostBankState>& q8_host_states() {
+    static std::unordered_map<Workspace*, Q8HostBankState> states;
+    return states;
+}
+
+static int q8_select_bank(Workspace* self, int count, bool gather_only) {
+    std::lock_guard<std::mutex> lock(q8_host_state_mutex());
+    auto& st = q8_host_states()[self];
+    int bank = -1;
+    if (q8_pingpong_enabled() && count <= q8_half_elems) {
+        bank = st.next_bank;
+        st.next_bank ^= 1;
+    }
+    if (gather_only) {
+        if (st.pending_count < 2) {
+            st.pending_banks[(st.pending_head + st.pending_count) & 1] = bank;
+            st.pending_count++;
+        } else {
+            st.pending_banks[st.pending_head] = bank;
+        }
+    }
+    return bank;
+}
+
+static int q8_consume_unpack_bank(Workspace* self) {
+    std::lock_guard<std::mutex> lock(q8_host_state_mutex());
+    auto& st = q8_host_states()[self];
+    if (st.pending_count <= 0) return -1;
+    int bank = st.pending_banks[st.pending_head];
+    st.pending_banks[st.pending_head] = -1;
+    st.pending_head ^= 1;
+    st.pending_count--;
+    return bank;
+}
+
+static void q8_host_state_erase(void* ptr) {
+    if (ptr == nullptr) return;
+    std::lock_guard<std::mutex> lock(q8_host_state_mutex());
+    q8_host_states().erase(static_cast<Workspace*>(ptr));
+}
+
 // No-op unless the fused generation step is disabled; then it keeps the legacy
 // pack -> begin -> scatter kernel order on `stream`.
-static cudaError_t q8_begin_standalone(Workspace* self, int rank, cudaStream_t stream) {
+static cudaError_t q8_begin_standalone(Workspace* self, int rank, int bank, cudaStream_t stream) {
     if (q8_fuse_begin()) return cudaSuccess;
-    q8_begin_pingpong<<<1, 1, 0, stream>>>(self, rank, false);
+    q8_begin_pingpong<<<1, 1, 0, stream>>>(self, rank, bank);
     return cudaGetLastError();
 }
 
 // One CE phase: this rank's compressed payload -> slot `dst_slot` of the three peers
 // (contention-free Latin-square steps). `q8_src_per_peer` ships local slot `peer` (2-round
 // scatter); any other `src_slot` ships that one local slot to everybody.
-// With `par_streams`/`par_events` and HDLAB_PCIE_CE_FANOUT=1 the three copies fork from `root`
-// onto three streams and join back before the next `root` node; the same fork/join is recorded
-// as graph edges under CUDA Graph capture. Otherwise they serialize on `root` as before.
 constexpr int q8_src_per_peer = -1;
 
-static cudaError_t q8_ce_phase(Peers peers, const int* devices, int rank, int src_slot,
+static cudaError_t q8_ce_phase(Peers peers, const int* devices, int rank, int bank, int src_slot,
                                int dst_slot, int bytes, cudaStream_t root,
                                cudaStream_t const* par_streams, cudaEvent_t const* par_events) {
     Workspace* self = peers.ptr[rank];
     auto copy = [&](int step, cudaStream_t stream) -> cudaError_t {
         const int peer = (rank + step) % ranks;
-        return ship(q8_large_slot_ptr(self, src_slot == q8_src_per_peer ? peer : src_slot),
-                    devices[rank], q8_large_slot_ptr(peers.ptr[peer], dst_slot), devices[peer],
+        return ship(q8_bank_slot_ptr(self, bank, src_slot == q8_src_per_peer ? peer : src_slot),
+                    devices[rank], q8_bank_slot_ptr(peers.ptr[peer], bank, dst_slot), devices[peer],
                     bytes, stream, true, false);
     };
     if (par_streams == nullptr || par_events == nullptr || !q8_ce_fanout()) {
@@ -898,20 +956,20 @@ static int pcie_reduce_ce_q8_impl(Peers peers, Workspace* self, const int* devic
                                   cudaStream_t const* par_streams,
                                   cudaEvent_t const* par_events) {
     const bool fuse_begin = q8_fuse_begin();
+    const int bank = q8_select_bank(self, count, false);
 
     // 1-round One-Shot CE-DMA fastpath for small decode batches (M <= 64):
-    // Saves 1 full PCIe round-trip (-10 to -30 us/AR) with 0-bit cross-rank diff.
     if (count <= q8_oneshot_max_elems && (count & (q8_vec_blk - 1)) == 0) {
         const int nblocks = count / q8_vec_blk;
         const int payload_bytes = count + nblocks * 4;
         const int grid = (nblocks * 16 + 255) / 256;
-        q8_oneshot_pack_local<use_fp8><<<grid, 256, 0, root>>>(self, input, rank, count, fuse_begin);
+        q8_oneshot_pack_local<use_fp8><<<grid, 256, 0, root>>>(self, input, rank, count, bank, fuse_begin);
         CHECK(cudaGetLastError());
-        CHECK(q8_begin_standalone(self, rank, root));
-        CHECK(q8_ce_phase(peers, devices, rank, rank, 4 + rank, payload_bytes, root,
+        CHECK(q8_begin_standalone(self, rank, bank, root));
+        CHECK(q8_ce_phase(peers, devices, rank, bank, rank, 4 + rank, payload_bytes, root,
                           par_streams, par_events));
-        q8_sync_scatter<<<1, ranks, 0, root>>>(peers, rank, false);
-        q8_oneshot_reduce_and_signal<use_fp8><<<grid, 256, 0, root>>>(peers, output, rank, count);
+        q8_sync_scatter<<<1, ranks, 0, root>>>(peers, rank, bank);
+        q8_oneshot_reduce_and_signal<use_fp8><<<grid, 256, 0, root>>>(peers, output, rank, count, bank);
         return cudaGetLastError();
     }
 
@@ -922,32 +980,22 @@ static int pcie_reduce_ce_q8_impl(Peers peers, Workspace* self, const int* devic
     const int pack_blocks = (pack_threads + 255) / 256;
     const int red_blocks = (nblocks * 16 + 255) / 256;
 
-    // 1. Pack 3 remote shards locally FIRST (slots 0..3 are local-only; FIFO stream
-    //    ordering guarantees our prior scatter DMA already finished reading them,
-    //    so packing overlaps with peers finishing their prior unpack!).
-    //    Block 0 of the same grid waits for the peers' prior unpack (q8_done) and opens the
-    //    new generation, so the kernel retires only when their slots 4..7 may be overwritten.
-    q8_pack_remote_shards<use_fp8, false><<<pack_blocks, 256, 0, root>>>(self, input, rank, piece,
-                                                                        fuse_begin);
+    q8_pack_remote_shards<use_fp8><<<pack_blocks, 256, 0, root>>>(self, input, rank, piece, bank, fuse_begin);
     CHECK(cudaGetLastError());
-    CHECK(q8_begin_standalone(self, rank, root));
+    CHECK(q8_begin_standalone(self, rank, bank, root));
 
-    // 2. Scatter compressed shards via hardware DMA CE (contention-free Latin-square steps)
-    CHECK(q8_ce_phase(peers, devices, rank, q8_src_per_peer, 4 + rank, shard_bytes, root,
+    CHECK(q8_ce_phase(peers, devices, rank, bank, q8_src_per_peer, 4 + rank, shard_bytes, root,
                       par_streams, par_events));
-    q8_sync_scatter<<<1, ranks, 0, root>>>(peers, rank, false);
+    q8_sync_scatter<<<1, ranks, 0, root>>>(peers, rank, bank);
 
-    // 3. Fused dequant + tree-reduce -> output[own] + pack gather shard
-    q8_reduce_and_pack<use_fp8, false><<<red_blocks, 256, 0, root>>>(self, input, output, rank, piece);
+    q8_reduce_and_pack<use_fp8><<<red_blocks, 256, 0, root>>>(self, input, output, rank, piece, bank);
     CHECK(cudaGetLastError());
 
-    // 4. Gather compressed reduced shards via hardware DMA CE (contention-free Latin-square steps)
-    CHECK(q8_ce_phase(peers, devices, rank, 8 + rank, 8 + rank, shard_bytes, root,
+    CHECK(q8_ce_phase(peers, devices, rank, bank, 8 + rank, 8 + rank, shard_bytes, root,
                       par_streams, par_events));
-    q8_sync_gather<<<1, ranks, 0, root>>>(peers, rank, false);
+    q8_sync_gather<<<1, ranks, 0, root>>>(peers, rank, bank);
 
-    // 5. Fused unpack 3 remote shards directly into output + signal(done)
-    q8_unpack_and_signal<use_fp8, false><<<pack_blocks, 256, 0, root>>>(peers, output, rank, piece);
+    q8_unpack_and_signal<use_fp8><<<pack_blocks, 256, 0, root>>>(peers, output, rank, piece, bank);
     return cudaGetLastError();
 }
 
@@ -1212,6 +1260,7 @@ static int pcie_reduce_ce_q8_split_impl(Peers peers, Workspace* self, const int*
                                         cudaEvent_t pack_done,
                                         cudaStream_t const* par_streams,
                                         cudaEvent_t const* par_events) {
+    const int bank = q8_select_bank(self, count, false);
     const int piece = count / ranks;
     const int nblocks = piece / q8_vec_blk;
     const int shard_bytes = piece + nblocks * 4;
@@ -1219,29 +1268,29 @@ static int pcie_reduce_ce_q8_split_impl(Peers peers, Workspace* self, const int*
     const int red_blocks = (nblocks * 16 + 255) / 256;
 
     // 1. Pack + pingpong wait on compute stream so Scatter CE DMAs start immediately at t=0
-    q8_pack_remote_shards<use_fp8, false><<<pack_blocks, 256, 0, comp_stream>>>(self, input, rank, piece,
-                                                                               q8_fuse_begin());
+    q8_pack_remote_shards<use_fp8><<<pack_blocks, 256, 0, comp_stream>>>(self, input, rank, piece, bank,
+                                                                         q8_fuse_begin());
     CHECK(cudaGetLastError());
-    CHECK(q8_begin_standalone(self, rank, comp_stream));
+    CHECK(q8_begin_standalone(self, rank, bank, comp_stream));
     CHECK(cudaEventRecord(pack_done, comp_stream));
     CHECK(cudaStreamWaitEvent(comm_stream, pack_done, 0));
 
     // 2. Scatter via hardware Copy Engine on comm_stream (0 SMs)
-    CHECK(q8_ce_phase(peers, devices, rank, q8_src_per_peer, 4 + rank, shard_bytes, comm_stream,
+    CHECK(q8_ce_phase(peers, devices, rank, bank, q8_src_per_peer, 4 + rank, shard_bytes, comm_stream,
                       par_streams, par_events));
-    q8_sync_scatter<<<1, ranks, 0, comm_stream>>>(peers, rank, false);
+    q8_sync_scatter<<<1, ranks, 0, comm_stream>>>(peers, rank, bank);
 
     // 3. Reduce + pack gather shard on high-priority comm_stream
-    q8_reduce_and_pack<use_fp8, false><<<red_blocks, 256, 0, comm_stream>>>(self, input, output, rank, piece);
+    q8_reduce_and_pack<use_fp8><<<red_blocks, 256, 0, comm_stream>>>(self, input, output, rank, piece, bank);
     CHECK(cudaGetLastError());
 
     // 4. Gather via hardware Copy Engine on comm_stream (0 SMs)
-    CHECK(q8_ce_phase(peers, devices, rank, 8 + rank, 8 + rank, shard_bytes, comm_stream,
+    CHECK(q8_ce_phase(peers, devices, rank, bank, 8 + rank, 8 + rank, shard_bytes, comm_stream,
                       par_streams, par_events));
-    q8_sync_gather<<<1, ranks, 0, comm_stream>>>(peers, rank, false);
+    q8_sync_gather<<<1, ranks, 0, comm_stream>>>(peers, rank, bank);
 
     // 5. Unpack 3 remote shards + signal done
-    q8_unpack_and_signal<use_fp8, false><<<pack_blocks, 256, 0, comm_stream>>>(peers, output, rank, piece);
+    q8_unpack_and_signal<use_fp8><<<pack_blocks, 256, 0, comm_stream>>>(peers, output, rank, piece, bank);
     return cudaGetLastError();
 }
 
@@ -1254,6 +1303,7 @@ __global__ void q8_unpack_mhc_post_collapse_rmsnorm_kernel(
     Peers peers,
     int rank,
     int piece,
+    int bank,
     const __nv_bfloat16* __restrict__ res_ptr,        // [M, 4, H]
     const float* __restrict__ post_ptr,               // [M, 4]
     const float* __restrict__ comb_ptr,               // [M, 4, 4]
@@ -1273,11 +1323,12 @@ __global__ void q8_unpack_mhc_post_collapse_rmsnorm_kernel(
     if (t >= M) return;
 
     Workspace* self = peers.ptr[rank];
-    const Gen gen = self->q8_gen;
+    const int b = (bank < 0) ? 0 : bank;
+    const Gen gen = self->q8_last_bank_gen[b];
     const int rows_per_rank = M >> 2;
     const int peer = t / rows_per_rank;
     const int local_t = t - peer * rows_per_rank;
-    const unsigned char* gbase = q8_large_slot_ptr(self, 8 + peer);
+    const unsigned char* gbase = q8_bank_slot_ptr(self, bank, 8 + peer);
     const float* gscales = reinterpret_cast<const float*>(gbase + piece);
 
     const float* pm = post_ptr + (size_t)t * 4;
@@ -1436,18 +1487,22 @@ __global__ void q8_unpack_mhc_post_collapse_rmsnorm_kernel(
     }
 
     // Fused completion signal: all gbase reads in this CTA completed before block_sum;
-    // last retiring CTA signals peers that q8_large gather slots are free for next AR.
+    // last retiring CTA signals ALL ranks (including self) that this bank is free for next AR.
     __syncthreads();
     if (threadIdx.x < ranks) {
         unsigned int last = 0;
         if (threadIdx.x == 0) {
             __threadfence();
-            last = (atomicInc(&self->q8_retired, gridDim.x - 1) == (gridDim.x - 1)) ? 1u : 0u;
+            last = (atomicInc(&self->q8_retired[b], gridDim.x - 1) == (gridDim.x - 1)) ? 1u : 0u;
         }
         last = __shfl_sync((1u << ranks) - 1, last, 0, ranks);
-        if (last && threadIdx.x != rank) {
-            publish(&peers.ptr[threadIdx.x]->q8_done[0][rank], gen);
-            publish(&peers.ptr[threadIdx.x]->q8_done[1][rank], gen);
+        if (last) {
+            if (bank >= 0) {
+                publish(&peers.ptr[threadIdx.x]->q8_done[bank][rank], gen);
+            } else {
+                publish(&peers.ptr[threadIdx.x]->q8_done[0][rank], gen);
+                publish(&peers.ptr[threadIdx.x]->q8_done[1][rank], gen);
+            }
         }
     }
 }
@@ -1459,6 +1514,7 @@ __global__ void q8_oneshot_reduce_mhc_post_collapse_rmsnorm_kernel(
     Peers peers,
     int rank,
     int count,
+    int bank,
     const __nv_bfloat16* __restrict__ res_ptr,
     const float* __restrict__ post_ptr,
     const float* __restrict__ comb_ptr,
@@ -1478,7 +1534,8 @@ __global__ void q8_oneshot_reduce_mhc_post_collapse_rmsnorm_kernel(
     if (t >= M) return;
 
     Workspace* self = peers.ptr[rank];
-    const Gen gen = self->q8_gen;
+    const int b = (bank < 0) ? 0 : bank;
+    const Gen gen = self->q8_last_bank_gen[b];
 
     const float* pm = post_ptr + (size_t)t * 4;
     const float p0 = pm[0], p1 = pm[1], p2 = pm[2], p3 = pm[3];
@@ -1506,10 +1563,10 @@ __global__ void q8_oneshot_reduce_mhc_post_collapse_rmsnorm_kernel(
     uint4* s_col_v = reinterpret_cast<uint4*>(s_col);
     uint4* li_out = reinterpret_cast<uint4*>(layer_in_ptr) + (size_t)t * vec_n;
 
-    const unsigned char* base0 = q8_large_slot_ptr(self, (rank == 0) ? 0 : 4);
-    const unsigned char* base1 = q8_large_slot_ptr(self, (rank == 1) ? 1 : 5);
-    const unsigned char* base2 = q8_large_slot_ptr(self, (rank == 2) ? 2 : 6);
-    const unsigned char* base3 = q8_large_slot_ptr(self, (rank == 3) ? 3 : 7);
+    const unsigned char* base0 = q8_bank_slot_ptr(self, bank, (rank == 0) ? 0 : 4);
+    const unsigned char* base1 = q8_bank_slot_ptr(self, bank, (rank == 1) ? 1 : 5);
+    const unsigned char* base2 = q8_bank_slot_ptr(self, bank, (rank == 2) ? 2 : 6);
+    const unsigned char* base3 = q8_bank_slot_ptr(self, bank, (rank == 3) ? 3 : 7);
     const float* sc0p = reinterpret_cast<const float*>(base0 + count);
     const float* sc1p = reinterpret_cast<const float*>(base1 + count);
     const float* sc2p = reinterpret_cast<const float*>(base2 + count);
@@ -1654,12 +1711,16 @@ __global__ void q8_oneshot_reduce_mhc_post_collapse_rmsnorm_kernel(
         unsigned int last = 0;
         if (threadIdx.x == 0) {
             __threadfence();
-            last = (atomicInc(&self->q8_retired, gridDim.x - 1) == (gridDim.x - 1)) ? 1u : 0u;
+            last = (atomicInc(&self->q8_retired[b], gridDim.x - 1) == (gridDim.x - 1)) ? 1u : 0u;
         }
         last = __shfl_sync((1u << ranks) - 1, last, 0, ranks);
-        if (last && threadIdx.x != rank) {
-            publish(&peers.ptr[threadIdx.x]->q8_done[0][rank], gen);
-            publish(&peers.ptr[threadIdx.x]->q8_done[1][rank], gen);
+        if (last) {
+            if (bank >= 0) {
+                publish(&peers.ptr[threadIdx.x]->q8_done[bank][rank], gen);
+            } else {
+                publish(&peers.ptr[threadIdx.x]->q8_done[0][rank], gen);
+                publish(&peers.ptr[threadIdx.x]->q8_done[1][rank], gen);
+            }
         }
     }
 }
@@ -1674,19 +1735,20 @@ static int pcie_reduce_ce_q8_gather_only_impl(Peers peers, Workspace* self, cons
     const bool fuse_begin = q8_fuse_begin();
     const bool split = (comm_stream != nullptr && comm_stream != comp_stream && pack_done != nullptr);
     cudaStream_t run_s = split ? comm_stream : comp_stream;
+    const int bank = q8_select_bank(self, count, true);
 
     // 1-round One-Shot CE-DMA gather-only fastpath for small decode M <= 64
     if (!split && count <= q8_oneshot_max_elems && (count & (q8_vec_blk - 1)) == 0) {
         const int nblocks = count / q8_vec_blk;
         const int payload_bytes = count + nblocks * 4;
         const int grid = (nblocks * 16 + 255) / 256;
-        q8_oneshot_pack_local<use_fp8><<<grid, 256, 0, comp_stream>>>(self, input, rank, count,
+        q8_oneshot_pack_local<use_fp8><<<grid, 256, 0, comp_stream>>>(self, input, rank, count, bank,
                                                                       fuse_begin);
         CHECK(cudaGetLastError());
-        CHECK(q8_begin_standalone(self, rank, comp_stream));
-        CHECK(q8_ce_phase(peers, devices, rank, rank, 4 + rank, payload_bytes, comp_stream,
+        CHECK(q8_begin_standalone(self, rank, bank, comp_stream));
+        CHECK(q8_ce_phase(peers, devices, rank, bank, rank, 4 + rank, payload_bytes, comp_stream,
                           par_streams, par_events));
-        q8_sync_scatter<<<1, ranks, 0, comp_stream>>>(peers, rank, false);
+        q8_sync_scatter<<<1, ranks, 0, comp_stream>>>(peers, rank, bank);
         return cudaGetLastError();
     }
 
@@ -1696,24 +1758,22 @@ static int pcie_reduce_ce_q8_gather_only_impl(Peers peers, Workspace* self, cons
     const int pack_blocks = (3 * nblocks * 16 + 255) / 256;
     const int red_blocks = (nblocks * 16 + 255) / 256;
 
-    q8_pack_remote_shards<use_fp8, false><<<pack_blocks, 256, 0, comp_stream>>>(self, input, rank, piece,
-                                                                               fuse_begin);
+    q8_pack_remote_shards<use_fp8><<<pack_blocks, 256, 0, comp_stream>>>(self, input, rank, piece, bank,
+                                                                         fuse_begin);
     CHECK(cudaGetLastError());
-    CHECK(q8_begin_standalone(self, rank, comp_stream));
+    CHECK(q8_begin_standalone(self, rank, bank, comp_stream));
     if (split) {
         CHECK(cudaEventRecord(pack_done, comp_stream));
         CHECK(cudaStreamWaitEvent(comm_stream, pack_done, 0));
     }
-    CHECK(q8_ce_phase(peers, devices, rank, q8_src_per_peer, 4 + rank, shard_bytes, run_s,
+    CHECK(q8_ce_phase(peers, devices, rank, bank, q8_src_per_peer, 4 + rank, shard_bytes, run_s,
                       par_streams, par_events));
-    q8_sync_scatter<<<1, ranks, 0, run_s>>>(peers, rank, false);
-    // Note: pass dummy non-null output? Better: reuse q8_reduce_and_pack_no_out via input scratch?
-    // Even cleaner: write own shard to gbase only (zero output HBM write!).
-    q8_reduce_and_pack<use_fp8, false><<<red_blocks, 256, 0, run_s>>>(self, input, nullptr, rank, piece);
+    q8_sync_scatter<<<1, ranks, 0, run_s>>>(peers, rank, bank);
+    q8_reduce_and_pack<use_fp8><<<red_blocks, 256, 0, run_s>>>(self, input, nullptr, rank, piece, bank);
     CHECK(cudaGetLastError());
-    CHECK(q8_ce_phase(peers, devices, rank, 8 + rank, 8 + rank, shard_bytes, run_s,
+    CHECK(q8_ce_phase(peers, devices, rank, bank, 8 + rank, 8 + rank, shard_bytes, run_s,
                       par_streams, par_events));
-    q8_sync_gather<<<1, ranks, 0, run_s>>>(peers, rank, false);
+    q8_sync_gather<<<1, ranks, 0, run_s>>>(peers, rank, bank);
     return cudaGetLastError();
 }
 
@@ -1767,12 +1827,13 @@ extern "C" int pcie_q8_unpack_mhc_post_collapse_rmsnorm(
     }
     Peers peers{};
     for (int p = 0; p < ranks; ++p) peers.ptr[p] = static_cast<Workspace*>(pointers[p]);
+    const int bank = q8_consume_unpack_bank(peers.ptr[rank]);
     const size_t smem = static_cast<size_t>(hidden) * sizeof(__nv_bfloat16);  // 10 KiB
     if (M <= q8_oneshot_max_rows) {
         const int count = M * hidden;
         if (use_fp8) {
             q8_oneshot_reduce_mhc_post_collapse_rmsnorm_kernel<true><<<M, 256, smem, stream>>>(
-                peers, rank, count,
+                peers, rank, count, bank,
                 reinterpret_cast<const __nv_bfloat16*>(res_ptr),
                 reinterpret_cast<const float*>(post_ptr),
                 reinterpret_cast<const float*>(comb_ptr),
@@ -1784,7 +1845,7 @@ extern "C" int pcie_q8_unpack_mhc_post_collapse_rmsnorm(
                 M, rms_eps, norm_eps);
         } else {
             q8_oneshot_reduce_mhc_post_collapse_rmsnorm_kernel<false><<<M, 256, smem, stream>>>(
-                peers, rank, count,
+                peers, rank, count, bank,
                 reinterpret_cast<const __nv_bfloat16*>(res_ptr),
                 reinterpret_cast<const float*>(post_ptr),
                 reinterpret_cast<const float*>(comb_ptr),
@@ -1800,7 +1861,7 @@ extern "C" int pcie_q8_unpack_mhc_post_collapse_rmsnorm(
     const int piece = (M * hidden) / ranks;
     if (use_fp8) {
         q8_unpack_mhc_post_collapse_rmsnorm_kernel<true><<<M, 256, smem, stream>>>(
-            peers, rank, piece,
+            peers, rank, piece, bank,
             reinterpret_cast<const __nv_bfloat16*>(res_ptr),
             reinterpret_cast<const float*>(post_ptr),
             reinterpret_cast<const float*>(comb_ptr),
@@ -1812,7 +1873,7 @@ extern "C" int pcie_q8_unpack_mhc_post_collapse_rmsnorm(
             M, rms_eps, norm_eps);
     } else {
         q8_unpack_mhc_post_collapse_rmsnorm_kernel<false><<<M, 256, smem, stream>>>(
-            peers, rank, piece,
+            peers, rank, piece, bank,
             reinterpret_cast<const __nv_bfloat16*>(res_ptr),
             reinterpret_cast<const float*>(post_ptr),
             reinterpret_cast<const float*>(comb_ptr),
@@ -1874,20 +1935,21 @@ static int pcie_q8_from_moe_impl(Peers peers, Workspace* self, const int* device
     cudaStream_t run_s = split ? comm_stream : comp_stream;
     const int count = rows * hidden;
     const int sum_grid = rows * q8_row_ctas;
+    const int bank = q8_select_bank(self, count, output == nullptr);
 
     if (!split && rows <= q8_oneshot_max_rows) {
         const int nblocks = count / q8_vec_blk;
         const int payload_bytes = count + nblocks * 4;
-        q8_moe_sum_pack<use_fp8, true><<<sum_grid, 256, 0, comp_stream>>>(self, src, rank, count,
+        q8_moe_sum_pack<use_fp8, true><<<sum_grid, 256, 0, comp_stream>>>(self, src, rank, count, bank,
                                                                          fuse_begin);
         CHECK(cudaGetLastError());
-        CHECK(q8_begin_standalone(self, rank, comp_stream));
-        CHECK(q8_ce_phase(peers, devices, rank, rank, 4 + rank, payload_bytes, comp_stream,
+        CHECK(q8_begin_standalone(self, rank, bank, comp_stream));
+        CHECK(q8_ce_phase(peers, devices, rank, bank, rank, 4 + rank, payload_bytes, comp_stream,
                           par_streams, par_events));
-        q8_sync_scatter<<<1, ranks, 0, comp_stream>>>(peers, rank, false);
+        q8_sync_scatter<<<1, ranks, 0, comp_stream>>>(peers, rank, bank);
         if (output != nullptr) {
             q8_oneshot_reduce_and_signal<use_fp8><<<sum_grid, 256, 0, comp_stream>>>(peers, output,
-                                                                                    rank, count);
+                                                                                    rank, count, bank);
         }
         return cudaGetLastError();
     }
@@ -1898,25 +1960,25 @@ static int pcie_q8_from_moe_impl(Peers peers, Workspace* self, const int* device
     const int pack_blocks = (3 * nblocks * 16 + 255) / 256;
     const int red_blocks = (nblocks * 16 + 255) / 256;
 
-    q8_moe_sum_pack<use_fp8, false><<<sum_grid, 256, 0, comp_stream>>>(self, src, rank, count,
+    q8_moe_sum_pack<use_fp8, false><<<sum_grid, 256, 0, comp_stream>>>(self, src, rank, count, bank,
                                                                       fuse_begin);
     CHECK(cudaGetLastError());
-    CHECK(q8_begin_standalone(self, rank, comp_stream));
+    CHECK(q8_begin_standalone(self, rank, bank, comp_stream));
     if (split) {
         CHECK(cudaEventRecord(pack_done, comp_stream));
         CHECK(cudaStreamWaitEvent(comm_stream, pack_done, 0));
     }
-    CHECK(q8_ce_phase(peers, devices, rank, q8_src_per_peer, 4 + rank, shard_bytes, run_s,
+    CHECK(q8_ce_phase(peers, devices, rank, bank, q8_src_per_peer, 4 + rank, shard_bytes, run_s,
                       par_streams, par_events));
-    q8_sync_scatter<<<1, ranks, 0, run_s>>>(peers, rank, false);
-    q8_reduce_and_pack<use_fp8, false, true><<<red_blocks, 256, 0, run_s>>>(self, nullptr, output,
-                                                                           rank, piece);
+    q8_sync_scatter<<<1, ranks, 0, run_s>>>(peers, rank, bank);
+    q8_reduce_and_pack<use_fp8, true><<<red_blocks, 256, 0, run_s>>>(self, nullptr, output,
+                                                                     rank, piece, bank);
     CHECK(cudaGetLastError());
-    CHECK(q8_ce_phase(peers, devices, rank, 8 + rank, 8 + rank, shard_bytes, run_s,
+    CHECK(q8_ce_phase(peers, devices, rank, bank, 8 + rank, 8 + rank, shard_bytes, run_s,
                       par_streams, par_events));
-    q8_sync_gather<<<1, ranks, 0, run_s>>>(peers, rank, false);
+    q8_sync_gather<<<1, ranks, 0, run_s>>>(peers, rank, bank);
     if (output != nullptr) {
-        q8_unpack_and_signal<use_fp8, false><<<pack_blocks, 256, 0, run_s>>>(peers, output, rank, piece);
+        q8_unpack_and_signal<use_fp8><<<pack_blocks, 256, 0, run_s>>>(peers, output, rank, piece, bank);
     }
     return cudaGetLastError();
 }
@@ -1946,7 +2008,8 @@ static int pcie_q8_from_moe_entry(void* const* pointers, const int* devices, int
         reinterpret_cast<uintptr_t>(topk_ids) % ids_align ||
         reinterpret_cast<uintptr_t>(expert_map) % map_align ||
         (gather_only ? (output != nullptr || !unpackable)
-                     : (output == nullptr || reinterpret_cast<uintptr_t>(output) % 16 || split)) ||
+                     : (output == nullptr || reinterpret_cast<uintptr_t>(output) % 16 ||
+                        (split && !unpackable))) ||
         (par_streams == nullptr) != (par_events == nullptr)) {
         return cudaErrorInvalidValue;
     }
@@ -1984,7 +2047,7 @@ extern "C" int pcie_ar_q8_from_moe_start(void* const* pointers, const int* devic
                                   comp_stream, comm_stream, pack_done, par_streams, par_events);
 }
 
-// Complete fused MoE epilogue AllReduce into `output` [M, 5120] BF16 (1 <= M <= 3072, any M;
+// Complete fused MoE epilogue AllReduce into `output` [M, 5120] BF16 (1 <= M <= 4096, any M;
 // 1-round for M <= 64). Bit-identical to pcie_reduce_q8 on moe_sum(moe_ic3) (+ shared_out).
 extern "C" int pcie_ar_q8_from_moe(void* const* pointers, const int* devices, int rank,
                                    int use_fp8, int M, int topk,
@@ -1996,6 +2059,23 @@ extern "C" int pcie_ar_q8_from_moe(void* const* pointers, const int* devices, in
     return pcie_q8_from_moe_entry(pointers, devices, rank, use_fp8, M, topk, moe_ic3, shared_out,
                                   topk_ids, expert_map, num_experts, flags, output, false,
                                   stream, nullptr, nullptr, par_streams, par_events);
+}
+
+// Split-stream complete fused MoE epilogue AllReduce (for prefill TBO Edge 3/4):
+// q8_moe_sum_pack consumes moe_ic3/shared_out/topk_ids on comp_stream before signaling pack_done;
+// CE scatter/reduce/gather/unpack run asynchronously on comm_stream and write `output`.
+extern "C" int pcie_ar_q8_from_moe_split(void* const* pointers, const int* devices, int rank,
+                                         int use_fp8, int M, int topk,
+                                         const BF* moe_ic3, const BF* shared_out,
+                                         const void* topk_ids, const void* expert_map,
+                                         int num_experts, int flags, BF* output,
+                                         cudaStream_t comp_stream, cudaStream_t comm_stream,
+                                         cudaEvent_t pack_done,
+                                         cudaStream_t const* par_streams,
+                                         cudaEvent_t const* par_events) {
+    return pcie_q8_from_moe_entry(pointers, devices, rank, use_fp8, M, topk, moe_ic3, shared_out,
+                                  topk_ids, expert_map, num_experts, flags, output, false,
+                                  comp_stream, comm_stream, pack_done, par_streams, par_events);
 }
 
 extern "C" int pcie_fill(void* ptr, int size, int value, cudaStream_t stream) {

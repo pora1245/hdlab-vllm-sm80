@@ -1,35 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Clean-room Layer-20 Bounded Prefill Pruning (HDLAB_PREFILL_LAYER20_PRUNE=1)
-for DeepSeek-V4.1 shared-KV architectures.
+"""Opt-in Configurable Bounded Prefill Pruning (HDLAB_PREFILL_PRUNE_LAYER=0|20..39)
+for DeepSeek-V4.1 shared-KV architectures (default 0 = disabled).
 
-Mathematical basis:
-  In DeepSeek-V4.1-Flash, kv_source_layer_ids = [2, 8, 14, 20],
-  engram_layer_ids = [1, 14], and layers [20..39] have compress_ratio = 1
-  (uncompressed KV owned by layer 20). Once layer 20 writes its shared main
-  KV cache and indexer K cache (`write_kv_only`), layers [20..39] write only
-  per-layer sliding-window (window_size=128) KV caches.
+In DeepSeek-V4.1-Flash, kv_source_layer_ids = [2, 8, 14, 20], engram_layer_ids = [1, 14],
+and layers [20..39] share layer 20's uncompressed main KV cache while each layer maintains
+a local sliding-window (window_size=128) KV cache.
 
-  1. On any eager pure-prefill chunk where EVERY scheduled request still has
-     >= sliding_window (128) prompt tokens remaining after the chunk (and no
-     request needs prompt logprobs or multimodal bidirectional SWA), zero
-     tokens in this chunk can fall inside any request's final sliding window
-     or produce output logits:
-       - Layers [0..19] execute normally (populating all shared KV caches,
-         Engram L1/L14 states, and SWA caches for layers 0..19).
-       - Layer 20 executes `mHC + attn_norm + write_kv_only` (writing layer
-         20's shared main KV cache + indexer K cache for every token, ~0.3 ms,
-         zero AllReduce).
-       - Layers [20..39], target LM-head sampling, and DSpark drafting are
-         skipped cleanly (`num_sampled=0, num_rejected=0`).
-  2. On the subsequent (final or prefix-resumed) prefill chunk, layers [20..39]
-     clamp their SWA attention window to `token_idx_in_query + 1` (never
-     reading skipped prior SWA slots; all prior tokens remain visible via
-     layer 20's uncompressed main KV cache).
-  3. On prefix-cache hits > sliding_window tokens, SlidingWindowManager trims
-     the trailing sliding window so mid-prompt prefix hits cleanly rebuild
-     layers [20..39] SWA without reading uninitialized slots.
-
-Disable with HDLAB_PREFILL_LAYER20_PRUNE=0 for exact A/B comparison.
+When HDLAB_PREFILL_PRUNE_LAYER=N (with N in 20..39, e.g. 30, 32, or 20; legacy alias
+HDLAB_PREFILL_LAYER20_PRUNE=1 -> N=20):
+  - Intermediate prefill chunks (remaining prompt tokens >= sliding_window) run layers
+    [0..N-1] normally; if layer N is a KV source (N == 20), layer N runs write_kv_only().
+    Layers [N..39], target sampling, and DSpark drafting are skipped.
+  - Subsequent chunks clamp SWA to query-local tokens only on layers [N..39].
+  - Because unpopulated SWA blocks on layers [N..39] must NOT be reused across requests,
+    pruning is automatically disabled when prefix caching or KV offloading is active
+    (unless HDLAB_PREFILL_PRUNE_ALLOW_PREFIX_CACHE=1 is explicitly set for isolated runs).
 """
 from pathlib import Path
 
@@ -194,13 +179,15 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
         if _l20_mode == "write_kv_only" and idx == _l20_cut:
             if in_split:
                 res_A, post_A, comb_A, x_A, attn_pre_A = _dsv41_mhc_post_pre(
-                    f_out_A, res_A, post_A, comb_A, pre_A,
+                    None if moe_A_fused else f_out_A, res_A, post_A, comb_A, pre_A,
                     layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base,
                     layer.rms_norm_eps, layer.hc_eps, layer.hc_eps,
                     layer.hc_post_alpha, layer.hc_sinkhorn_iters,
                     layer.attn_norm.weight, layer.attn_norm.variance_epsilon,
                     do_post=True,
+                    q8_fused_pcie=(pcie_ce if moe_A_fused else None),
                 )
+                moe_A_fused = False
                 if moe_B_fused:
                     pcie_ce.all_reduce_gather_only_async_wait(h_moe_B)
                     f_out_B = None
@@ -227,7 +214,8 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
                     layer.attn_norm.weight, layer.attn_norm.variance_epsilon,
                     do_post=True,
                 )
-            layer.attn.write_kv_only(positions, x_20)
+            if getattr(layer.attn, "is_kv_source", False):
+                layer.attn.write_kv_only(positions, x_20)
             z = torch.zeros_like(x_20)
             z_aux = [torch.zeros_like(x_20) for _ in model.aux_hidden_state_layers]
             return None, z, None, None, None, None, z_aux, None
@@ -251,9 +239,23 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
         self.rms_norm_eps = config.rms_norm_eps\n"""
     new_init_anchor = """        self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
-        # HDLAB_PREFILL_LAYER20_PRUNE: cut at max(kv_source_layer_ids) on intermediate chunks
+        # HDLAB_PREFILL_LAYER20_PRUNE: configurable cut layer via HDLAB_PREFILL_PRUNE_LAYER=0|20..39
+        import os as _hdlab_cut_os
         _kv_srcs = tuple(getattr(config, "kv_source_layer_ids", None) or ())
-        self._hdlab_layer20_cut = max(_kv_srcs) if _kv_srcs else -1
+        _kv_src_max = max(_kv_srcs) if _kv_srcs else -1
+        _pl_raw = _hdlab_cut_os.environ.get("HDLAB_PREFILL_PRUNE_LAYER", "").strip()
+        if _pl_raw:
+            _req_cut = int(_pl_raw)
+        elif _hdlab_cut_os.environ.get("HDLAB_PREFILL_LAYER20_PRUNE", "0") == "1":
+            _req_cut = _kv_src_max
+        else:
+            _req_cut = 0
+        if _req_cut > 0 and _kv_src_max >= 0:
+            _eff_cut = max(_kv_src_max, _req_cut)
+            _n_layers = int(getattr(config, "num_hidden_layers", 0))
+            self._hdlab_layer20_cut = _eff_cut if _eff_cut < _n_layers else -1
+        else:
+            self._hdlab_layer20_cut = -1
         self._hdlab_layer20_mode: str | None = None
 """
     assert s_mdl.count(old_init_anchor) == 1, "nvidia/model.py __init__ anchor not found"
@@ -261,7 +263,11 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
 
     # 3c. Support non-TBO eager loop (both with TBO installed and ENABLE_PCIE_AR=0 builds)
     _eager_body = """            if _l20_mode_fwd == "write_kv_only" and idx == _l20_cut_fwd:
-                _q8_l20 = _hdlab_consume_q8_pending() if "_hdlab_consume_q8_pending" in globals() else None
+                from vllm.distributed import get_tp_group as _hdlab_l20_tp
+                _l20_comm = getattr(_hdlab_l20_tp(), "device_communicator", None)
+                _q8_l20 = getattr(_l20_comm, "_hdlab_pending_moe_q8", None) if _l20_comm is not None else None
+                if _q8_l20 is not None:
+                    _l20_comm._hdlab_pending_moe_q8 = None
                 _, _, _, _x20, _ = _dsv41_mhc_post_pre(
                     None if _q8_l20 is not None else hidden_states,
                     residual, post_mix, res_mix, pre_mix,
@@ -272,7 +278,8 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
                     do_post=True,
                     q8_fused_pcie=_q8_l20,
                 )
-                layer.attn.write_kv_only(positions, _x20)
+                if getattr(layer.attn, "is_kv_source", False):
+                    layer.attn.write_kv_only(positions, _x20)
                 _z = torch.zeros_like(_x20)
                 if self.aux_hidden_state_layers:
                     return _z, [torch.zeros_like(_x20) for _ in self.aux_hidden_state_layers]
@@ -350,13 +357,30 @@ s_mr = mr_p.read_text()
 if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mr:
     old_mr_init = "        self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)\n"
     new_mr_init = """        self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
-        # HDLAB_PREFILL_LAYER20_PRUNE (opt-in experimental approximate pruning; default OFF
-        # because unpopulated L20..39 SWA blocks must not be reused via prefix cache / KV offload).
+        # HDLAB_PREFILL_LAYER20_PRUNE / HDLAB_PREFILL_PRUNE_LAYER=0|20..39 (default 0 = OFF).
+        # Auto-disabled when prefix caching or KV offloading is active unless explicitly overridden.
         import os as _hdlab_l20_os
-        self._hdlab_l20_prune_enabled = (
-            _hdlab_l20_os.environ.get("HDLAB_PREFILL_LAYER20_PRUNE", "0") == "1"
-            and self.parallel_config.pipeline_parallel_size == 1
+        _pl_raw = _hdlab_l20_os.environ.get("HDLAB_PREFILL_PRUNE_LAYER", "").strip()
+        _pl_req = (
+            int(_pl_raw)
+            if _pl_raw
+            else (20 if _hdlab_l20_os.environ.get("HDLAB_PREFILL_LAYER20_PRUNE", "0") == "1" else 0)
         )
+        _has_pc = bool(getattr(self.cache_config, "enable_prefix_caching", False))
+        _has_kv_off = getattr(self.vllm_config, "kv_transfer_config", None) is not None
+        _allow_pc = _hdlab_l20_os.environ.get("HDLAB_PREFILL_PRUNE_ALLOW_PREFIX_CACHE", "0") == "1"
+        if _pl_req > 0 and (_has_pc or _has_kv_off) and not _allow_pc:
+            logger.warning(
+                "HDLAB_PREFILL_PRUNE_LAYER=%d disabled automatically because prefix caching "
+                "(%s) or KV offloading (%s) is active; disable both or set "
+                "HDLAB_PREFILL_PRUNE_ALLOW_PREFIX_CACHE=1 for isolated unique-prompt benchmarks.",
+                _pl_req, _has_pc, _has_kv_off,
+            )
+            self._hdlab_l20_prune_enabled = False
+        else:
+            self._hdlab_l20_prune_enabled = (
+                _pl_req > 0 and self.parallel_config.pipeline_parallel_size == 1
+            )
         self._hdlab_l20_skipped_end: dict[int, int] = {}
         self._hdlab_l20_step_all_interm: bool = False
 """

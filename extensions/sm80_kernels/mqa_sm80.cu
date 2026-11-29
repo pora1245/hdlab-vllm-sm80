@@ -1133,6 +1133,19 @@ __global__ __launch_bounds__(128,4) void mqa_tc_key_stationary(const uint8_t* q,
     __shared__ __align__(16) uint8_t sq[8192];
     __shared__ float sw[32];
     int t=threadIdx.x,l=t&31,warp=t/32,g=l/4,c=(l&3)*2;
+    if constexpr (!CLEAN) {
+        int m0 = blockIdx.x * 32;
+        int m1 = min(M, m0 + 32);
+        int k_lo = int(blockIdx.y) * 128;
+        int k_hi = k_lo + 128;
+        bool any_hit = false;
+        if (m0 + t < m1) {
+            int lo = max(0, min(N, ks[m0 + t]));
+            int hi = max(lo, min(N, ke[m0 + t]));
+            if (k_lo < hi && k_hi > lo) any_hit = true;
+        }
+        if (!__syncthreads_or(any_hit)) return;
+    }
     int nb=blockIdx.y*128+warp*32;
     unsigned br[8][4][2];
     #pragma unroll

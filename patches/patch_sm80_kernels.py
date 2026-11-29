@@ -61,6 +61,13 @@ if "HDLAB_SM80_MXFP8_CUBLAS" not in src:
                     ctypes.c_void_p,
                 ]
                 lib.sm80_marlin_mxfp8_unrepack_dequant_bf16.restype = ctypes.c_int
+                if hasattr(lib, "sm80_bf16_gemm_lt_nt"):
+                    lib.sm80_bf16_gemm_lt_nt.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_void_p,
+                    ]
+                    lib.sm80_bf16_gemm_lt_nt.restype = ctypes.c_int
                 cls._hdlab_lib = lib
         return cls._hdlab_lib
 
@@ -92,28 +99,40 @@ if "HDLAB_SM80_MXFP8_CUBLAS" not in src:
                     if (pn & 63) == 0 and (pk & 31) == 0 and (k & 31) == 0:
                         dev_idx = x.device.index
                         need = n * k
+                        # Ensure scratch holds >= 3x max attention linear weight (12.6M * 3 = 37.8M)
+                        # so TBO microbatch A -> B hits 100% on qkv_proj, wq_b, and o_proj (0 extra alloc after Engram L1).
                         buf = self._hdlab_scratch.get(dev_idx)
                         if buf is None or buf.numel() < need:
-                            buf = torch.empty(need, dtype=torch.bfloat16, device=x.device)
+                            alloc_elems = max(need, 38_000_000) if need <= 38_000_000 else need
+                            buf = torch.empty(alloc_elems, dtype=torch.bfloat16, device=x.device)
                             self._hdlab_scratch[dev_idx] = buf
-                            self._hdlab_scratch_slots[dev_idx] = [None, None]
-                            self._hdlab_scratch_lru[dev_idx] = 0
-                        slots = self._hdlab_scratch_slots.setdefault(dev_idx, [None, None])
+                            self._hdlab_scratch_slots[dev_idx] = [None, None, None]
+                            self._hdlab_scratch_lru[dev_idx] = [0, 1, 2]
+                        slots = self._hdlab_scratch_slots.setdefault(dev_idx, [None, None, None])
+                        lru = self._hdlab_scratch_lru.setdefault(dev_idx, [0, 1, 2])
                         _wkey = (layer.weight.data_ptr(), n, k)
+                        third = (buf.numel() // 3) & ~7
                         half = (buf.numel() >> 1) & ~7
                         w_bf16 = None
                         rc = 0
-                        if need <= half:
-                            # Check 2-slot cache inside existing buf (0 extra VRAM)
+                        if need <= third:
+                            # 3-slot LRU cache inside buf: keeps qkv_proj + wq_b + o_proj simultaneously across A -> B
+                            hit_idx = -1
                             if slots[0] == _wkey:
-                                w_bf16 = buf[:need].view(n, k)
-                                self._hdlab_scratch_lru[dev_idx] = 1
+                                hit_idx = 0
                             elif slots[1] == _wkey:
-                                w_bf16 = buf[half : half + need].view(n, k)
-                                self._hdlab_scratch_lru[dev_idx] = 0
+                                hit_idx = 1
+                            elif slots[2] == _wkey:
+                                hit_idx = 2
+                            if hit_idx >= 0:
+                                base = hit_idx * third
+                                w_bf16 = buf[base : base + need].view(n, k)
+                                if lru[-1] != hit_idx:
+                                    lru.remove(hit_idx)
+                                    lru.append(hit_idx)
                             else:
-                                victim = self._hdlab_scratch_lru.get(dev_idx, 0)
-                                base = 0 if victim == 0 else half
+                                victim = lru.pop(0)
+                                base = victim * third
                                 w_bf16 = buf[base : base + need].view(n, k)
                                 stream = torch.cuda.current_stream(x.device).cuda_stream
                                 rc = lib.sm80_marlin_mxfp8_unrepack_dequant_bf16(
@@ -124,9 +143,37 @@ if "HDLAB_SM80_MXFP8_CUBLAS" not in src:
                                 )
                                 if rc == 0:
                                     slots[victim] = _wkey
-                                    self._hdlab_scratch_lru[dev_idx] = 1 - victim
+                                    lru.append(victim)
                                 else:
                                     slots[victim] = None
+                                    lru.insert(0, victim)
+                        elif need <= half:
+                            # 2-slot fallback for mid-size weights
+                            if slots[0] == _wkey and slots[2] == "__HALF__":
+                                w_bf16 = buf[:need].view(n, k)
+                            elif slots[1] == _wkey and slots[2] == "__HALF__":
+                                w_bf16 = buf[half : half + need].view(n, k)
+                            else:
+                                victim = 0 if slots[2] != "__HALF__" else (0 if lru[0] == 0 else 1)
+                                base = 0 if victim == 0 else half
+                                w_bf16 = buf[base : base + need].view(n, k)
+                                stream = torch.cuda.current_stream(x.device).cuda_stream
+                                rc = lib.sm80_marlin_mxfp8_unrepack_dequant_bf16(
+                                    layer.weight.data_ptr(),
+                                    layer.weight_scale.data_ptr(),
+                                    w_bf16.data_ptr(),
+                                    pn, pk, n, k, stream,
+                                )
+                                if rc == 0:
+                                    if slots[2] != "__HALF__":
+                                        slots[0] = None
+                                        slots[1] = None
+                                    slots[victim] = _wkey
+                                    slots[2] = "__HALF__"
+                                    lru[:] = [1 - victim, victim, 2]
+                                else:
+                                    slots[:] = [None, None, None]
+                                    lru[:] = [0, 1, 2]
                         else:
                             w_bf16 = buf[:need].view(n, k)
                             if slots[0] == _wkey and slots[1] == "__FULL__":
@@ -140,14 +187,31 @@ if "HDLAB_SM80_MXFP8_CUBLAS" not in src:
                                     pn, pk, n, k, stream,
                                 )
                                 if rc == 0:
-                                    slots[0] = _wkey
-                                    slots[1] = "__FULL__"
+                                    slots[:] = [_wkey, "__FULL__", None]
+                                    lru[:] = [0, 1, 2]
                                 else:
-                                    slots[0] = None
-                                    slots[1] = None
+                                    slots[:] = [None, None, None]
+                                    lru[:] = [0, 1, 2]
                         if rc == 0:
                             out_shape = x.shape[:-1] + (n,)
-                            return torch.mm(x.reshape(m, k), w_bf16.t()).reshape(out_shape)
+                            x_2d = x.reshape(m, k)
+                            if (
+                                os.environ.get("HDLAB_MXFP8_CUBLASLT", "1") != "0"
+                                and hasattr(lib, "sm80_bf16_gemm_lt_nt")
+                                and (n & 7) == 0
+                                and (k & 7) == 0
+                            ):
+                                if not x_2d.is_contiguous():
+                                    x_2d = x_2d.contiguous()
+                                if (x_2d.data_ptr() & 15) == 0 and (w_bf16.data_ptr() & 15) == 0:
+                                    out_2d = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+                                    stream = torch.cuda.current_stream(x.device).cuda_stream
+                                    if lib.sm80_bf16_gemm_lt_nt(
+                                        x_2d.data_ptr(), w_bf16.data_ptr(), out_2d.data_ptr(),
+                                        m, n, k, stream,
+                                    ) == 0:
+                                        return out_2d.reshape(out_shape)
+                            return torch.mm(x_2d, w_bf16.t()).reshape(out_shape)
 
         from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
             apply_mxfp8_marlin_linear,
@@ -255,10 +319,62 @@ def _decode_cu_count() -> int:
                     _ct.c_float, _ct.c_int, _ct.c_void_p,
                 ]
                 _mlib.hdlab_sparse_mla_prefill_h16_d512.restype = _ct.c_int
+                if hasattr(_mlib, "hdlab_sparse_mla_prefill_h16_d512_inv_rope"):
+                    _mlib.hdlab_sparse_mla_prefill_h16_d512_inv_rope.argtypes = [
+                        _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
+                        _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
+                        _ct.c_void_p, _ct.c_void_p,
+                        _ct.c_int64, _ct.c_int64, _ct.c_int64,
+                        _ct.c_int64, _ct.c_int64, _ct.c_int64,
+                        _ct.c_int, _ct.c_int, _ct.c_int,
+                        _ct.c_int, _ct.c_int,
+                        _ct.c_float, _ct.c_int, _ct.c_void_p,
+                    ]
+                    _mlib.hdlab_sparse_mla_prefill_h16_d512_inv_rope.restype = _ct.c_int
             else:
                 _mlib = False
             _rocm_sparse_attn_prefill_ragged_triton._hdlab_mla_lib = _mlib
         if _mlib:
+            if (
+                _hdlab_mla_os.environ.get("HDLAB_MLA_FUSE_INV_ROPE", "1") != "0"
+                and inv_rope_positions is not None
+                and inv_rope_cos_sin is not None
+                and hasattr(_mlib, "hdlab_sparse_mla_prefill_h16_d512_inv_rope")
+                and rope_head_dim == 64
+                and inv_rope_cos_sin.dtype == torch.float32
+                and inv_rope_cos_sin.stride(-1) == 1
+                and inv_rope_positions.dtype in (torch.int64, torch.int32)
+                and inv_rope_positions.is_contiguous()
+                and inv_rope_positions.numel() >= num_queries
+            ):
+                _rc = _mlib.hdlab_sparse_mla_prefill_h16_d512_inv_rope(
+                    q.data_ptr(),
+                    kv.data_ptr(),
+                    indices.data_ptr(),
+                    indptr.data_ptr(),
+                    attn_sink.data_ptr() if has_attn_sink else 0,
+                    inv_rope_positions.data_ptr(),
+                    inv_rope_cos_sin.data_ptr(),
+                    out.data_ptr(),
+                    int(q.stride(0)),
+                    int(q.stride(1)),
+                    int(kv.stride(0)),
+                    int(out.stride(0)),
+                    int(out.stride(1)),
+                    int(inv_rope_cos_sin.stride(0)),
+                    int(num_queries),
+                    int(num_heads),
+                    int(kv.shape[0]),
+                    int(rope_head_dim),
+                    1 if inv_rope_positions.dtype == torch.int32 else 0,
+                    float(scale),
+                    1 if has_attn_sink else 0,
+                    torch.cuda.current_stream(q.device).cuda_stream,
+                )
+                if _rc == 0:
+                    if inv_rope_done is not None:
+                        inv_rope_done[0] = True
+                    return out
             _rc = _mlib.hdlab_sparse_mla_prefill_h16_d512(
                 q.data_ptr(),
                 kv.data_ptr(),
@@ -281,12 +397,132 @@ def _decode_cu_count() -> int:
             if _rc == 0:
                 return out"""
         if s2b.count(old2b) == 1:
-            sparse_ops_p.write_text(s2b.replace(old2b, new2b, 1))
-            print("Patched v1/attention/ops/rocm_aiter_mla_sparse.py for HDLAB SM80 CUDA Sparse MLA prefill")
+            s2b = s2b.replace(old2b, new2b, 1)
+            # Also extend rocm_sparse_attn_prefill, _rocm_sparse_attn_prefill_ragged_triton,
+            # and rocm_inv_rope_einsum signatures to thread optional fused inverse GPT-J RoPE.
+            _sig_rag_old = """    rope_head_dim: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:"""
+            _sig_rag_new = """    rope_head_dim: int,
+    out: torch.Tensor | None = None,
+    inv_rope_positions: torch.Tensor | None = None,
+    inv_rope_cos_sin: torch.Tensor | None = None,
+    inv_rope_done: list | None = None,
+) -> torch.Tensor:"""
+            assert s2b.count(_sig_rag_old) == 1, "ragged_triton sig anchor not found"
+            s2b = s2b.replace(_sig_rag_old, _sig_rag_new, 1)
+
+            _sig_pub_old = """    ragged_indices: torch.Tensor | None = None,
+    ragged_indptr: torch.Tensor | None = None,
+) -> None:"""
+            _sig_pub_new = """    ragged_indices: torch.Tensor | None = None,
+    ragged_indptr: torch.Tensor | None = None,
+    inv_rope_positions: torch.Tensor | None = None,
+    inv_rope_cos_sin: torch.Tensor | None = None,
+    inv_rope_done: list | None = None,
+) -> None:"""
+            assert s2b.count(_sig_pub_old) == 1, "rocm_sparse_attn_prefill sig anchor not found"
+            s2b = s2b.replace(_sig_pub_old, _sig_pub_new, 1)
+
+            _call_rag_old = """            nope_head_dim=nope_head_dim,
+            rope_head_dim=rope_head_dim,
+            out=direct_out,
+        )"""
+            _call_rag_new = """            nope_head_dim=nope_head_dim,
+            rope_head_dim=rope_head_dim,
+            out=direct_out,
+            inv_rope_positions=inv_rope_positions if direct_out is not None else None,
+            inv_rope_cos_sin=inv_rope_cos_sin if direct_out is not None else None,
+            inv_rope_done=inv_rope_done if direct_out is not None else None,
+        )"""
+            assert s2b.count(_call_rag_old) == 1, "rocm_sparse_attn_prefill ragged call anchor not found"
+            s2b = s2b.replace(_call_rag_old, _call_rag_new, 1)
+
+            _eins_old = """def rocm_inv_rope_einsum(
+    rotary_emb: torch.nn.Module,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    rope_head_dim: int,
+    n_local_groups: int,
+    o_lora_rank: int,
+    wo_a: torch.nn.Module,
+) -> torch.Tensor:
+    \"\"\"Inverse-RoPE + WO_A bmm path used on ROCm.
+
+    Fuses the inverse GPT-J RoPE into one Triton kernel and caches the bf16
+    wo_a weight so the per-step dequant disappears.
+    \"\"\"
+    o_ref = _fused_inverse_rope_gptj(
+        o, positions, rotary_emb.cos_sin_cache, rope_head_dim
+    )
+    o_ref = o_ref.view(o.shape[0], n_local_groups, -1)"""
+            _eins_new = """def rocm_inv_rope_einsum(
+    rotary_emb: torch.nn.Module,
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    rope_head_dim: int,
+    n_local_groups: int,
+    o_lora_rank: int,
+    wo_a: torch.nn.Module,
+    skip_inv_rope: bool = False,
+) -> torch.Tensor:
+    \"\"\"Inverse-RoPE + WO_A bmm path used on ROCm.
+
+    Fuses the inverse GPT-J RoPE into one Triton kernel and caches the bf16
+    wo_a weight so the per-step dequant disappears.
+    \"\"\"
+    if skip_inv_rope:
+        o_ref = o.reshape(o.shape[0], n_local_groups, -1)
+    else:
+        o_ref = _fused_inverse_rope_gptj(
+            o, positions, rotary_emb.cos_sin_cache, rope_head_dim
+        )
+        o_ref = o_ref.view(o.shape[0], n_local_groups, -1)"""
+            assert s2b.count(_eins_old) == 1, "rocm_inv_rope_einsum anchor not found"
+            s2b = s2b.replace(_eins_old, _eins_new, 1)
+
+            sparse_ops_p.write_text(s2b)
+            print("Patched v1/attention/ops/rocm_aiter_mla_sparse.py for HDLAB SM80 CUDA Sparse MLA prefill (+ fused inv-RoPE)")
         else:
             print("v1/attention/ops/rocm_aiter_mla_sparse.py MLA anchor not found; skipped")
     else:
         print("v1/attention/ops/rocm_aiter_mla_sparse.py MLA already patched")
+
+    _rocm_ir_p = VLLM / "models/deepseek_v4_1/amd/rocm.py"
+    if _rocm_ir_p.exists():
+        _sr = _rocm_ir_p.read_text()
+        if "_hdlab_skip_inv_rope" not in _sr:
+            _old_op = """        z = rocm_inv_rope_einsum(
+            self.rotary_emb,
+            o,
+            positions,
+            self.rope_head_dim,
+            self.n_local_groups,
+            self.o_lora_rank,
+            self.wo_a,
+        )"""
+            _new_op = """        z = rocm_inv_rope_einsum(
+            self.rotary_emb,
+            o,
+            positions,
+            self.rope_head_dim,
+            self.n_local_groups,
+            self.o_lora_rank,
+            self.wo_a,
+            skip_inv_rope=bool(getattr(self, "_hdlab_skip_inv_rope", False)),
+        )"""
+            assert _sr.count(_old_op) == 1, "rocm.py _o_proj rocm_inv_rope_einsum anchor not found"
+            _rocm_ir_p.write_text(_sr.replace(_old_op, _new_op, 1))
+            print("Patched amd/rocm.py _o_proj for fused inv-RoPE skip")
+    _amp_ir_p = VLLM / "models/deepseek_v4_1/ampere/ampere_sparse.py"
+    if _amp_ir_p.exists():
+        _sa = _amp_ir_p.read_text()
+        if "_hdlab_skip_inv_rope" not in _sa:
+            _old_amp_ir = "                o_ref = _fused_inverse_rope_gptj(o, positions, self.rotary_emb.cos_sin_cache, self.rope_head_dim)"
+            _new_amp_ir = "                o_ref = o if getattr(self, \"_hdlab_skip_inv_rope\", False) else _fused_inverse_rope_gptj(o, positions, self.rotary_emb.cos_sin_cache, self.rope_head_dim)"
+            if _sa.count(_old_amp_ir) == 1:
+                _amp_ir_p.write_text(_sa.replace(_old_amp_ir, _new_amp_ir, 1))
+                print("Patched ampere_sparse.py _o_proj for fused inv-RoPE skip")
 
 engram_p = VLLM / "models/deepseek_v4_1/common/engram.py"
 if engram_p.exists():
@@ -732,15 +968,20 @@ if idx_p.exists():
         old7 = """                    _tot = q_slice_cast.shape[0]
                     _step = _DSV4_LOGITS_ROW_CHUNK if _DSV4_LOGITS_ROW_CHUNK > 0 else _tot"""
         new7 = """                    _tot = q_slice_cast.shape[0]
-                    # HDLAB_INDEXER_DYNAMIC_ROW_CHUNK: cap transient logits <=32 MiB
-                    # (up to 256 rows at <=32K; falls back to 64 rows at 131K) to keep
-                    # zero allocator fragmentation on tight 80 GiB hosts.
+                    # HDLAB_INDEXER_DYNAMIC_ROW_CHUNK: scale transient logits up to
+                    # VLLM_SPARSE_INDEXER_MAX_LOGITS_MB (default 128 MiB, cap 256 MiB ->
+                    # 1024-1536 rows at 32K, auto-falls back to <=512 rows at 131K) to
+                    # eliminate tiny MQA+TopK kernel waves while keeping bounded VRAM.
                     if _DSV4_LOGITS_ROW_CHUNK > 0:
-                        _cap_mb = int(_os.environ.get("HDLAB_INDEXER_LOGITS_CAP_MB", "32"))
-                        _cap_bytes = max(16, min(64, _cap_mb)) << 20
+                        _env_cap = _os.environ.get("HDLAB_INDEXER_LOGITS_CAP_MB")
+                        if _env_cap is None:
+                            _cap_mb = int(envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB)
+                        else:
+                            _cap_mb = int(_env_cap)
+                        _cap_bytes = max(16, min(256, _cap_mb)) << 20
                         _n_k = max(int(k_quant_cast.shape[0]), 1)
                         _dyn = (_cap_bytes // (_n_k * 4)) & ~63
-                        _step = min(_tot, max(_DSV4_LOGITS_ROW_CHUNK, min(256, _dyn)))
+                        _step = min(_tot, max(_DSV4_LOGITS_ROW_CHUNK, min(1536, _dyn)))
                     else:
                         _step = _tot"""
         if s7.count(old7) == 1:
@@ -1213,7 +1454,9 @@ if cu_p.exists():
         and k_cache.is_cuda
         and k_cache.dtype == torch.uint8
         and k_cache.ndim >= 2
-        and k_cache.shape[-1] == 576
+        and k_cache.stride(-1) == 1
+        and k_cache.stride(0) >= int(block_size) * 584
+        and (k_cache.ndim == 2 or (k_cache.shape[-1] == 584 and k_cache.stride(-2) == 584))
         and seq_lens.is_cuda
         and seq_lens.dtype == torch.int32
         and block_table.is_cuda
@@ -1355,7 +1598,18 @@ if mmoe_p.exists():
                     _mlib = False
                 fused_marlin_moe._hdlab_mxfp4_lib = _mlib
             if _mlib:
-                _bm_h = 128
+                # Astra SM80 high-occupancy prefill dispatch (measured on 108-SM EP4 Zipf/hot-expert):
+                # BM32 wins for M <= 512; BM64 beats BM32 by 6-16% for 512 < M <= 3072 (M=1536/2048);
+                # BM128 for M > 3072. Override via HDLAB_MXFP4_PREFILL_BM=32|64|128.
+                _bm_env = _hdlab_mm_os.environ.get("HDLAB_MXFP4_PREFILL_BM", "").strip()
+                if _bm_env in ("32", "64", "128"):
+                    _bm_h = int(_bm_env)
+                elif _orig_M <= 512:
+                    _bm_h = 32
+                elif _orig_M <= 3072:
+                    _bm_h = 64
+                else:
+                    _bm_h = 128
                 _s_ids, _e_ids, _npad = moe_align_block_size(
                     topk_ids, _bm_h, global_num_experts, expert_map, ignore_invalid_experts=True
                 )
@@ -1493,10 +1747,9 @@ mxfp8_p = VLLM / "model_executor/kernels/linear/mxfp8/marlin.py"
 if mxfp8_p.exists():
     s = mxfp8_p.read_text()
     if "HDLAB_MXFP8_DECODE_CUDA" not in s:
-        old_lib = """                lib.sm80_marlin_mxfp8_unrepack_dequant_bf16.restype = ctypes.c_int
-                cls._hdlab_lib = lib"""
-        new_lib = """                lib.sm80_marlin_mxfp8_unrepack_dequant_bf16.restype = ctypes.c_int
-                if hasattr(lib, "sm80_mxfp8_decode_gemm") and hasattr(lib, "sm80_mxfp8_decode_workspace_bytes"):
+        old_lib = """                cls._hdlab_lib = lib
+        return cls._hdlab_lib"""
+        new_lib = """                if hasattr(lib, "sm80_mxfp8_decode_gemm") and hasattr(lib, "sm80_mxfp8_decode_workspace_bytes"):
                     lib.sm80_mxfp8_decode_workspace_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
                     lib.sm80_mxfp8_decode_workspace_bytes.restype = ctypes.c_size_t
                     lib.sm80_mxfp8_decode_gemm.argtypes = [
@@ -1506,7 +1759,8 @@ if mxfp8_p.exists():
                         ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
                     ]
                     lib.sm80_mxfp8_decode_gemm.restype = ctypes.c_int
-                cls._hdlab_lib = lib"""
+                cls._hdlab_lib = lib
+        return cls._hdlab_lib"""
         assert s.count(old_lib) == 1, "mxfp8/marlin.py lib anchor not found"
         s = s.replace(old_lib, new_lib, 1)
 
