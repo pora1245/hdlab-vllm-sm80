@@ -49,7 +49,7 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
 - **Run DeepSeek-V4.1-Flash with 32–128 GiB of host RAM instead of 256+ GiB**: stream Engram embedding tables from NVMe with optional RAM caching (`hybrid` cuts container RAM from ~204 GiB to ~128–131 GiB including 16 GiB CPU KV cache; pure `nvme` runs in **~20.5 GiB** container RAM post page-cache eviction while still achieving **`1,325.3 tok/s`** at `c=32` and **`8,111.4 tok/s`** on 32K prefill). Cross-chunk L14 NVMe prefetch, non-power-of-2 CLOCK `RowCache` (`1.85x` capacity), lock-free async I/O error checks, and `io_uring` `IORING_OP_READ_FIXED` + `IOSQE_FIXED_FILE` + CQ batching keep cold 32K natural-text prefill at **`7,315.7 tok/s`** in `hybrid`.
 - **Accelerate 4-GPU TP4 inference on non-NVLink PCIe servers**: replace BF16 NCCL AllReduce across decode and prefill (`24..3072` rows) with vectorized block-64 INT8 Copy-Engine DMA collectives — 1-round one-shot CE-DMA for small decode batches (`M <= 64`, `46.5–84.2 µs`/AR), 2-round single-shot for `M=65..3072`, fused `q8_begin` + `q8_sync` barriers, fused `q8_unpack + signal(q8_done) + mHC post-collapse + RMSNorm`, and fused MoE `q8_moe_sum_pack` (`HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `bit_diff=0` across all 4 ranks). Supports `ce-int8`, dual-PEX `ce-int8-hier`, or `auto` topology detection via `nvidia-smi topo -m`.
 - **Offload evicted KV caches to host CPU RAM (shared memory)**: `patches/patch_offload_dsv41.py` unlocks vLLM's native `OffloadingConnector` on DeepSeek-V4.1 (`UniformTypeKVCacheSpecs(CircularBufferSpec)` + 4x deduplicated replicated MLA shared memory mmap at `21–25 GB/s`), reloading a 32K VRAM-evicted prompt in **`0.179 s`** (`25.6x` faster vs `4.583 s` cold prefill) and a 66K prompt in **`0.365 s`** (`42.3x` faster).
-- **Accelerate SM80 decode and prefill** with 8 Apache-2.0 CUDA kernel modules, TP-local greedy argmax, Causal Edge-4 Compute↔CE-DMA prefill overlap, and DSpark adaptive verification. v8 reaches **`1,598.4 tok/s`** at `c=32` (non-Korean average) and **`15,985.9 tok/s`** on synthetic 32K prefill with exact CED.
+- **Accelerate SM80 decode and prefill** with 8 Apache-2.0 CUDA kernel modules, TP-local greedy argmax, Causal Edge-4 Compute↔CE-DMA prefill overlap, and DSpark adaptive verification. v8 reaches **`1,627.8 tok/s`** at `c=32` (non-Korean average) and **`16,264.5 tok/s`** on synthetic 32K prefill with exact CED.
 - **Use only the pieces you need**: each extension has its own `Makefile` and idempotent patch script; compiled module flags are recorded to `hdlab-capabilities.env` and automatically respected by `scripts/run-hdlab.sh`.
 - **Keep interactive chat fast during heavy batch loads** *(separate branch)*: see [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive).
 
@@ -190,20 +190,20 @@ Measured on `hdlab:v8` with four NVIDIA CMP 170HX GPUs (SM80, PCIe Gen4 x16, `NO
 
 | Decode concurrency | Non-Korean avg | Coding | Math/JSON | EN Prose | KR Mixed |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `c=32` | **1,598.4** | 1,750.5 | 1,638.0 | 1,406.8 | 1,448.0 |
-| `c=16` | **1,120.4** | 1,227.0 | 1,182.0 | 952.3 | 971.0 |
-| `c=8` | **722.8** | 790.1 | 775.8 | 602.4 | 630.2 |
-| `c=1` | **237.2** | 233.7 | 306.8 | 171.2 | 163.8 |
+| `c=32` | **1,627.8** | 1,757.5 | 1,723.7 | 1,402.2 | 1,467.4 |
+| `c=16` | **1,134.0** | 1,241.9 | 1,204.6 | 955.5 | 1,012.2 |
+| `c=8` | **739.6** | 809.3 | 793.4 | 616.1 | 650.7 |
+| `c=1` | **271.2** | 261.2 | 350.3 | 201.9 | 179.3 |
 
-Decode rates are in tok/s. The non-Korean average covers Coding, Math/JSON, and EN Prose. At `c=32`, v8 gains **106–120 tok/s** over v7 (`1,478–1,492 tok/s`). At `c=1`, steady decode took `15.3 ms/step`, and the fixed-prompt run reached `250.8 tok/s`. Variation in speculative `accept_len` drove the throughput variance.
+Decode rates are in tok/s. The non-Korean average covers Coding, Math/JSON, and EN Prose. At `c=32`, v8 gains **136–150 tok/s** over v7 (`1,478–1,492 tok/s`). At `c=1` with 5-token adaptive verification (`K=5`), the lossless `M=6` CUDA Graph capture bucket yields **13.16 ms/step** in steady decode, with **+10.3%** decode throughput and **−1.71 ms/step** relative to padding to `M=8`.
 
 | Exact CED prefill | Throughput |
 | :--- | ---: |
-| `SYN_8K` | 13,421.1 tok/s |
-| `SYN_32K` | 15,985.9 tok/s |
-| `NAT_32K` | 14,653.8 tok/s |
+| `SYN_8K` | 13,215.4 tok/s |
+| `SYN_32K` | 16,264.5 tok/s |
+| `NAT_32K` | 14,660.8 tok/s |
 
-GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed at `14,394.0 tok/s`, and all `8/8` 32K quality checks passed. Exact CED recorded `0%` cache pollution (`ALL_PASS=True`). CPU KV offload verification returned `exact=True` and `exact_match=True`. The run recorded `Xid=0` and `OOM=0`.
+GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed at `13,054.9 tok/s`, and all `8/8` 32K quality checks passed. Exact CED recorded `0%` cache pollution (`ALL_PASS=True`). CPU KV offload verification returned `exact=True` and `exact_match=True`. The run recorded `Xid=0` and `OOM=0`.
 
 ### Historical end-to-end serving (v1–v7)
 

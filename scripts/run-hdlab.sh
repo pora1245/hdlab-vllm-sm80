@@ -55,7 +55,7 @@ KV_OFFLOADING_BACKEND=${HDLAB_KV_OFFLOADING_BACKEND:-native}
 
 # Asymmetric-SM EPLB weighting (auto | on | off)
 #   auto: enable HDLAB_SM_WEIGHTED_EPLB=1 without forcing --enable-eplb (safe for models without SupportsEplb)
-#   on:   enable HDLAB_SM_WEIGHTED_EPLB=1 AND pass --enable-eplb with torch_gloo communicator (PCIe-safe)
+#   on:   enable HDLAB_SM_WEIGHTED_EPLB=1 and pass --enable-eplb with synchronous torch_gloo (PCIe-safe)
 #   off:  disable SM-weighted EPLB
 SM_EPLB=${HDLAB_SM_EPLB:-auto}
 
@@ -319,7 +319,7 @@ ARGS=(
   --max-num-batched-tokens="$MAX_NUM_BATCHED_TOKENS"
   --kv-cache-dtype=auto
   --kv-cache-memory-bytes="$KV_CACHE_MEMORY"
-  --compilation-config='{"max_cudagraph_capture_size":192}'
+  --compilation-config='{"max_cudagraph_capture_size":192,"cudagraph_capture_sizes":[1,2,4,6,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192]}'
   --enable-prefix-caching
   --enable-prompt-tokens-details
   --engram-config='{"cpu_offload":true}'
@@ -339,7 +339,7 @@ fi
 
 # Explicit SM-weighted EPLB flag (only pass --enable-eplb when user opts in on a SupportsEplb model)
 if [[ $SM_EPLB == on ]]; then
-  ARGS+=(--enable-eplb '--eplb-config={"num_redundant_experts":0,"window_size":500,"step_interval":1000,"use_async":true,"communicator":"torch_gloo"}')
+  ARGS+=(--enable-eplb '--eplb-config={"num_redundant_experts":0,"window_size":500,"step_interval":1000,"use_async":false,"communicator":"torch_gloo"}')
 fi
 
 # Module 5 (optional): Interactive Priority-Exclusive Lane (feat/priority-exclusive branch)
