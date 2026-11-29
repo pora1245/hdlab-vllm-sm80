@@ -2,7 +2,7 @@
 
 Independent Apache-2.0 vLLM extensions and SM80+ CUDA kernels for running DeepSeek-V4.1-Flash on PCIe multi-GPU servers and hosts with limited system RAM.
 
-For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-Flash (including checkpoint setup, RAM/PCIe presets, and single-endpoint priority routing), see [pora1245/hdlab-dsv41f-recipe](https://github.com/pora1245/hdlab-dsv41f-recipe). For prioritized v8+ optimization targets from Nsight Systems profiling, see [docs/OPTIMIZATION_ROADMAP.md](docs/OPTIMIZATION_ROADMAP.md).
+For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-Flash (including checkpoint setup, RAM/PCIe presets, and single-endpoint priority routing), see [pora1245/hdlab-dsv41f-recipe](https://github.com/pora1245/hdlab-dsv41f-recipe).
 
 ## What You Can Do With This Repo
 
