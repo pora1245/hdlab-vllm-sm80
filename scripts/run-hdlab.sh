@@ -6,6 +6,7 @@
 #   Module 2 (PCIe AR):   HDLAB_PCIE_AR_IMPL=auto|off|ce-int8|ce-int8-hier
 #   Module 3 (CPU KV):    HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>
 #   Module 4 (Adaptive):  HDLAB_ADAPTIVE_VERIFICATION=true|false
+#   Module 5 (Prefill):   HDLAB_PREFILL_CED_MODE=exact|fast|off (default: exact)
 #
 # Examples:
 #   # Auto-detect PCIe/NVLink topology + hybrid Engram + adaptive verification:
@@ -245,7 +246,7 @@ ENVS=(
   -e VLLM_DSV41_DECODE_SPLITK="${VLLM_DSV41_DECODE_SPLITK:-1}"
   -e DSV41_PREFILL_CHUNK_REQS="${DSV41_PREFILL_CHUNK_REQS:-1}"
   -e DSV41_INDEXER_BUF_MULT="${DSV41_INDEXER_BUF_MULT:-6}"
-  -e HDLAB_PREFILL_PRUNE_LAYER="${HDLAB_PREFILL_PRUNE_LAYER:-0}"
+  -e HDLAB_PREFILL_CED_MODE="${HDLAB_PREFILL_CED_MODE:-exact}"
 )
 
 if [[ $HDLAB_CAP_SM80_KERNELS != 0 ]]; then

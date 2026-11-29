@@ -1,20 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in Configurable Bounded Prefill Pruning (HDLAB_PREFILL_PRUNE_LAYER=0|20..39)
-for DeepSeek-V4.1 shared-KV architectures (default 0 = disabled).
+"""Causal Encoder-Decoder (CED) Prefill Acceleration with Zero Cache Pollution
+for DeepSeek-V4.1 shared-KV architectures.
 
-In DeepSeek-V4.1-Flash, kv_source_layer_ids = [2, 8, 14, 20], engram_layer_ids = [1, 14],
-and layers [20..39] share layer 20's uncompressed main KV cache while each layer maintains
-a local sliding-window (window_size=128) KV cache.
+Controlled via ``HDLAB_PREFILL_CED_MODE``:
+  - ``exact`` (DEFAULT):
+      Runs layers [0..cut] (``write_kv_only()`` at cut=max(kv_source_layer_ids)=20)
+      on prefix tokens ``[0 .. split_pos)`` and runs ALL 40 layers on the trailing
+      exact SWA receptive-field tail ``[split_pos .. N)`` of length
+      ``>= (num_layers - cut) * (sliding_window - 1) + 1`` block-aligned (2,560 tokens
+      for DeepSeek-V4.1-Flash). Mathematically 0% difference vs full 40-layer prefill
+      on final prompt logits, DSpark lookahead, and all decoded tokens.
+  - ``fast`` (opt-in maximum speed):
+      Uses a 1x sliding-window full-40L tail (128 tokens, block-aligned) for maximum
+      prefill throughput while still preventing any unpopulated SWA reads.
+  - ``off`` (opt-in bypass):
+      Runs all 40 layers on every prefill token (upstream behavior).
 
-When HDLAB_PREFILL_PRUNE_LAYER=N (with N in 20..39, e.g. 30, 32, or 20; legacy alias
-HDLAB_PREFILL_LAYER20_PRUNE=1 -> N=20):
-  - Intermediate prefill chunks (remaining prompt tokens >= sliding_window) run layers
-    [0..N-1] normally; if layer N is a KV source (N == 20), layer N runs write_kv_only().
-    Layers [N..39], target sampling, and DSpark drafting are skipped.
-  - Subsequent chunks clamp SWA to query-local tokens only on layers [N..39].
-  - Because unpopulated SWA blocks on layers [N..39] must NOT be reused across requests,
-    pruning is automatically disabled when prefix caching or KV offloading is active
-    (unless HDLAB_PREFILL_PRUNE_ALLOW_PREFIX_CACHE=1 is explicitly set for isolated runs).
+Backwards compatibility:
+  When ``HDLAB_PREFILL_CED_MODE`` is unset, explicit ``HDLAB_PREFILL_PRUNE_LAYER=0``
+  selects ``off``, explicit ``HDLAB_PREFILL_PRUNE_LAYER=20..39`` selects ``fast``
+  at that cut layer, and ``HDLAB_PREFILL_LAYER20_PRUNE=1`` selects ``fast`` at layer 20.
+
+Zero Cache Pollution (GPU Prefix Caching + CPU RAM KV Offloading):
+  - The scheduler tracks block hashes whose trailing SWA window was computed through
+    all 40 layers (after exact SWA warmup in ``exact`` mode, or full 40L in ``fast`` mode).
+  - Multi-turn continuations hit at a verified full-SWA boundary -> 0 replay tokens.
+  - Mid-prefix branches landing in a CED-pruned region either keep the full hit when
+    remaining prompt tokens >= tail_tokens, or roll back via capped lookup to
+    ``split_pos`` (re-fetching real SWA blocks for layers 0..cut-1 on both GPU prefix
+    cache and OffloadingConnector) and clamp layers [cut..end) SWA to ``>= swa_valid_from``
+    per request so unpopulated SWA slots are never read.
 """
 from pathlib import Path
 
@@ -33,7 +48,7 @@ if "def write_kv_only(" not in s_attn:
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> None:
-        """HDLAB_PREFILL_LAYER20_PRUNE: write shared KV & indexer K cache only."""
+        """HDLAB_PREFILL_CED: write shared KV & indexer K cache only."""
         assert self.is_kv_source and self.compressor is not None
         kv_score = torch.mm(
             hidden_states,
@@ -53,25 +68,27 @@ else:
     print("attention.py already has write_kv_only()")
 
 # ---------------------------------------------------------------------------
-# 2. amd/rocm.py: add CLAMP_TO_QUERY support to _combine_topk_swa_indices
+# 2. amd/rocm.py: per-request SWA min-pos clamping in _combine_topk_swa_indices
 # ---------------------------------------------------------------------------
 rocm_p = VLLM / "models/deepseek_v4_1/amd/rocm.py"
 s_rocm = rocm_p.read_text()
-if "CLAMP_TO_QUERY" not in s_rocm:
+if "HAS_SWA_MIN_POS" not in s_rocm:
     old_k_sig = """    PADDED_TOP_K: tl.constexpr,
     COMBINED_TOPK: tl.constexpr,
 ):"""
     new_k_sig = """    PADDED_TOP_K: tl.constexpr,
     COMBINED_TOPK: tl.constexpr,
-    CLAMP_TO_QUERY: tl.constexpr = False,
+    swa_min_pos_ptr=None,
+    HAS_SWA_MIN_POS: tl.constexpr = False,
 ):"""
     assert s_rocm.count(old_k_sig) == 1, "rocm.py _combine_topk_swa_indices_kernel sig not found"
     s_rocm = s_rocm.replace(old_k_sig, new_k_sig, 1)
 
     old_swa_len = """        swa_len = tl.minimum(pos + 1, WINDOW_SIZE)
         swa_len = tl.maximum(swa_len, 0)"""
-    new_swa_len = """        if CLAMP_TO_QUERY:
-            swa_len = tl.minimum(token_idx_in_query + 1, WINDOW_SIZE)
+    new_swa_len = """        if HAS_SWA_MIN_POS:
+            swa_min = tl.load(swa_min_pos_ptr + batch_idx)
+            swa_len = tl.minimum(pos - swa_min + 1, WINDOW_SIZE)
         else:
             swa_len = tl.minimum(pos + 1, WINDOW_SIZE)
         swa_len = tl.maximum(swa_len, 0)"""
@@ -99,7 +116,7 @@ if "CLAMP_TO_QUERY" not in s_rocm:
     topk: int,
     M: int,
     N: int,
-    clamp_to_query: bool = False,
+    swa_min_pos: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:"""
     assert s_rocm.count(old_fn_sig) == 1, "rocm.py combine_topk_swa_indices sig not found"
     s_rocm = s_rocm.replace(old_fn_sig, new_fn_sig, 1)
@@ -109,7 +126,8 @@ if "CLAMP_TO_QUERY" not in s_rocm:
         num_warps=4,"""
     new_launch = """        PADDED_TOP_K=padded_top_k,
         COMBINED_TOPK=combined_topk,
-        CLAMP_TO_QUERY=clamp_to_query,
+        swa_min_pos_ptr=(swa_min_pos if swa_min_pos is not None else seq_lens),
+        HAS_SWA_MIN_POS=(swa_min_pos is not None),
         num_warps=4,"""
     assert s_rocm.count(old_launch) == 1, "rocm.py combine launch not found"
     s_rocm = s_rocm.replace(old_launch, new_launch, 1)
@@ -125,7 +143,12 @@ if "CLAMP_TO_QUERY" not in s_rocm:
                 N,
                 self.topk_indices_buffer.data_ptr(),
             )"""
-    new_rkey = """            _clamp_swa_q = bool(getattr(self, "_hdlab_clamp_swa_to_query", False))
+    new_rkey = """            _swa_min_all = getattr(self, "_hdlab_swa_min_pos", None)
+            _swa_min_chunk = (
+                _swa_min_all[num_decodes + chunk_start : num_decodes + chunk_end]
+                if _swa_min_all is not None
+                else None
+            )
             ragged_key = (
                 swa_only,
                 self.compress_ratio,
@@ -136,7 +159,7 @@ if "CLAMP_TO_QUERY" not in s_rocm:
                 M,
                 N,
                 self.topk_indices_buffer.data_ptr(),
-                _clamp_swa_q,
+                _swa_min_chunk.data_ptr() if _swa_min_chunk is not None else 0,
             )"""
     assert s_rocm.count(old_rkey) == 1, "rocm.py ragged_key not found"
     s_rocm = s_rocm.replace(old_rkey, new_rkey, 1)
@@ -148,32 +171,32 @@ if "CLAMP_TO_QUERY" not in s_rocm:
     new_call = """                    top_k,
                     M,
                     N,
-                    clamp_to_query=_clamp_swa_q,
+                    swa_min_pos=_swa_min_chunk,
                 )"""
     assert s_rocm.count(old_call) == 1, "rocm.py combine_topk_swa_indices call not found"
     s_rocm = s_rocm.replace(old_call, new_call, 1)
 
     rocm_p.write_text(s_rocm)
-    print("Patched amd/rocm.py with CLAMP_TO_QUERY support")
+    print("Patched amd/rocm.py with per-request HAS_SWA_MIN_POS clamping")
 else:
-    print("amd/rocm.py already has CLAMP_TO_QUERY")
+    print("amd/rocm.py already has HAS_SWA_MIN_POS")
 
 # ---------------------------------------------------------------------------
-# 3. nvidia/model.py: wire Layer-20 write_kv_only & clamp_swa in TBO + eager loops
+# 3. nvidia/model.py: wire CED write_kv_only & per-request swa_min_pos in TBO + eager
 # ---------------------------------------------------------------------------
 mdl_p = VLLM / "models/deepseek_v4_1/nvidia/model.py"
 s_mdl = mdl_p.read_text()
-if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
+if "HDLAB_PREFILL_CED" not in s_mdl:
     _has_tbo = "HDLAB_PREFILL_TBO_MODEL" in s_mdl
 
-    # 3a. Include clamp_to_query in _hdlab_run_layers_tbo() when TBO is installed
     if _has_tbo:
         old_tbo_loop = """    for idx in range(model.start_layer, model.end_layer):
         layer = model.layers[idx]
         last_layer = layer"""
-        new_tbo_loop = """    # HDLAB_PREFILL_LAYER20_PRUNE: cut at max(kv_source_layer_ids) on intermediate chunks
+        new_tbo_loop = """    # HDLAB_PREFILL_CED: cut at max(kv_source_layer_ids) on encoder-only prefix chunks
     _l20_mode = getattr(model, "_hdlab_layer20_mode", None)
     _l20_cut = getattr(model, "_hdlab_layer20_cut", -1)
+    _l20_swa_min = getattr(model, "_hdlab_swa_min_pos", None)
     for idx in range(model.start_layer, model.end_layer):
         layer = model.layers[idx]
         if _l20_mode == "write_kv_only" and idx == _l20_cut:
@@ -219,8 +242,10 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
             z = torch.zeros_like(x_20)
             z_aux = [torch.zeros_like(x_20) for _ in model.aux_hidden_state_layers]
             return None, z, None, None, None, None, z_aux, None
-        layer.attn._hdlab_clamp_swa_to_query = (
-            _l20_mode == "clamp_swa" and _l20_cut >= 0 and idx >= _l20_cut
+        layer.attn._hdlab_swa_min_pos = (
+            _l20_swa_min
+            if (_l20_mode == "clamp_swa" and _l20_cut >= 0 and idx >= _l20_cut)
+            else None
         )
         last_layer = layer"""
         assert s_mdl.count(old_tbo_loop) == 1, "nvidia/model.py TBO loop anchor not found"
@@ -229,39 +254,44 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
         old_tbo_ret = "    return last_layer, hidden_states, residual, post_mix, res_mix, pre_mix, aux_hidden_states, final_aux_recon"
         new_tbo_ret = """    if _l20_mode == "clamp_swa" and _l20_cut >= 0:
         for _ci in range(_l20_cut, model.end_layer):
-            model.layers[_ci].attn._hdlab_clamp_swa_to_query = False
+            model.layers[_ci].attn._hdlab_swa_min_pos = None
     return last_layer, hidden_states, residual, post_mix, res_mix, pre_mix, aux_hidden_states, final_aux_recon"""
         assert s_mdl.count(old_tbo_ret) == 1, "nvidia/model.py TBO return anchor not found"
         s_mdl = s_mdl.replace(old_tbo_ret, new_tbo_ret, 1)
 
-    # 3b. Set self._hdlab_layer20_cut in DeepseekV4Model.__init__
     old_init_anchor = """        self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps\n"""
     new_init_anchor = """        self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
-        # HDLAB_PREFILL_LAYER20_PRUNE: configurable cut layer via HDLAB_PREFILL_PRUNE_LAYER=0|20..39
+        # HDLAB_PREFILL_CED: resolve mode (exact [default] | fast | off) and cut layer
         import os as _hdlab_cut_os
         _kv_srcs = tuple(getattr(config, "kv_source_layer_ids", None) or ())
         _kv_src_max = max(_kv_srcs) if _kv_srcs else -1
+        _n_layers = int(getattr(config, "num_hidden_layers", 0))
+        _ced_raw = _hdlab_cut_os.environ.get("HDLAB_PREFILL_CED_MODE", "").strip().lower()
         _pl_raw = _hdlab_cut_os.environ.get("HDLAB_PREFILL_PRUNE_LAYER", "").strip()
-        if _pl_raw:
+        if _ced_raw in ("off", "0", "false", "none"):
+            _req_cut = 0
+        elif _ced_raw in ("exact", "fast"):
+            _req_cut = int(_pl_raw) if (_pl_raw and int(_pl_raw) > 0) else _kv_src_max
+        elif _pl_raw:
             _req_cut = int(_pl_raw)
         elif _hdlab_cut_os.environ.get("HDLAB_PREFILL_LAYER20_PRUNE", "0") == "1":
             _req_cut = _kv_src_max
         else:
-            _req_cut = 0
+            # Default: exact CED mode on shared-KV DeepSeek-V4.1 architectures
+            _req_cut = _kv_src_max
         if _req_cut > 0 and _kv_src_max >= 0:
             _eff_cut = max(_kv_src_max, _req_cut)
-            _n_layers = int(getattr(config, "num_hidden_layers", 0))
             self._hdlab_layer20_cut = _eff_cut if _eff_cut < _n_layers else -1
         else:
             self._hdlab_layer20_cut = -1
         self._hdlab_layer20_mode: str | None = None
+        self._hdlab_swa_min_pos = None
 """
     assert s_mdl.count(old_init_anchor) == 1, "nvidia/model.py __init__ anchor not found"
     s_mdl = s_mdl.replace(old_init_anchor, new_init_anchor, 1)
 
-    # 3c. Support non-TBO eager loop (both with TBO installed and ENABLE_PCIE_AR=0 builds)
     _eager_body = """            if _l20_mode_fwd == "write_kv_only" and idx == _l20_cut_fwd:
                 from vllm.distributed import get_tp_group as _hdlab_l20_tp
                 _l20_comm = getattr(_hdlab_l20_tp(), "device_communicator", None)
@@ -284,8 +314,10 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
                 if self.aux_hidden_state_layers:
                     return _z, [torch.zeros_like(_x20) for _ in self.aux_hidden_state_layers]
                 return _z
-            layer.attn._hdlab_clamp_swa_to_query = (
-                _l20_mode_fwd == "clamp_swa" and _l20_cut_fwd >= 0 and idx >= _l20_cut_fwd
+            layer.attn._hdlab_swa_min_pos = (
+                _l20_swa_min_fwd
+                if (_l20_mode_fwd == "clamp_swa" and _l20_cut_fwd >= 0 and idx >= _l20_cut_fwd)
+                else None
             )"""
     if _has_tbo:
         old_non_tbo = """        for idx, layer in (
@@ -299,6 +331,7 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
         new_non_tbo = (
             """        _l20_mode_fwd = getattr(self, "_hdlab_layer20_mode", None)
         _l20_cut_fwd = getattr(self, "_hdlab_layer20_cut", -1)
+        _l20_swa_min_fwd = getattr(self, "_hdlab_swa_min_pos", None)
         if _tbo_env is not None and layer is None and _l20_mode_fwd == "write_kv_only":
             if self.aux_hidden_state_layers:
                 return hidden_states, aux_hidden_states
@@ -324,6 +357,7 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
         new_raw_loop = (
             """        _l20_mode_fwd = getattr(self, "_hdlab_layer20_mode", None)
         _l20_cut_fwd = getattr(self, "_hdlab_layer20_cut", -1)
+        _l20_swa_min_fwd = getattr(self, "_hdlab_swa_min_pos", None)
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
@@ -338,133 +372,522 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mdl:
             # Reuse if the last layer was captured as an aux hidden state"""
     new_post_loop = """        if _l20_mode_fwd == "clamp_swa" and _l20_cut_fwd >= 0:
             for _ci in range(_l20_cut_fwd, self.end_layer):
-                self.layers[_ci].attn._hdlab_clamp_swa_to_query = False
+                self.layers[_ci].attn._hdlab_swa_min_pos = None
         if layer is not None:
             # Reuse if the last layer was captured as an aux hidden state"""
     assert s_mdl.count(old_post_loop) == 1, "nvidia/model.py post-loop anchor not found"
     s_mdl = s_mdl.replace(old_post_loop, new_post_loop, 1)
 
     mdl_p.write_text(s_mdl)
-    print("Patched nvidia/model.py for Layer-20 Bounded Prefill Pruning")
+    print("Patched nvidia/model.py for CED exact/fast prefill")
 else:
-    print("nvidia/model.py already patched for Layer-20 Bounded Prefill Pruning")
+    print("nvidia/model.py already patched for HDLAB_PREFILL_CED")
 
 # ---------------------------------------------------------------------------
-# 4. v1/worker/gpu/model_runner.py: classify intermediate chunks & skip sample/DSpark
+# 4. v1/core/sched/output.py: add CED fields to SchedulerOutput
+# ---------------------------------------------------------------------------
+out_p = VLLM / "v1/core/sched/output.py"
+s_out = out_p.read_text()
+if "hdlab_ced_write_kv_only" not in s_out:
+    old_so = """    # Dynamic speculative decoding: optimal K chosen by scheduler.
+    # Number of spec tokens to schedule for the next step.
+    num_spec_tokens_to_schedule: int = 0"""
+    new_so = """    # Dynamic speculative decoding: optimal K chosen by scheduler.
+    # Number of spec tokens to schedule for the next step.
+    num_spec_tokens_to_schedule: int = 0
+
+    # HDLAB_PREFILL_CED: scheduler-driven encoder-only prefix & per-request SWA clamp.
+    hdlab_ced_write_kv_only: bool = False
+    hdlab_ced_swa_min_pos: dict[str, int] | None = None"""
+    assert s_out.count(old_so) == 1, "sched/output.py SchedulerOutput anchor not found"
+    s_out = s_out.replace(old_so, new_so, 1)
+    out_p.write_text(s_out)
+    print("Patched v1/core/sched/output.py with HDLAB_PREFILL_CED fields")
+else:
+    print("v1/core/sched/output.py already has HDLAB_PREFILL_CED fields")
+
+# ---------------------------------------------------------------------------
+# 5. offloading/scheduler.py: support capped rollback lookup (_hdlab_max_hit_tokens)
+# ---------------------------------------------------------------------------
+off_p = VLLM / "distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py"
+s_off = off_p.read_text()
+if "_hdlab_max_hit_tokens" not in s_off:
+    old_cap_anchor = """            if self._mamba_align_size is not None:
+                # Constrain hit-window to the mamba block size.
+                max_hit_size_tokens = round_down(
+                    max_hit_size_tokens, self._mamba_align_size
+                )"""
+    new_cap_anchor = """            if self._mamba_align_size is not None:
+                # Constrain hit-window to the mamba block size.
+                max_hit_size_tokens = round_down(
+                    max_hit_size_tokens, self._mamba_align_size
+                )
+        # HDLAB_PREFILL_CED: honor scheduler-requested rollback ceiling on mid-prefix hits
+        _hdlab_cap = getattr(req_status.req, "_hdlab_max_hit_tokens", None)
+        if _hdlab_cap is not None:
+            max_hit_size_tokens = min(max_hit_size_tokens, _hdlab_cap)"""
+    assert s_off.count(old_cap_anchor) == 1, "offloading/scheduler.py cap anchor not found"
+    s_off = s_off.replace(old_cap_anchor, new_cap_anchor, 1)
+
+    old_lkp_anchor = """        if complete_hit is None or not self.config.supports_partial_tail:
+            return complete_hit"""
+    new_lkp_anchor = """        if (
+            complete_hit is None
+            or not self.config.supports_partial_tail
+            or getattr(req_status.req, "_hdlab_max_hit_tokens", None) is not None
+        ):
+            return complete_hit"""
+    assert s_off.count(old_lkp_anchor) == 1, "offloading/scheduler.py _lookup anchor not found"
+    s_off = s_off.replace(old_lkp_anchor, new_lkp_anchor, 1)
+
+    off_p.write_text(s_off)
+    print("Patched offloading/scheduler.py with _hdlab_max_hit_tokens rollback cap")
+else:
+    print("offloading/scheduler.py already has _hdlab_max_hit_tokens")
+
+# ---------------------------------------------------------------------------
+# 6. v1/core/sched/scheduler.py: CED tail alignment, valid-SWA tracking, rollback
+# ---------------------------------------------------------------------------
+sch_p = VLLM / "v1/core/sched/scheduler.py"
+s_sch = sch_p.read_text()
+if "HDLAB_PREFILL_CED" not in s_sch:
+    # 6a. Initialize CED state right after self._skip_zero_block_ids
+    old_sch_init = "        self._skip_zero_block_ids: set[int] = set()\n"
+    new_sch_init = """        self._skip_zero_block_ids: set[int] = set()
+        self._hdlab_ced_init()
+"""
+    assert s_sch.count(old_sch_init) == 1, "scheduler.py __init__ anchor not found"
+    s_sch = s_sch.replace(old_sch_init, new_sch_init, 1)
+
+    # 6b. Add CED helper methods + tail-boundary alignment in _reserve_prefill_lookahead
+    old_rpl = """    def _reserve_prefill_lookahead(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+    ) -> int:
+        \"\"\"Never end a prefill chunk within num_prefill_lookahead of the
+        prefill end.
+
+        At a chunked-prefill boundary, the multi-module MTP drafter consumes
+        the next num_prefill_lookahead known prefill tokens as draft inputs. A
+        boundary closer to the end than that would make it fall back to
+        sampled drafts, permanently polluting the trailing modules' KV caches.
+        Either finish the prefill or leave at least num_prefill_lookahead for
+        the next chunk. No-op for eagle-family drafters (lookahead 1).
+        \"\"\"
+        remaining = request.num_tokens - num_computed_tokens - num_new_tokens
+        if 0 < remaining < self.num_prefill_lookahead:
+            num_new_tokens -= self.num_prefill_lookahead - remaining
+        return max(num_new_tokens, 0)"""
+    new_rpl = """    def _hdlab_ced_init(self) -> None:
+        # HDLAB_PREFILL_CED: exact (default, 0% math diff) | fast (max speed) | off
+        import os as _os
+        from collections import OrderedDict as _OD
+
+        self._hdlab_ced_mode: str = "off"
+        self._hdlab_ced_cut_layer: int = -1
+        self._hdlab_ced_window: int = 128
+        self._hdlab_ced_tail_tokens: int = 0
+        self._hdlab_ced_swa_warmup: int = 0
+        self._hdlab_ced_valid_swa_hashes: _OD = _OD()
+        self._hdlab_ced_max_hashes: int = 131072
+
+        if self.use_pp:
+            return
+        hf_cfg = getattr(self.vllm_config.model_config, "hf_text_config", None)
+        kv_srcs = tuple(getattr(hf_cfg, "kv_source_layer_ids", None) or ())
+        if not kv_srcs:
+            return
+        kv_src_max = max(kv_srcs)
+        n_layers = int(getattr(hf_cfg, "num_hidden_layers", 0) or 0)
+        window = int(getattr(hf_cfg, "sliding_window", 128) or 128)
+
+        ced_raw = _os.environ.get("HDLAB_PREFILL_CED_MODE", "").strip().lower()
+        pl_raw = _os.environ.get("HDLAB_PREFILL_PRUNE_LAYER", "").strip()
+        if ced_raw in ("off", "0", "false", "none"):
+            mode = "off"
+            req_cut = 0
+        elif ced_raw in ("exact", "fast"):
+            mode = ced_raw
+            req_cut = int(pl_raw) if (pl_raw and int(pl_raw) > 0) else kv_src_max
+        elif pl_raw:
+            req_cut = int(pl_raw)
+            mode = "fast" if req_cut > 0 else "off"
+        elif _os.environ.get("HDLAB_PREFILL_LAYER20_PRUNE", "0") == "1":
+            mode = "fast"
+            req_cut = kv_src_max
+        else:
+            mode = "exact"
+            req_cut = kv_src_max
+
+        if mode == "off" or req_cut <= 0:
+            logger.info("HDLAB Prefill CED disabled (mode=off)")
+            return
+
+        eff_cut = max(kv_src_max, req_cut)
+        if eff_cut >= n_layers:
+            return
+
+        bs = max(1, int(self.block_size))
+        n_skipped_layers = n_layers - eff_cut
+        if mode == "exact":
+            # Exact receptive field across [eff_cut .. n_layers-1]:
+            # layer L's SWA is exact for pos >= split + (L - eff_cut) * (window - 1),
+            # so final layer output h_{n_layers-1} is exact for
+            # pos >= split + n_skipped_layers * (window - 1).
+            exact_need = n_skipped_layers * (window - 1) + 1
+            tail_tokens = ((exact_need + bs - 1) // bs) * bs
+            swa_warmup = (n_skipped_layers - 1) * (window - 1)
+        else:
+            tail_tokens = ((window + bs - 1) // bs) * bs
+            swa_warmup = 0
+
+        self._hdlab_ced_mode = mode
+        self._hdlab_ced_cut_layer = eff_cut
+        self._hdlab_ced_window = window
+        self._hdlab_ced_tail_tokens = tail_tokens
+        self._hdlab_ced_swa_warmup = swa_warmup
+        logger.info(
+            "HDLAB Prefill CED active: mode=%s cut_layer=%d tail_tokens=%d "
+            "swa_warmup=%d window=%d block_size=%d",
+            mode,
+            eff_cut,
+            tail_tokens,
+            swa_warmup,
+            window,
+            bs,
+        )
+
+    def _hdlab_ced_split_pos(self, request: Request) -> int:
+        if self._hdlab_ced_cut_layer < 0:
+            return 0
+        sp = getattr(request, "sampling_params", None)
+        if sp is not None and getattr(sp, "prompt_logprobs", None) is not None:
+            return 0
+        if getattr(request, "has_encoder_inputs", False):
+            return 0
+        bs = self.block_size
+        n_prompt = int(getattr(request, "num_prompt_tokens", request.num_tokens))
+        aligned_end = (n_prompt // bs) * bs
+        split_pos = aligned_end - self._hdlab_ced_tail_tokens
+        return split_pos if split_pos > 0 else 0
+
+    def _hdlab_ced_has_valid_swa_at(self, request: Request, hit_len: int) -> bool:
+        if hit_len <= 0:
+            return True
+        bs = self.block_size
+        n_win_blocks = (self._hdlab_ced_window + bs - 1) // bs
+        end_blk = hit_len // bs
+        start_blk = max(0, end_blk - n_win_blocks)
+        hashes = request.block_hashes
+        if end_blk > len(hashes):
+            return False
+        valid_set = self._hdlab_ced_valid_swa_hashes
+        for b in range(start_blk, end_blk):
+            if hashes[b] not in valid_set:
+                return False
+        return True
+
+    def _hdlab_ced_record_valid_swa(
+        self, request: Request, start_pos: int, end_pos: int, svf: int
+    ) -> None:
+        bs = self.block_size
+        hashes = request.block_hashes
+        n_hashes = len(hashes)
+        if n_hashes == 0:
+            return
+        last_blk = min(end_pos // bs, request.num_tokens // bs, n_hashes)
+        last_marked = getattr(request, "_hdlab_ced_last_marked_blk", 0)
+        if last_blk <= last_marked:
+            return
+        valid_start = 0 if svf <= 0 else (svf + self._hdlab_ced_swa_warmup)
+        min_valid_blk = (valid_start + bs - 1) // bs
+        first_blk = max(last_marked, min_valid_blk)
+        if first_blk < last_blk:
+            valid_set = self._hdlab_ced_valid_swa_hashes
+            max_cap = self._hdlab_ced_max_hashes
+            for b in range(first_blk, last_blk):
+                h = hashes[b]
+                valid_set[h] = None
+                valid_set.move_to_end(h)
+            while len(valid_set) > max_cap:
+                valid_set.popitem(last=False)
+            request._hdlab_ced_last_marked_blk = last_blk
+
+    def _hdlab_ced_validate_prefix_hit(
+        self,
+        request: Request,
+        new_computed_blocks: KVCacheBlocks,
+        num_local: int,
+        num_external: int,
+        load_kv_async: bool,
+    ) -> tuple[KVCacheBlocks, int, int, bool, int]:
+        total_hit = num_local + num_external
+        request._hdlab_ced_last_marked_blk = 0
+        if total_hit <= 0:
+            request._hdlab_swa_valid_from = 0
+            return new_computed_blocks, num_local, num_external, load_kv_async, 0
+
+        if self._hdlab_ced_has_valid_swa_at(request, total_hit):
+            request._hdlab_swa_valid_from = 0
+            request._hdlab_ced_last_marked_blk = total_hit // self.block_size
+            return (
+                new_computed_blocks,
+                num_local,
+                num_external,
+                load_kv_async,
+                total_hit,
+            )
+
+        split_pos = self._hdlab_ced_split_pos(request)
+        if total_hit <= split_pos:
+            request._hdlab_swa_valid_from = total_hit
+            return (
+                new_computed_blocks,
+                num_local,
+                num_external,
+                load_kv_async,
+                total_hit,
+            )
+
+        max_hit = split_pos
+        orig_num_local = num_local
+        if num_local > max_hit:
+            if max_hit <= 0:
+                new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
+                num_local = 0
+                request.shared_prefix_boundary = 0
+            else:
+                computed_blk_lists, num_local, num_uncached = (
+                    self.kv_cache_manager.coordinator.find_longest_cache_hit(
+                        request.block_hashes, max_hit
+                    )
+                )
+                new_computed_blocks = self.kv_cache_manager.create_kv_cache_blocks(
+                    computed_blk_lists
+                )
+                request.shared_prefix_boundary = (
+                    num_local + num_uncached if num_uncached else 0
+                )
+
+        if self.connector is not None and (
+            num_local != orig_num_local or (num_local + num_external) > max_hit
+        ):
+            if max_hit <= num_local:
+                request._hdlab_max_hit_tokens = 0
+                try:
+                    self.connector.get_num_new_matched_tokens(request, num_local)
+                finally:
+                    request._hdlab_max_hit_tokens = None
+                num_external = 0
+                load_kv_async = False
+            else:
+                partial_tail = num_local % self.block_size
+                block_aligned_local = num_local - partial_tail
+                request._hdlab_max_hit_tokens = max_hit
+                try:
+                    ext_tokens, load_kv_async = (
+                        self.connector.get_num_new_matched_tokens(
+                            request, block_aligned_local
+                        )
+                    )
+                finally:
+                    request._hdlab_max_hit_tokens = None
+                if ext_tokens is None or ext_tokens <= 0:
+                    num_external = 0
+                    load_kv_async = False
+                elif partial_tail and ext_tokens > partial_tail:
+                    new_computed_blocks = (
+                        self.kv_cache_manager.truncate_computed_blocks(
+                            new_computed_blocks, block_aligned_local
+                        )
+                    )
+                    num_local = block_aligned_local
+                    num_external = ext_tokens
+                elif partial_tail:
+                    num_external = 0
+                    load_kv_async = False
+                else:
+                    num_external = ext_tokens
+
+        new_total = num_local + num_external
+        if new_total <= 0 or self._hdlab_ced_has_valid_swa_at(request, new_total):
+            request._hdlab_swa_valid_from = 0
+        else:
+            request._hdlab_swa_valid_from = new_total
+        return (
+            new_computed_blocks,
+            num_local,
+            num_external,
+            load_kv_async,
+            new_total,
+        )
+
+    def _reserve_prefill_lookahead(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+    ) -> int:
+        \"\"\"Never end a prefill chunk within num_prefill_lookahead of the
+        prefill end.
+
+        At a chunked-prefill boundary, the multi-module MTP drafter consumes
+        the next num_prefill_lookahead known prefill tokens as draft inputs. A
+        boundary closer to the end than that would make it fall back to
+        sampled drafts, permanently polluting the trailing modules' KV caches.
+        Either finish the prefill or leave at least num_prefill_lookahead for
+        the next chunk. No-op for eagle-family drafters (lookahead 1).
+        \"\"\"
+        if self._hdlab_ced_cut_layer >= 0 and num_new_tokens > 0:
+            _ced_split = self._hdlab_ced_split_pos(request)
+            if (
+                num_computed_tokens < _ced_split
+                < num_computed_tokens + num_new_tokens
+            ):
+                num_new_tokens = _ced_split - num_computed_tokens
+        remaining = request.num_tokens - num_computed_tokens - num_new_tokens
+        if 0 < remaining < self.num_prefill_lookahead:
+            num_new_tokens -= self.num_prefill_lookahead - remaining
+        return max(num_new_tokens, 0)"""
+    assert s_sch.count(old_rpl) == 1, "scheduler.py _reserve_prefill_lookahead anchor not found"
+    s_sch = s_sch.replace(old_rpl, new_rpl, 1)
+
+    # 6c. Validate prefix cache hit (local GPU + external OffloadingConnector)
+    old_hit_anchor = """                    # Total computed tokens (local + external).
+                    num_computed_tokens = (
+                        num_new_local_computed_tokens + num_external_computed_tokens
+                    )
+                    assert num_computed_tokens <= request.num_tokens"""
+    new_hit_anchor = """                    # Total computed tokens (local + external).
+                    num_computed_tokens = (
+                        num_new_local_computed_tokens + num_external_computed_tokens
+                    )
+                    assert num_computed_tokens <= request.num_tokens
+                    if self._hdlab_ced_cut_layer >= 0:
+                        (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                            load_kv_async,
+                            num_computed_tokens,
+                        ) = self._hdlab_ced_validate_prefix_hit(
+                            request,
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                            load_kv_async,
+                        )"""
+    assert s_sch.count(old_hit_anchor) == 1, "scheduler.py prefix hit anchor not found"
+    s_sch = s_sch.replace(old_hit_anchor, new_hit_anchor, 1)
+
+    # 6d. Compute step CED mode & record valid SWA hashes right before SchedulerOutput
+    old_so_build = """        scheduler_output = SchedulerOutput(
+            scheduled_new_reqs=new_reqs_data,"""
+    new_so_build = """        _ced_write_kv_only = False
+        _ced_swa_min_pos: dict[str, int] | None = None
+        if self._hdlab_ced_cut_layer >= 0 and total_num_scheduled_tokens > 0:
+            if (
+                len(num_scheduled_tokens) == 1
+                and not scheduled_spec_decode_tokens
+                and not scheduled_encoder_inputs
+                and self.lora_config is None
+            ):
+                _only_rid, _only_ntok = next(iter(num_scheduled_tokens.items()))
+                _only_req = self.requests[_only_rid]
+                _only_end = _only_req.num_computed_tokens + _only_ntok
+                if _only_end <= self._hdlab_ced_split_pos(_only_req):
+                    _ced_write_kv_only = True
+                    _only_req._hdlab_swa_valid_from = _only_end
+            if not _ced_write_kv_only:
+                _min_map: dict[str, int] = {}
+                for _rid, _ntok in num_scheduled_tokens.items():
+                    _req = self.requests[_rid]
+                    _start = _req.num_computed_tokens
+                    _end = _start + _ntok
+                    _svf = min(getattr(_req, "_hdlab_swa_valid_from", 0), _start)
+                    if _svf > 0 and _start < _svf + self._hdlab_ced_window:
+                        _min_map[_rid] = _svf
+                    self._hdlab_ced_record_valid_swa(_req, _start, _end, _svf)
+                if _min_map:
+                    _ced_swa_min_pos = _min_map
+
+        scheduler_output = SchedulerOutput(
+            scheduled_new_reqs=new_reqs_data,
+            hdlab_ced_write_kv_only=_ced_write_kv_only,
+            hdlab_ced_swa_min_pos=_ced_swa_min_pos,"""
+    assert s_sch.count(old_so_build) == 1, "scheduler.py SchedulerOutput build anchor not found"
+    s_sch = s_sch.replace(old_so_build, new_so_build, 1)
+
+    # 6e. Reset CED tracking on preemption
+    old_preempt = """        request.status = RequestStatus.PREEMPTED
+        request.num_computed_tokens = 0"""
+    new_preempt = """        request.status = RequestStatus.PREEMPTED
+        request.num_computed_tokens = 0
+        request._hdlab_swa_valid_from = 0
+        request._hdlab_ced_last_marked_blk = 0"""
+    assert s_sch.count(old_preempt) == 1, "scheduler.py _preempt_request anchor not found"
+    s_sch = s_sch.replace(old_preempt, new_preempt, 1)
+
+    sch_p.write_text(s_sch)
+    print("Patched v1/core/sched/scheduler.py for CED exact/fast + zero-pollution SWA replay")
+else:
+    print("v1/core/sched/scheduler.py already patched for HDLAB_PREFILL_CED")
+
+# ---------------------------------------------------------------------------
+# 7. v1/worker/gpu/model_runner.py: consume scheduler_output CED directives
 # ---------------------------------------------------------------------------
 mr_p = VLLM / "v1/worker/gpu/model_runner.py"
 s_mr = mr_p.read_text()
-if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mr:
+if "HDLAB_PREFILL_CED" not in s_mr:
     old_mr_init = "        self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)\n"
     new_mr_init = """        self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
-        # HDLAB_PREFILL_LAYER20_PRUNE / HDLAB_PREFILL_PRUNE_LAYER=0|20..39 (default 0 = OFF).
-        # Auto-disabled when prefix caching or KV offloading is active unless explicitly overridden.
-        import os as _hdlab_l20_os
-        _pl_raw = _hdlab_l20_os.environ.get("HDLAB_PREFILL_PRUNE_LAYER", "").strip()
-        _pl_req = (
-            int(_pl_raw)
-            if _pl_raw
-            else (20 if _hdlab_l20_os.environ.get("HDLAB_PREFILL_LAYER20_PRUNE", "0") == "1" else 0)
-        )
-        _has_pc = bool(getattr(self.cache_config, "enable_prefix_caching", False))
-        _has_kv_off = getattr(self.vllm_config, "kv_transfer_config", None) is not None
-        _allow_pc = _hdlab_l20_os.environ.get("HDLAB_PREFILL_PRUNE_ALLOW_PREFIX_CACHE", "0") == "1"
-        if _pl_req > 0 and (_has_pc or _has_kv_off) and not _allow_pc:
-            logger.warning(
-                "HDLAB_PREFILL_PRUNE_LAYER=%d disabled automatically because prefix caching "
-                "(%s) or KV offloading (%s) is active; disable both or set "
-                "HDLAB_PREFILL_PRUNE_ALLOW_PREFIX_CACHE=1 for isolated unique-prompt benchmarks.",
-                _pl_req, _has_pc, _has_kv_off,
-            )
-            self._hdlab_l20_prune_enabled = False
-        else:
-            self._hdlab_l20_prune_enabled = (
-                _pl_req > 0 and self.parallel_config.pipeline_parallel_size == 1
-            )
-        self._hdlab_l20_skipped_end: dict[int, int] = {}
+        # HDLAB_PREFILL_CED: step flag driven by SchedulerOutput
         self._hdlab_l20_step_all_interm: bool = False
 """
     assert s_mr.count(old_mr_init) == 1, "model_runner.py __init__ anchor not found"
     s_mr = s_mr.replace(old_mr_init, new_mr_init, 1)
 
-    old_mr_rem = """        if self.prompt_logprobs_worker is not None:
-            self.prompt_logprobs_worker.remove_request(req_id)
-        self.lora_state.remove_request(req_id)\n"""
-    new_mr_rem = """        if self.prompt_logprobs_worker is not None:
-            self.prompt_logprobs_worker.remove_request(req_id)
-        self.lora_state.remove_request(req_id)
-        self._hdlab_l20_skipped_end.pop(req_idx, None)
-"""
-    assert s_mr.count(old_mr_rem) == 1, "model_runner.py remove_request anchor not found"
-    s_mr = s_mr.replace(old_mr_rem, new_mr_rem, 1)
-
     old_eager_call = """                else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)"""
     new_eager_call = """                else:
-                    # Eager (NONE): HDLAB_PREFILL_LAYER20_PRUNE classification (opt-in only)
+                    # Eager (NONE): HDLAB_PREFILL_CED scheduler-driven dispatch
                     _hdlab_lm = getattr(self.model, "language_model", self.model)
                     _hdlab_lm = getattr(_hdlab_lm, "model", _hdlab_lm)
                     _hdlab_l20_mode = None
+                    _hdlab_swa_min_t = None
                     self._hdlab_l20_step_all_interm = False
                     if (
-                        self._hdlab_l20_prune_enabled
-                        and not dummy_run
+                        not dummy_run
                         and getattr(_hdlab_lm, "_hdlab_layer20_cut", -1) >= 0
-                        and self.lora_config is None
-                        and not scheduler_output.scheduled_encoder_inputs
-                        and input_batch.num_reqs > 0
-                        and input_batch.num_draft_tokens == 0
+                        and self.parallel_config.pipeline_parallel_size == 1
                     ):
-                        _idx_np = input_batch.idx_mapping_np
-                        _qsl_np = input_batch.query_start_loc_np
-                        _comp_np = input_batch.num_computed_tokens_np
-                        _plen_np = self.req_states.prefill_len.np
-                        _has_plp = bool(
-                            self.prompt_logprobs_worker is not None
-                            and np.any(
-                                self.prompt_logprobs_worker.uses_prompt_logprobs[_idx_np]
-                            )
-                        )
-                        _win = int(getattr(self.model_config.hf_text_config, "sliding_window", 128) or 128)
-                        _all_interm = (not _has_plp) and (len(_idx_np) == 1)
-                        _any_clamp = False
-                        for _bi in range(len(_idx_np)):
-                            _ri = int(_idx_np[_bi])
-                            _st = int(_comp_np[_bi])
-                            _ql = int(_qsl_np[_bi + 1] - _qsl_np[_bi])
-                            _pl = int(_plen_np[_ri])
-                            if _st + _ql + _win > _pl:
-                                _all_interm = False
-                            _sk_end = self._hdlab_l20_skipped_end.get(_ri)
-                            if _sk_end is not None and _st < _sk_end + _win:
-                                _any_clamp = True
-                        if _all_interm:
+                        if getattr(scheduler_output, "hdlab_ced_write_kv_only", False):
                             _hdlab_l20_mode = "write_kv_only"
                             self._hdlab_l20_step_all_interm = True
-                            _ri0 = int(_idx_np[0])
-                            _end0 = int(_comp_np[0]) + int(_qsl_np[1] - _qsl_np[0])
-                            self._hdlab_l20_skipped_end[_ri0] = max(
-                                self._hdlab_l20_skipped_end.get(_ri0, 0), _end0
-                            )
-                        elif _any_clamp:
-                            _hdlab_l20_mode = "clamp_swa"
-                            for _bi in range(len(_idx_np)):
-                                _ri = int(_idx_np[_bi])
-                                _sk_end = self._hdlab_l20_skipped_end.get(_ri)
-                                if _sk_end is not None:
-                                    _end_i = int(_comp_np[_bi]) + int(_qsl_np[_bi + 1] - _qsl_np[_bi])
-                                    if _end_i >= _sk_end + _win:
-                                        self._hdlab_l20_skipped_end.pop(_ri, None)
+                        else:
+                            _swa_map = getattr(scheduler_output, "hdlab_ced_swa_min_pos", None)
+                            if _swa_map:
+                                _min_vals = [
+                                    int(_swa_map.get(_rid, 0)) for _rid in input_batch.req_ids
+                                ]
+                                if any(_min_vals):
+                                    _hdlab_l20_mode = "clamp_swa"
+                                    _hdlab_swa_min_t = torch.tensor(
+                                        _min_vals, dtype=torch.int32, device=self.device
+                                    )
                     _hdlab_lm._hdlab_layer20_mode = _hdlab_l20_mode
+                    _hdlab_lm._hdlab_swa_min_pos = _hdlab_swa_min_t
                     try:
                         model_output = self.model(**model_inputs)
                     finally:
-                        _hdlab_lm._hdlab_layer20_mode = None"""
+                        _hdlab_lm._hdlab_layer20_mode = None
+                        _hdlab_lm._hdlab_swa_min_pos = None"""
     assert s_mr.count(old_eager_call) == 1, "model_runner.py eager call anchor not found"
     s_mr = s_mr.replace(old_eager_call, new_eager_call, 1)
 
-    # Also skip sample() + speculator.propose() on all_intermediate chunks (zero output tokens)
     old_sample_blk = """        sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )"""
@@ -490,8 +913,6 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mr:
     assert s_mr.count(old_sample_blk) == 1, "model_runner.py sample block anchor not found"
     s_mr = s_mr.replace(old_sample_blk, new_sample_blk, 1)
 
-    old_spec_blk = "        if self.speculator is not None:\n"
-    # Replace only the one inside sample_tokens (the second occurrence after mm_inputs)
     anchor_spec_ctx = """        self.postprocess_sampled(
             input_batch.idx_mapping,
             sampler_output.sampled_token_ids,
@@ -514,7 +935,6 @@ if "HDLAB_PREFILL_LAYER20_PRUNE" not in s_mr:
     s_mr = s_mr.replace(anchor_spec_ctx, new_spec_ctx, 1)
 
     mr_p.write_text(s_mr)
-    print("Patched v1/worker/gpu/model_runner.py for Layer-20 Bounded Prefill Pruning")
+    print("Patched v1/worker/gpu/model_runner.py for HDLAB_PREFILL_CED")
 else:
-    print("v1/worker/gpu/model_runner.py already patched for Layer-20 Bounded Prefill Pruning")
-
+    print("v1/worker/gpu/model_runner.py already patched for HDLAB_PREFILL_CED")
