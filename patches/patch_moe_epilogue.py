@@ -26,12 +26,17 @@ if "HDLAB_MOE_Q8_EPILOGUE_HOOK" not in s_mm:
 def _hdlab_try_stash_moe_sum(moe_output, output, topk_ids, expert_map, moe_sum):
     """HDLAB_MOE_Q8_EPILOGUE_HOOK: defer moe_sum into q8_moe_sum_pack when enabled."""
     import os as _os
+    if moe_sum is not None and getattr(moe_sum, "__qualname__", "") != "MarlinExperts.moe_sum":
+        return False
     if _os.environ.get("HDLAB_MOE_Q8_EPILOGUE_FUSE", "0") != "1":
         return False
     from vllm.distributed import get_tp_group
     comm = getattr(get_tp_group(), "device_communicator", None)
     pcie = getattr(comm, "pcie_ce_ar_comm", None)
-    if pcie is None or getattr(comm, "_hdlab_defer_ar_active", False):
+    if pcie is None or (
+        getattr(comm, "_hdlab_defer_ar_active", False)
+        and not getattr(comm, "_hdlab_defer_ar_allow_moe_epilogue", False)
+    ):
         return False
     def _materialize():
         if moe_sum is None:

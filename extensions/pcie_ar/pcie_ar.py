@@ -29,6 +29,7 @@ OPTIONAL_SYMBOLS = frozenset({
     "pcie_reduce_q8_split_fanout",
     "pcie_ar_q8_from_moe_start",
     "pcie_ar_q8_from_moe",
+    "pcie_ar_q8_from_moe_split",
 })
 
 
@@ -80,6 +81,11 @@ def library():
             Int, C.POINTER(Pointer), C.POINTER(Int), Int, Int, Int, Int,
             Pointer, Pointer, Pointer, Pointer, Int, Int,
             Pointer, Pointer, C.POINTER(Pointer), C.POINTER(Pointer),
+        ),
+        "pcie_ar_q8_from_moe_split": (
+            Int, C.POINTER(Pointer), C.POINTER(Int), Int, Int, Int, Int,
+            Pointer, Pointer, Pointer, Pointer, Int, Int,
+            Pointer, Pointer, Pointer, Pointer, C.POINTER(Pointer), C.POINTER(Pointer),
         ),
         "pcie_q8_unpack_mhc_post_collapse_rmsnorm": (
             Int, C.POINTER(Pointer), Int, Int, Int,
@@ -380,7 +386,7 @@ class Collective:
             ):
                 raise ValueError("out must be a distinct 16B-aligned contiguous BF16 tensor matching input")
         with torch.cuda.device(self.device):
-            if self.impl in ("ce-int8", "ce-fp8") and source.shape[0] <= 3072:
+            if self.impl in ("ce-int8", "ce-fp8") and source.shape[0] <= Q8_FUSED_MAX_ROWS:
                 call(
                     "pcie_reduce_q8_split" + self._fanout_suffix(),
                     self.arena.pointers,
@@ -438,7 +444,7 @@ class Collective:
         return (
             self.impl in ("ce-int8", "ce-fp8")
             and self.supports(value)
-            and rows <= 3072
+            and rows <= Q8_FUSED_MAX_ROWS
             and (rows <= 64 or (rows & 3) == 0)
         )
 
@@ -627,6 +633,35 @@ class Collective:
             self._ovl_done.record(overlap)
         return (args[0], self._ovl_done, (moe_ic3, shared_out, topk_ids, expert_map))
 
+    def all_reduce_from_moe_async_start(self, moe_ic3, shared_out=None, topk_ids=None,
+                                        expert_map=None, out=None):
+        """Split-stream full fused MoE epilogue AllReduce (for prefill TBO Edge 3/4).
+
+        Consumes moe_ic3/shared_out/topk_ids synchronously on comp_stream inside
+        q8_moe_sum_pack before signaling pack_done to overlap comm_stream.
+        Pair with `all_reduce_async_wait(handle)`. Requires M > 64 and M % 4 == 0.
+        """
+        args = self._moe_args(moe_ic3, shared_out, topk_ids, expert_map)
+        if args is None or args[0] <= 64 or (args[0] & 3) != 0 or not has("pcie_ar_q8_from_moe_split"):
+            raise ValueError("unsupported inputs for async fused MoE epilogue AR")
+        if out is None:
+            out = torch.empty((args[0], HIDDEN), device=self.device, dtype=torch.bfloat16)
+        elif (out.device != self.device or out.dtype != torch.bfloat16
+              or tuple(out.shape) != (args[0], HIDDEN) or not out.is_contiguous()
+              or out.data_ptr() % 16
+              or any(out.untyped_storage().data_ptr() == other.untyped_storage().data_ptr()
+                     for other in (moe_ic3, shared_out) if other is not None)):
+            raise ValueError("output must be contiguous, aligned and independent of the inputs")
+        overlap = self._overlap_stream()
+        comp_stream = torch.cuda.current_stream(self.device)
+        with torch.cuda.device(self.device):
+            call("pcie_ar_q8_from_moe_split", self.arena.pointers, self.arena.devices,
+                 self.arena.rank, 1 if self.impl == "ce-fp8" else 0, *args, out.data_ptr(),
+                 comp_stream.cuda_stream, overlap.cuda_stream, self._ovl_ready.cuda_event,
+                 *self._fanout_pair())
+            self._ovl_done.record(overlap)
+        return (out, self._ovl_done, (moe_ic3, shared_out, topk_ids, expert_map))
+
     # MoE-side hook (HDLAB_MOE_Q8_EPILOGUE_FUSE=1). `comm` is the CudaCommunicator that owns
     # this collective; it carries at most one pending MoeEpilogue in `_hdlab_moe_epilogue`.
 
@@ -638,11 +673,14 @@ class Collective:
         `output` on unmodified (uninitialized) until it reaches `comm.all_reduce`. Returns
         False when the caller has to run its normal moe_sum. `materialize()` must write that
         normal moe_sum into `output`; it is the fallback if the AllReduce cannot fuse after all.
-        Never defers while an AllReduce deferral (prefill TBO) is active, because the MoE
-        workspace behind `moe_ic3` may be reused before a deferred AllReduce starts.
+        During deferred AllReduce (prefill TBO), only defers when the caller explicitly sets
+        `_hdlab_defer_ar_allow_moe_epilogue` and immediately consumes the ticket via
+        `moe_epilogue_take` before any workspace reuse.
         """
-        if (materialize is None or not moe_epilogue_enabled()
-                or getattr(comm, "_hdlab_defer_ar_active", False)):
+        if materialize is None or not moe_epilogue_enabled():
+            return False
+        if (getattr(comm, "_hdlab_defer_ar_active", False)
+                and not getattr(comm, "_hdlab_defer_ar_allow_moe_epilogue", False)):
             return False
         if getattr(comm, "_hdlab_moe_epilogue", None) is not None:
             comm._hdlab_moe_epilogue = None
@@ -682,6 +720,28 @@ class Collective:
             comm._hdlab_moe_epilogue = None
             ticket.run_materialize()
 
+    def moe_epilogue_take(self, comm, value, split_async=True):
+        """Pop a pending deferred moe_sum after a TBO deferred FFN call.
+
+        Returns `(moe_ic3, shared_out, topk_ids, expert_map)` when it can run via
+        `all_reduce_*_from_moe*`, or None after materializing the fallback dense sum.
+        """
+        ticket = getattr(comm, "_hdlab_moe_epilogue", None)
+        if ticket is None:
+            return None
+        comm._hdlab_moe_epilogue = None
+        if not ticket.pristine(value):
+            raise RuntimeError("fused MoE epilogue: TBO FFN output mutated deferred placeholder")
+        moe = (ticket.ic3, ticket.shared, ticket.topk_ids, ticket.expert_map)
+        rows = value.shape[0]
+        can_split = (not split_async) or (
+            rows > 64 and (rows & 3) == 0 and has("pcie_ar_q8_from_moe_split")
+        )
+        if can_split and self.supports_moe_epilogue(*moe):
+            return moe
+        ticket.run_materialize()
+        return None
+
     def moe_epilogue_dispatch(self, comm, value):
         """Called first thing in `comm.all_reduce(value)` while a deferred moe_sum is pending.
 
@@ -691,6 +751,14 @@ class Collective:
         """
         ticket = getattr(comm, "_hdlab_moe_epilogue", None)
         if ticket is None:
+            return None
+        if (
+            getattr(comm, "_hdlab_defer_ar_active", False)
+            and getattr(comm, "_hdlab_defer_ar_allow_moe_epilogue", False)
+            and self.supports(value)
+            and ticket.pristine(value)
+        ):
+            # Keep ticket alive for the TBO caller to pop immediately via moe_epilogue_take().
             return None
         comm._hdlab_moe_epilogue = None
         if not ticket.pristine(value):

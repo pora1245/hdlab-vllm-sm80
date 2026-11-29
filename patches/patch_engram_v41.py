@@ -46,9 +46,11 @@ def _apply_cross_chunk_prefetch():
 
         old_prep = """            self._pending = True
             return
+        self._last_packed_ag = False
         self.embed_tokens.lookup(hash_ids, rows, async_graph_ok=False)"""
         new_prep = """            self._pending = True
             return
+        self._last_packed_ag = False
         self.embed_tokens.lookup(hash_ids, rows, async_graph_ok=False)
 
     # HDLAB_ENGRAM_CROSS_CHUNK_PREFETCH: pre-warm RowCache for chunk N+1 via
@@ -578,11 +580,15 @@ def _engram_dequant_packed264_kernel(
     DIM: tl.constexpr,
     QUANT_BLOCK: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    INTERLEAVE: tl.constexpr = False,
+    TP_SIZE: tl.constexpr = 1,
+    LOCAL_HEADS: tl.constexpr = 1,
 ):
     """Dequantize contiguous HBM-staged [num_rows, DIM + DIM//QUANT_BLOCK] -> bf16."""
     cols = tl.arange(0, DIM)
     scale_cols = cols // QUANT_BLOCK
     stride = DIM + DIM // QUANT_BLOCK
+    total_h: tl.constexpr = TP_SIZE * LOCAL_HEADS
     for base in tl.range(tl.program_id(0) * BLOCK_R, num_rows, GRID * BLOCK_R):
         rows = base + tl.arange(0, BLOCK_R)
         valid = rows < num_rows
@@ -603,8 +609,16 @@ def _engram_dequant_packed264_kernel(
             other=0,
         )
         scale = (scale.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        if INTERLEAVE:
+            t_idx = row_i64 // total_h
+            h_src = row_i64 - t_idx * total_h
+            r_idx = h_src // LOCAL_HEADS
+            lh_idx = h_src - r_idx * LOCAL_HEADS
+            dst_row = t_idx * total_h + lh_idx * TP_SIZE + r_idx
+        else:
+            dst_row = row_i64
         tl.store(
-            out + row_i64[:, None] * DIM + cols[None, :],
+            out + dst_row[:, None] * DIM + cols[None, :],
             (decoded * scale).to(tl.bfloat16),
             mask=valid[:, None],
         )
@@ -954,7 +968,7 @@ new4 = '''    def __init__(
             self._head_idx_gpu = torch.tensor(
                 self._head_indices, dtype=torch.long, device=dev
             )
-        # Pre-warm Triton dequant kernel outside CUDA Graph capture
+        # Pre-warm Triton dequant kernel outside CUDA Graph capture (both non-interleaved and interleaved packed-AG)
         _dummy_out = torch.empty(
             (1, self.part_n_hash_cols, self.dim), dtype=torch.bfloat16, device=dev
         )
@@ -967,6 +981,29 @@ new4 = '''    def __init__(
             QUANT_BLOCK=self.block_size,
             BLOCK_R=16,
         )
+        if self._interleave and self.tp_size > 1:
+            _dummy_packed_ag = torch.empty(
+                (1, self.tp_size * self.part_n_hash_cols, rec_bytes),
+                dtype=torch.uint8,
+                device=dev,
+            )
+            _dummy_out_ag = torch.empty(
+                (1, self.tp_size * self.part_n_hash_cols, self.dim),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            _engram_dequant_packed264_kernel[(1,)](
+                _dummy_packed_ag,
+                _dummy_out_ag,
+                self.tp_size * self.part_n_hash_cols,
+                1,
+                DIM=self.dim,
+                QUANT_BLOCK=self.block_size,
+                BLOCK_R=16,
+                INTERLEAVE=True,
+                TP_SIZE=self.tp_size,
+                LOCAL_HEADS=self.part_n_hash_cols,
+            )
 
     def _init_nvme_reader(self, model_dir: str, layer_id: int) -> None:
         lib = _load_engram_nvme_lib()
@@ -1119,8 +1156,17 @@ new6 = '''    def _extract_local_ids_i32(self, indices: torch.Tensor) -> torch.T
             .contiguous()
         )
 
-    def _dequant_staged(self, packed_gpu: torch.Tensor, out: torch.Tensor, num_tokens: int, background: bool) -> None:
-        rows = num_tokens * self.part_n_hash_cols
+    def _dequant_staged(
+        self,
+        packed_gpu: torch.Tensor,
+        out: torch.Tensor,
+        num_tokens: int,
+        background: bool,
+        num_heads: int | None = None,
+        uninterleave: bool = False,
+    ) -> None:
+        h_cnt = self.part_n_hash_cols if num_heads is None else num_heads
+        rows = num_tokens * h_cnt
         tiles = triton.cdiv(rows, 16)
         grid = min(tiles, max(1, self._num_sms // 2) if background else self._num_sms)
         _engram_dequant_packed264_kernel[(grid,)](
@@ -1131,6 +1177,9 @@ new6 = '''    def _extract_local_ids_i32(self, indices: torch.Tensor) -> torch.T
             DIM=self.dim,
             QUANT_BLOCK=self.block_size,
             BLOCK_R=16,
+            INTERLEAVE=uninterleave,
+            TP_SIZE=self.tp_size if uninterleave else 1,
+            LOCAL_HEADS=self.part_n_hash_cols if uninterleave else 1,
         )
 
     def lookup(
@@ -1139,8 +1188,9 @@ new6 = '''    def _extract_local_ids_i32(self, indices: torch.Tensor) -> torch.T
         out: torch.Tensor,
         background: bool = False,
         async_graph_ok: bool = False,
+        skip_dequant: bool = False,
     ) -> None:
-        """Look up local heads of [T, heads] into [T, local_heads, dim] bf16."""
+        """Look up local heads of [T, heads] into [T, local_heads, dim] bf16 (or _packed_gpu if skip_dequant)."""
         num_tokens = int(indices.shape[0])
         rows = num_tokens * self.part_n_hash_cols
         if not rows:
@@ -1170,7 +1220,8 @@ new6 = '''    def _extract_local_ids_i32(self, indices: torch.Tensor) -> torch.T
                 self._packed_gpu[:num_tokens].copy_(
                     self._packed_host[:num_tokens], non_blocking=True
                 )
-                self._dequant_staged(self._packed_gpu, out, num_tokens, background)
+                if not skip_dequant:
+                    self._dequant_staged(self._packed_gpu, out, num_tokens, background)
                 return
             # Synchronous chunked path (PIECEWISE prefill or T > max_staging_tokens)
             max_chunk = self._max_staging_tokens
@@ -1218,7 +1269,8 @@ new6 = '''    def _extract_local_ids_i32(self, indices: torch.Tensor) -> torch.T
             self._packed_gpu[:num_tokens].copy_(
                 self._packed_host[:num_tokens], non_blocking=True
             )
-            self._dequant_staged(self._packed_gpu, out, num_tokens, background)
+            if not skip_dequant:
+                self._dequant_staged(self._packed_gpu, out, num_tokens, background)
             return
 
         # Path C: RAM-resident shard direct GPU UVA gather (prefill / large T / fallback)
@@ -1290,7 +1342,24 @@ new8 = '''        # Async side-stream host-node lookup for both NVMe and RAM_HOS
             and self.embed_tokens.dp_size == 1
             and vllm_config.parallel_config.num_ubatches <= 1
             and _os.environ.get("DSV41_ENGRAM_ASYNC", "1") != "0"
-        )'''
+        )
+        # HDLAB_ENGRAM_PACKED_AG: AllGather 264B packed uint8 (48.4% less PCIe traffic)
+        # and dequantize+uninterleave in one post-gather Triton launch (bit-exact).
+        _lid = getattr(self.embed_tokens, "_layer_id", None)
+        _tps = self.embed_tokens.tp_size
+        _all_ranks_packed = _engram_ram_host_gather_enabled() or all(
+            _engram_layer_uses_nvme(_lid, _r, _tps) for _r in range(_tps)
+        )
+        self._packed_ag_ok = (
+            _os.environ.get("HDLAB_ENGRAM_PACKED_AG", "1") != "0"
+            and self._async_ssd
+            and _all_ranks_packed
+            and _tps > 1
+            and not self.use_sequence_parallel
+            and self.embed_tokens.dim == 256
+            and self.embed_tokens.block_size == 32
+        )
+        self._last_packed_ag = False'''
 src = src.replace(a8, new8, 1)
 
 a9 = '''            with torch.cuda.stream(side):
@@ -1301,13 +1370,21 @@ a9 = '''            with torch.cuda.stream(side):
         self.embed_tokens.lookup(hash_ids, rows)'''
 assert src.count(a9) == 1, "anchor9 not found"
 
-new9 = '''            with torch.cuda.stream(side):
+new9 = '''            _max_pt = min(
+                self.embed_tokens._max_staging_tokens,
+                self.embed_tokens._ram_host_max_tokens,
+            )
+            _skip_dq = bool(self._packed_ag_ok and hash_ids.shape[0] <= _max_pt)
+            self._last_packed_ag = _skip_dq
+            with torch.cuda.stream(side):
                 self.embed_tokens.lookup(
-                    hash_ids, rows, background=True, async_graph_ok=True
+                    hash_ids, rows, background=True, async_graph_ok=True,
+                    skip_dequant=_skip_dq,
                 )
                 self._ready.record(side)
             self._pending = True
             return
+        self._last_packed_ag = False
         self.embed_tokens.lookup(hash_ids, rows, async_graph_ok=False)'''
 src = src.replace(a9, new9, 1)
 
@@ -1315,7 +1392,28 @@ a10 = '''        rows = tensor_model_parallel_all_gather(rows, dim=1)
         return rows[:, : self.embed_tokens.n_hash_cols]'''
 assert src.count(a10) == 1, "anchor10 not found"
 
-new10 = '''        rows = tensor_model_parallel_all_gather(rows, dim=1)
+new10 = '''        if getattr(self, "_last_packed_ag", False):
+            self._last_packed_ag = False
+            _T = hash_ids.shape[0]
+            _packed_local = self.embed_tokens._packed_gpu[:_T]
+            _gathered_p = tensor_model_parallel_all_gather(_packed_local, dim=1)
+            _total_h = _gathered_p.shape[1]
+            _out = torch.empty(
+                (_T, _total_h, self.embed_tokens.dim),
+                dtype=torch.bfloat16,
+                device=_gathered_p.device,
+            )
+            if _T > 0:
+                self.embed_tokens._dequant_staged(
+                    _gathered_p,
+                    _out,
+                    _T,
+                    background=False,
+                    num_heads=_total_h,
+                    uninterleave=bool(self.embed_tokens._interleave),
+                )
+            return _out[:, : self.embed_tokens.n_hash_cols]
+        rows = tensor_model_parallel_all_gather(rows, dim=1)
         if self.embed_tokens._interleave:
             _T = rows.shape[0]
             rows = (

@@ -48,8 +48,8 @@ PCIE_AR_IMPL=${HDLAB_PCIE_AR_IMPL:-auto}
 PCIE_AR_MIN_ROWS=${HDLAB_PCIE_AR_MIN_ROWS:-24}
 PCIE_AR_MAX_ROWS=${HDLAB_PCIE_AR_MAX_ROWS:-}
 
-# Module 3: CPU RAM KV Cache Offloading (0 | auto | <GiB>)
-KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-16}
+# Module 3: CPU RAM KV Cache Offloading (0 | auto | <GiB>; default auto prevents OOM on 128 GiB hosts)
+KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-auto}
 KV_OFFLOADING_BACKEND=${HDLAB_KV_OFFLOADING_BACKEND:-native}
 
 # Asymmetric-SM EPLB weighting (auto | on | off)
@@ -143,13 +143,17 @@ case $SM_EPLB in
   *) die "HDLAB_SM_EPLB must be one of: auto, on, off" ;;
 esac
 
-# Probe compiled image capabilities (/opt/hdlab-capabilities.env) unless caller explicitly sets HDLAB_CAP_*
-if [[ -z ${HDLAB_CAP_KV_OFFLOAD+x} && -z ${HDLAB_CAP_PCIE_AR+x} && -z ${HDLAB_CAP_ENGRAM+x} && -z ${HDLAB_CAP_ADAPTIVE_VERIFY+x} ]]; then
+# Probe compiled image capabilities (/opt/hdlab-capabilities.env) for any unset HDLAB_CAP_* var
+if [[ -z ${HDLAB_CAP_KV_OFFLOAD+x} || -z ${HDLAB_CAP_PCIE_AR+x} || -z ${HDLAB_CAP_ENGRAM+x} || -z ${HDLAB_CAP_ADAPTIVE_VERIFY+x} || -z ${HDLAB_CAP_SM80_KERNELS+x} ]]; then
   if command -v docker >/dev/null 2>&1 && docker image inspect "$IMAGE" >/dev/null 2>&1; then
     _caps=$(docker run --rm --entrypoint cat "$IMAGE" /opt/hdlab-capabilities.env 2>/dev/null || true)
     while IFS='=' read -r _k _v; do
       case $_k in
-        HDLAB_CAP_*) printf -v "$_k" '%s' "$_v" ;;
+        HDLAB_CAP_*)
+          if [[ -z ${!_k+x} ]]; then
+            printf -v "$_k" '%s' "$_v"
+          fi
+          ;;
       esac
     done <<< "$_caps"
   fi
@@ -157,6 +161,7 @@ fi
 HDLAB_CAP_ENGRAM=${HDLAB_CAP_ENGRAM:-1}
 HDLAB_CAP_PCIE_AR=${HDLAB_CAP_PCIE_AR:-1}
 HDLAB_CAP_ADAPTIVE_VERIFY=${HDLAB_CAP_ADAPTIVE_VERIFY:-1}
+HDLAB_CAP_SM80_KERNELS=${HDLAB_CAP_SM80_KERNELS:-1}
 HDLAB_CAP_KV_OFFLOAD=${HDLAB_CAP_KV_OFFLOAD:-1}
 
 if [[ $HDLAB_CAP_KV_OFFLOAD == 0 ]]; then
@@ -172,9 +177,15 @@ if [[ $HDLAB_CAP_PCIE_AR == 0 ]]; then
   PCIE_AR_IMPL=off
 fi
 
-IFS=',' read -ra _GPU_ARR <<< "$GPU_DEVICES"
-TP_SIZE=${TP_SIZE:-${#_GPU_ARR[@]}}
-(( TP_SIZE >= 1 )) || die "GPU_DEVICES must list at least one GPU"
+if [[ -z ${TP_SIZE:-} ]]; then
+  if [[ $GPU_DEVICES =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+    IFS=',' read -ra _GPU_ARR <<< "$GPU_DEVICES"
+    TP_SIZE=${#_GPU_ARR[@]}
+  else
+    TP_SIZE=4
+  fi
+fi
+(( TP_SIZE >= 1 )) || die "TP_SIZE must be >= 1"
 
 if [[ $PCIE_AR_IMPL == auto ]]; then
   PCIE_AR_IMPL=$(detect_pcie_ar_impl "$GPU_DEVICES")
@@ -218,7 +229,7 @@ ENVS=(
   -e VLLM_NO_USAGE_STATS=1
   -e DO_NOT_TRACK=1
   -e VLLM_WORKER_MULTIPROC_METHOD=spawn
-  -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
+  -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="${VLLM_SPARSE_INDEXER_MAX_LOGITS_MB:-128}"
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
   -e NCCL_IB_DISABLE=1
   -e NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-PHB}"
@@ -232,15 +243,21 @@ ENVS=(
   -e TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/root/.cache/triton}"
   # SM80+ Sparse MLA Split-K, Fused mHC, v7 SM80 Kernels, and Long-Context VRAM headroom
   -e VLLM_DSV41_DECODE_SPLITK="${VLLM_DSV41_DECODE_SPLITK:-1}"
-  -e DSV41_MHC_FUSED_MAX="${DSV41_MHC_FUSED_MAX:-8192}"
   -e DSV41_PREFILL_CHUNK_REQS="${DSV41_PREFILL_CHUNK_REQS:-1}"
   -e DSV41_INDEXER_BUF_MULT="${DSV41_INDEXER_BUF_MULT:-6}"
-  -e VLLM_MARLIN_USE_ATOMIC_ADD="${VLLM_MARLIN_USE_ATOMIC_ADD:-1}"
-  -e HDLAB_MHC_FN_BF16_CACHE="${HDLAB_MHC_FN_BF16_CACHE:-1}"
-  -e HDLAB_MOE_Q8_EPILOGUE_FUSE="${HDLAB_MOE_Q8_EPILOGUE_FUSE:-1}"
-  -e HDLAB_PCIE_CE_FANOUT="${HDLAB_PCIE_CE_FANOUT:-0}"
-  -e HDLAB_SM_WEIGHTED_EPLB="${HDLAB_SM_WEIGHTED_EPLB:-$([[ $SM_EPLB == off ]] && echo 0 || echo 1)}"
+  -e HDLAB_PREFILL_PRUNE_LAYER="${HDLAB_PREFILL_PRUNE_LAYER:-0}"
 )
+
+if [[ $HDLAB_CAP_SM80_KERNELS != 0 ]]; then
+  ENVS+=(
+    -e DSV41_MHC_FUSED_MAX="${DSV41_MHC_FUSED_MAX:-8192}"
+    -e VLLM_MARLIN_USE_ATOMIC_ADD="${VLLM_MARLIN_USE_ATOMIC_ADD:-1}"
+    -e HDLAB_MHC_FN_BF16_CACHE="${HDLAB_MHC_FN_BF16_CACHE:-1}"
+    -e HDLAB_MOE_Q8_EPILOGUE_FUSE="${HDLAB_MOE_Q8_EPILOGUE_FUSE:-1}"
+    -e HDLAB_PCIE_CE_FANOUT="${HDLAB_PCIE_CE_FANOUT:-0}"
+    -e HDLAB_SM_WEIGHTED_EPLB="${HDLAB_SM_WEIGHTED_EPLB:-$([[ $SM_EPLB == off ]] && echo 0 || echo 1)}"
+  )
+fi
 
 # Module 1: 5-Mode Engram Offloading (skip cleanly when image built with ENABLE_ENGRAM_NVME=0)
 if [[ $HDLAB_CAP_ENGRAM != 0 ]]; then

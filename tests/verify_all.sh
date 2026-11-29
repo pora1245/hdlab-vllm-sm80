@@ -118,7 +118,7 @@ if [[ $RUN_PCIE_TEST == 1 ]]; then
   echo "=== [3b] 4-GPU PCIe AllReduce Bit-Exactness Test ==="
   docker run --rm --gpus "\"device=$GPU_DEVICES\"" --ipc host --network host \
     -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" \
-    --entrypoint python3 "$IMAGE" /tests/test_pcie_hier.py \
+    --entrypoint torchrun "$IMAGE" --nproc_per_node=4 --standalone /tests/test_pcie_hier.py \
     || die "PCIe AllReduce" "test_pcie_hier.py failed"
 fi
 

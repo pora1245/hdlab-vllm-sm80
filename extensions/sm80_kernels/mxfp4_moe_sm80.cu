@@ -13,6 +13,8 @@
 // ===========================================================================
 namespace hdlab_mxfp4_large_m {
 
+extern "C" __device__ float __nv_expf(float);
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -141,14 +143,135 @@ __device__ __forceinline__ float swiglu_clamp_f32(float g, float u, float limit)
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 1 (Prefill Hero): 16-Row Adaptive-M BM=128, BN=128, 8 Warps, 3 Stages
-// ---------------------------------------------------------------------------
-// - Consumes moe_align_block_size(block_size=128) directly
-// - Each warp owns WM = active_rows (16..128) x WN = 16 -> 64 acc regs max,
-//   0 bytes stack, 0 bytes spill, 128 regs -> 2 CTAs/SM (16 warps/SM) on SM80
-// - Only 1 uint32 weight word unpacked per warp per K=16 (2x less dequant/FLOP!)
-template <bool FUSE_SWIGLU>
-__global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
+// Adaptive 16-row prefill. Four warps compute BN128 and keep corresponding
+// gate/up fragments in the same lane. A 128-row alignment spans two BM64 CTAs.
+__device__ __forceinline__ uint32_t e8m0_bf16x2(uint32_t e) {
+    // UE8M0 byte zero denotes 2^-127 (a BF16 subnormal).
+    const uint32_t bits = e == 0 ? 0x40u : (e == 255 ? 0x7fc0u : e << 7);
+    return bits | (bits << 16);
+}
+
+__device__ __forceinline__ uint32_t mul_bf16x2(uint32_t x, uint32_t y) {
+    // Preserve BF16 subnormals and signed zero, including under --use_fast_math.
+    uint32_t result;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;"
+        : "=r"(result) : "r"(x), "r"(y), "r"(0x80008000u));
+    return result;
+}
+
+__device__ __forceinline__ uint32_t scale_fp4_pair(uint32_t raw, uint32_t scale) {
+    // The unpacked FP4 bits represent the value times 2^-126. Two exact
+    // products avoid overflowing a combined multiplier for UE8M0 > 128.
+    return mul_bf16x2(mul_bf16x2(raw, 0x7e807e80u), scale);
+}
+
+__device__ __forceinline__ uint32_t marlin_output_pair(
+    float lo, float hi, uint32_t weight, bool weighted) {
+    // Marlin rounds both operands to BF16 before applying the routing weight.
+    const uint32_t pair = pack_bf16x2(lo, hi);
+    return weighted ? mul_bf16x2(pair, weight) : pair;
+}
+
+__device__ __forceinline__ float prefill_swiglu(float g, float up, float limit) {
+    if (limit > 0.0f) {
+        g = fminf(g, limit);
+        up = fminf(fmaxf(up, -limit), limit);
+    }
+    const float denom = 1.0f + __nv_expf(-g);
+    float silu;
+    asm("div.rn.f32 %0, %1, %2;" : "=f"(silu) : "f"(g), "f"(denom));
+    return mul_rn_f32_noftz(silu, up);
+}
+
+__device__ __forceinline__ uint32_t swiglu_pair(uint32_t gate, uint32_t up, float limit) {
+    const float lo = prefill_swiglu(__uint_as_float(gate << 16), __uint_as_float(up << 16), limit);
+    const float hi = prefill_swiglu(__uint_as_float(gate & 0xffff0000u),
+                                      __uint_as_float(up & 0xffff0000u), limit);
+    return pack_bf16x2(lo, hi);
+}
+
+__device__ __forceinline__ void unpack_fp4_pairs(
+    uint32_t w, uint32_t sc0, uint32_t sc1,
+    uint32_t& b0_0, uint32_t& b1_0, uint32_t& b0_1, uint32_t& b1_1) {
+    const uint32_t r0 = lop3_ea(w << 6,  0x01C001C0u, (w << 12) & 0x80008000u);
+    const uint32_t r1 = lop3_ea(w << 2,  0x01C001C0u, (w << 8)  & 0x80008000u);
+    const uint32_t r2 = lop3_ea(w >> 2,  0x01C001C0u, (w << 4)  & 0x80008000u);
+    const uint32_t r3 = lop3_ea(w >> 6,  0x01C001C0u, w         & 0x80008000u);
+    b0_0 = scale_fp4_pair(r0, sc0);
+    b1_0 = scale_fp4_pair(r1, sc0);
+    b0_1 = scale_fp4_pair(r2, sc1);
+    b1_1 = scale_fp4_pair(r3, sc1);
+}
+
+template <int BM>
+struct AdaptiveTile {
+    static_assert(BM == 32 || BM == 64);
+    static constexpr int threads = 128;
+    static constexpr int min_ctas = BM == 64 ? 2 : 4;
+    static constexpr int stages = BM == 32 ? 4 : 3;
+    static constexpr int group = 4;
+    static constexpr int meta_bytes = ((BM * 12 + (BM / 16) * 4 + 127) / 128) * 128;
+    static constexpr int a_bytes = BM * 64 * 2;
+    static constexpr int b_bytes = 4 * 2 * 32 * sizeof(uint4);
+    static constexpr int scale_bytes = 2 * 128;
+    static constexpr int shared_bytes = meta_bytes + stages * (a_bytes + b_bytes + scale_bytes);
+};
+
+// The hdlab:v7 Marlin reference for these two shapes uses two CTAs per physical SM.
+// Whole waves run data-parallel. Its last wave assigns contiguous K=64
+// intervals to CTAs. BF16 rounding can expose even a single changed FP32 sum.
+struct ReferenceWave {
+    int total_tiles;
+    int full_tiles;
+    int quota;
+};
+
+__device__ __forceinline__ ReferenceWave reference_wave(int blocks, int cols, int k_tiles, int grid) {
+    const int total = blocks * cols;
+    const int remainder = total % grid;
+    int full = total - remainder;
+    // A remainder of at most one third of a wave shares work with the preceding wave.
+    if (full && remainder && remainder * 3 <= grid) full -= grid;
+    return {total, full, max(1, ((total - full) * k_tiles + grid - 1) / grid)};
+}
+
+// The reference counts M tiles after padding to its own alignment. Preserve
+// the caller's token order when the two block sizes differ.
+__device__ __forceinline__ int2 reference_m_tiles(
+    const int32_t* sorted, const int32_t* experts, int blocks, int alignment,
+    int parent, int valid_slots, int ref_m) {
+    if (alignment == ref_m) return make_int2(parent, blocks);
+    int before = 0, total = 0;
+    if (alignment > ref_m) {
+        const int slices = alignment / ref_m;
+        for (int i = threadIdx.x % 32; i < blocks * slices; i += 32) {
+            const bool valid = static_cast<unsigned>(sorted[i * ref_m]) < static_cast<unsigned>(valid_slots);
+            before += valid && i < parent * slices;
+            total += valid;
+        }
+    } else {
+        // Two consecutive BM32 blocks of the same expert form one reference
+        // BM64 block. Count reference starts and identify the parent's block.
+        for (int i = threadIdx.x % 32; i < blocks; i += 32) {
+            const int expert = experts[i];
+            int first = i;
+            while (first > 0 && experts[first - 1] == expert) --first;
+            const bool start = expert >= 0 && ((i - first) % 2 == 0);
+            total += start;
+            before += start && i <= parent;
+        }
+    }
+    for (int d = 16; d; d >>= 1) {
+        before += __shfl_down_sync(0xffffffffu, before, d);
+        total += __shfl_down_sync(0xffffffffu, total, d);
+    }
+    return make_int2(__shfl_sync(0xffffffffu, before, 0) - (alignment < ref_m),
+                     __shfl_sync(0xffffffffu, total, 0));
+}
+
+template <int BM, bool FUSE_SWIGLU, int ALIGN = BM>
+__global__ __launch_bounds__(AdaptiveTile<BM>::threads, AdaptiveTile<BM>::min_ctas)
+void mxfp4_moe_adaptive16_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint4* __restrict__ B_marlin,
     const uint8_t* __restrict__ S_marlin,
@@ -162,63 +285,75 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
     int size_k,
     int top_k,
     int mul_topk_weights,
-    float swiglu_limit) {
-    constexpr int BM = 128;
+    float swiglu_limit, int ref_grid, int tail_bound, int ref_m) {
+    constexpr int M_TILES = BM / 16;
+    using Tile = AdaptiveTile<BM>;
+    constexpr int STAGES = Tile::stages;
+    constexpr int M_GROUP = Tile::group;
+    constexpr int ROWS_PER_COPY = Tile::threads / 8;
+    constexpr int A_CHUNKS = BM / ROWS_PER_COPY;
+    constexpr int N_FRAGMENTS = 4;
     constexpr int BK = 64;
-    constexpr int STAGES = 3;
-    constexpr int M_GROUP = 4;
+    constexpr int epilogue_bytes = FUSE_SWIGLU
+        ? BM * 72 * sizeof(uint16_t)
+        : BM * 136 * sizeof(uint16_t);
+    static_assert(epilogue_bytes <= Tile::shared_bytes - Tile::meta_bytes);
 
-    const int num_n_tiles = size_n >> 7;  // N / 128 (standalone: 128 cols; fused: 64 gate + 64 up)
+    const int num_n_tiles = size_n / 128;
     const int n_pad = num_tokens_post_padded[0];
-    const int valid_m_blocks = (n_pad + BM - 1) / BM;
+    const int aligned_blocks = (n_pad + ALIGN - 1) / ALIGN;
+    const int valid_m_blocks = aligned_blocks * (ALIGN / BM);
     const int total_valid = valid_m_blocks * num_n_tiles;
     const int pid = blockIdx.x;
     if (pid >= total_valid) return;
 
-    // Swizzle pid across (M_GROUP consecutive m_blocks) x (all num_n_tiles) for dual A + W L2 hit
+    // Group nearby M blocks while sweeping across the output columns.
     const int tiles_per_group = M_GROUP * num_n_tiles;
     const int group_id = pid / tiles_per_group;
     const int first_m = group_id * M_GROUP;
     const int group_m = min(M_GROUP, valid_m_blocks - first_m);
     const int in_group = pid - group_id * tiles_per_group;
-    const int m_blk = first_m + (in_group % group_m);
+    const int physical_m = first_m + (in_group % group_m);
+    const int m_blk = physical_m / (ALIGN / BM);
     const int n_tile = in_group / group_m;
 
+    if (ref_grid && m_blk >= aligned_blocks - tail_bound) {
+        const int2 ref = reference_m_tiles(sorted_token_ids, expert_ids, aligned_blocks, ALIGN, m_blk, size_m * top_k, ref_m);
+        const auto wave = reference_wave(ref.y, num_n_tiles, size_k / 64, ref_grid);
+        if (wave.full_tiles < wave.total_tiles && (ref.x + max(1, ALIGN / ref_m)) * num_n_tiles > wave.full_tiles)
+            return;
+    }
     const int expert_id = expert_ids[m_blk];
     if (expert_id < 0) return;
-
-    constexpr int META_BYTES = 1664;                 // 128*12 + 32B flags, 128B aligned
-    constexpr int A_STAGE_BYTES = BM * BK * 2;       // 16384 B
-    constexpr int B_STAGE_BYTES = 4 * 2 * 32 * 16;   // 4096 B
-    constexpr int S_STAGE_BYTES = 2 * 2 * 64;        // 256 B
 
     extern __shared__ uint8_t smem_raw[];
     int32_t* s_a_row = reinterpret_cast<int32_t*>(smem_raw);
     int32_t* s_c_row = s_a_row + BM;
-    float* s_tw = reinterpret_cast<float*>(s_c_row + BM);
-    int32_t* s_tile_valid = reinterpret_cast<int32_t*>(s_tw + BM);  // 8 flags (one per 16-row tile)
+    uint32_t* s_tw = reinterpret_cast<uint32_t*>(s_c_row + BM);
+    int32_t* s_tile_valid = reinterpret_cast<int32_t*>(s_tw + BM);
 
-    uint8_t* pipe_base = smem_raw + META_BYTES;
+    uint8_t* pipe_base = smem_raw + Tile::meta_bytes;
     uint16_t* s_A_base = reinterpret_cast<uint16_t*>(pipe_base);
-    uint4* s_B_base = reinterpret_cast<uint4*>(pipe_base + STAGES * A_STAGE_BYTES);
-    uint8_t* s_S_base = pipe_base + STAGES * (A_STAGE_BYTES + B_STAGE_BYTES);
+    uint4* s_B_base = reinterpret_cast<uint4*>(pipe_base + STAGES * Tile::a_bytes);
+    uint8_t* s_S_base = pipe_base + STAGES * (Tile::a_bytes + Tile::b_bytes);
 
-    const int tid = threadIdx.x;       // 0..255
-    const int warp_id = tid >> 5;      // 0..7
-    const int lane = tid & 31;         // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
     const int num_valid_slots = size_m * top_k;
 
     if (tid < BM) {
-        const int tok_slot = sorted_token_ids[m_blk * BM + tid];
+        const int tok_slot = sorted_token_ids[physical_m * BM + tid];
         const bool ok = (tok_slot >= 0 && tok_slot < num_valid_slots);
         if (ok) {
             s_a_row[tid] = (top_k == 1) ? tok_slot : (tok_slot / top_k);
             s_c_row[tid] = tok_slot;
-            s_tw[tid] = (mul_topk_weights && topk_weights != nullptr) ? topk_weights[tok_slot] : 1.0f;
+            const float tw = (mul_topk_weights && topk_weights) ? topk_weights[tok_slot] : 1.0f;
+            s_tw[tid] = pack_bf16x2(tw, tw);
         } else {
             s_a_row[tid] = -1;
             s_c_row[tid] = -1;
-            s_tw[tid] = 0.0f;
+            s_tw[tid] = 0;
         }
         const unsigned mask = __ballot_sync(0xFFFFFFFFu, ok);
         if (lane == 0) {
@@ -230,7 +365,7 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
 
     int active_mt = 0;
     #pragma unroll
-    for (int t = 7; t >= 0; --t) {
+    for (int t = M_TILES - 1; t >= 0; --t) {
         if (s_tile_valid[t]) {
             active_mt = t + 1;
             break;
@@ -248,28 +383,27 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
     const uint8_t* S_exp =
         S_marlin + static_cast<size_t>(expert_id) * static_cast<size_t>(size_k >> 5) * s_row_stride_u8;
 
-    const int inter_n64 = (size_n >> 7);
-    const int nt64_0 = FUSE_SWIGLU ? n_tile : (n_tile << 1);
-    const int nt64_1 = FUSE_SWIGLU ? (n_tile + inter_n64) : ((n_tile << 1) + 1);
+    const int nt64_0 = FUSE_SWIGLU ? n_tile : n_tile * 2;
+    const int nt64_1 = FUSE_SWIGLU ? n_tile + num_n_tiles : n_tile * 2 + 1;
 
-    // Precompute incremental A, B, S pointers (ZERO 64-bit multiplies inside K-loop)
-    const int a_r0 = tid >> 3;  // 0..31
+    // Each stage advances A, packed weights and scales by constant strides.
+    const int a_r0 = tid >> 3;
     const int a_c8 = tid & 7;
     const int a_swiz = a_c8 ^ (a_r0 & 7);
-    const __nv_bfloat16* a_ptrs[4];
-    int a_bytes[4];
-    uint32_t s_A_dst[4];
+    const __nv_bfloat16* a_ptrs[A_CHUNKS];
+    int a_bytes[A_CHUNKS];
+    uint32_t s_A_dst[A_CHUNKS];
     #pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        const int r = it * 32 + a_r0;
+    for (int it = 0; it < A_CHUNKS; ++it) {
+        const int r = it * ROWS_PER_COPY + a_r0;
         const int ar = s_a_row[r];
         a_ptrs[it] = (ar >= 0) ? (A + static_cast<size_t>(ar) * size_k + (a_c8 << 3)) : A;
         a_bytes[it] = (ar >= 0) ? 16 : 0;
         s_A_dst[it] = smem_u32(s_A_base + r * BK + (a_swiz << 3));
     }
 
-    const int b_kt_sub = warp_id >> 1;  // 0..3
-    const int b_ns = warp_id & 1;       // 0..1
+    const int b_kt_sub = warp_id / 2;
+    const int b_ns = warp_id % 2;
     const uint4* b_ptr =
         B_exp + static_cast<size_t>(b_kt_sub) * w_row_stride_u4 +
         static_cast<size_t>(b_ns ? nt64_1 : nt64_0) * 32 + lane;
@@ -278,23 +412,18 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
     const uint8_t* s_ptr = nullptr;
     uint32_t s_S_dst = 0;
     if (tid < 16) {
-        const int ks = tid >> 3;
-        const int ns = (tid >> 2) & 1;
+        const int ks = tid / 8;
+        const int ns = (tid >> 2) % 2;
         const int c16 = tid & 3;
         s_ptr = S_exp + static_cast<size_t>(ks) * s_row_stride_u8 +
                 static_cast<size_t>(ns ? nt64_1 : nt64_0) * 64 + (c16 << 4);
         s_S_dst = smem_u32(s_S_base + (ks * 2 + ns) * 64 + (c16 << 4));
     }
 
-    float acc[8][2][4];
-    #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        acc[m][0][0] = acc[m][0][1] = acc[m][0][2] = acc[m][0][3] = 0.0f;
-        acc[m][1][0] = acc[m][1][1] = acc[m][1][2] = acc[m][1][3] = 0.0f;
-    }
+    // Marlin accumulates the two K32 stripes independently before rounding.
+    float partial[2][M_TILES][N_FRAGMENTS][4] = {};
 
-    const int warp_ns = warp_id >> 2;  // 0..1
-    const int warp_j  = warp_id & 3;   // 0..3
+    const int warp_j = warp_id;
     const int col = lane >> 2;
     const int ld_r = lane & 15;
     const int ld_cs = lane >> 4;
@@ -303,19 +432,21 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
 
     auto run_mt = [&](auto mt_tag) {
         constexpr int MT = decltype(mt_tag)::value;
-        constexpr int A_CH = (MT + 1) / 2;
+        constexpr int A_CH = (MT * 16 + ROWS_PER_COPY - 1) / ROWS_PER_COPY;
 
         auto issue_next = [&](int stage) {
-            const uint32_t ao = stage * A_STAGE_BYTES;
+            const uint32_t ao = stage * Tile::a_bytes;
             #pragma unroll
             for (int it = 0; it < A_CH; ++it) {
                 cp_async_cg_16(s_A_dst[it] + ao, a_ptrs[it], a_bytes[it]);
                 a_ptrs[it] += BK;
             }
-            cp_async_cg_16_full(s_B_dst + stage * B_STAGE_BYTES, b_ptr);
+            cp_async_cg_16_full(s_B_dst + stage * Tile::b_bytes, b_ptr);
+            cp_async_cg_16_full(s_B_dst + stage * Tile::b_bytes + Tile::b_bytes / 2,
+                                b_ptr + 2 * w_row_stride_u4);
             b_ptr += w_k64_stride_u4;
             if (tid < 16) {
-                cp_async_cg_16_full(s_S_dst + stage * S_STAGE_BYTES, s_ptr);
+                cp_async_cg_16_full(s_S_dst + stage * Tile::scale_bytes, s_ptr);
                 s_ptr += s_k64_stride_u8;
             }
         };
@@ -326,9 +457,7 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
             cp_async_commit();
         }
 
-        int cur_stage = 0;
-        int wr_stage = STAGES - 1;
-        for (int kt = 0; kt < num_k_tiles; ++kt) {
+        auto step = [&](int kt, int cur_stage, int wr_stage) {
             cp_async_wait<STAGES - 2>();
             __syncthreads();
             if (kt + (STAGES - 1) < num_k_tiles) issue_next(wr_stage);
@@ -336,22 +465,17 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
 
             const uint16_t* s_A = s_A_base + cur_stage * (BM * BK);
             const uint4* s_B = s_B_base + cur_stage * (4 * 2 * 32);
-            const uint8_t* s_S = s_S_base + cur_stage * S_STAGE_BYTES;
+            const uint8_t* s_S = s_S_base + cur_stage * Tile::scale_bytes;
 
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                const uint8_t* sp = s_S + (ks * 2 + warp_ns) * 64;
-                const uint32_t e0_init = sp[s_off0];
-                const uint32_t e1_init = sp[s_off1];
-                const bool has_hi = ((e0_init | e1_init) > 128u);
-                const float f0 = e8m0_to_premul_scale(e0_init);
-                const float f1 = e8m0_to_premul_scale(e1_init);
-                const uint32_t w0 = reinterpret_cast<const uint32_t*>(
-                    s_B + ((ks * 2 + 0) * 2 + warp_ns) * 32 + lane)[warp_j];
-                const uint32_t w1 = reinterpret_cast<const uint32_t*>(
-                    s_B + ((ks * 2 + 1) * 2 + warp_ns) * 32 + lane)[warp_j];
-                uint32_t ws[2] = {w0, w1};
-
+                const uint8_t* sp = s_S + ks * 128;
+                uint32_t scales[N_FRAGMENTS];
+                #pragma unroll
+                for (int pair = 0; pair < N_FRAGMENTS / 2; ++pair) {
+                    scales[2 * pair]     = e8m0_bf16x2(sp[pair * 64 + s_off0]);
+                    scales[2 * pair + 1] = e8m0_bf16x2(sp[pair * 64 + s_off1]);
+                }
                 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const int k_step = (ks << 1) + sub;
@@ -361,21 +485,15 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
                         a_buf[0][0], a_buf[0][1], a_buf[0][2], a_buf[0][3],
                         smem_u32(s_A + ld_r * BK + (swiz_c << 3)));
 
-                    uint32_t b0_0, b1_0, b0_1, b1_1;
-                    unpack_marlin_fp4_u32_f32(ws[sub], f0, f1, b0_0, b1_0, b0_1, b1_1);
-                    if (__builtin_expect(has_hi, 0)) {
-                        const uint32_t he0 = sp[s_off0];
-                        const uint32_t he1 = sp[s_off1];
-                        if (he0 > 128u) {
-                            b0_0 = mul_bf16x2_pow2_hi(b0_0, he0);
-                            b1_0 = mul_bf16x2_pow2_hi(b1_0, he0);
-                        }
-                        if (he1 > 128u) {
-                            b0_1 = mul_bf16x2_pow2_hi(b0_1, he1);
-                            b1_1 = mul_bf16x2_pow2_hi(b1_1, he1);
-                        }
+                    uint32_t b[N_FRAGMENTS][2];
+                    #pragma unroll
+                    for (int pair = 0; pair < N_FRAGMENTS / 2; ++pair) {
+                        const uint4* words = s_B + (k_step * 2 + pair) * 32 + lane;
+                        const uint32_t w = reinterpret_cast<const uint32_t*>(words)[warp_j];
+                        unpack_fp4_pairs(w, scales[2 * pair], scales[2 * pair + 1],
+                                         b[2 * pair][0], b[2 * pair][1],
+                                         b[2 * pair + 1][0], b[2 * pair + 1][1]);
                     }
-
                     #pragma unroll
                     for (int m = 0; m < MT; ++m) {
                         const int cur = m & 1;
@@ -385,27 +503,33 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
                                 a_buf[nxt][0], a_buf[nxt][1], a_buf[nxt][2], a_buf[nxt][3],
                                 smem_u32(s_A + (((m + 1) << 4) + ld_r) * BK + (swiz_c << 3)));
                         }
-                        mma_m16n8k16_bf16(
-                            acc[m][0][0], acc[m][0][1], acc[m][0][2], acc[m][0][3],
-                            a_buf[cur][0], a_buf[cur][1], a_buf[cur][2], a_buf[cur][3], b0_0, b1_0);
-                        mma_m16n8k16_bf16(
-                            acc[m][1][0], acc[m][1][1], acc[m][1][2], acc[m][1][3],
-                            a_buf[cur][0], a_buf[cur][1], a_buf[cur][2], a_buf[cur][3], b0_1, b1_1);
+                        #pragma unroll
+                        for (int n = 0; n < N_FRAGMENTS; ++n) {
+                            mma_m16n8k16_bf16(
+                                partial[ks][m][n][0], partial[ks][m][n][1], partial[ks][m][n][2], partial[ks][m][n][3],
+                                a_buf[cur][0], a_buf[cur][1], a_buf[cur][2], a_buf[cur][3],
+                                b[n][0], b[n][1]);
+                        }
                     }
                 }
             }
-            cur_stage = (cur_stage + 1 == STAGES) ? 0 : (cur_stage + 1);
-            wr_stage  = (wr_stage  + 1 == STAGES) ? 0 : (wr_stage  + 1);
+        };
+        // Unroll a ring at a time so the SMEM stage offsets are immediates.
+        int kt = 0;
+        for (; kt + STAGES <= num_k_tiles; kt += STAGES) {
+            #pragma unroll
+            for (int st = 0; st < STAGES; ++st)
+                step(kt + st, st, (st + STAGES - 1) % STAGES);
         }
+        #pragma unroll
+        for (int st = 0; st < STAGES - 1; ++st)
+            if (kt + st < num_k_tiles)
+                step(kt + st, st, (st + STAGES - 1) % STAGES);
     };
 
     switch (active_mt) {
-        case 8: run_mt(std::integral_constant<int, 8>{}); break;
-        case 7: run_mt(std::integral_constant<int, 7>{}); break;
-        case 6: run_mt(std::integral_constant<int, 6>{}); break;
-        case 5: run_mt(std::integral_constant<int, 5>{}); break;
-        case 4: run_mt(std::integral_constant<int, 4>{}); break;
-        case 3: run_mt(std::integral_constant<int, 3>{}); break;
+        case 4: if constexpr (M_TILES >= 4) run_mt(std::integral_constant<int, 4>{}); break;
+        case 3: if constexpr (M_TILES >= 3) run_mt(std::integral_constant<int, 3>{}); break;
         case 2: run_mt(std::integral_constant<int, 2>{}); break;
         default: run_mt(std::integral_constant<int, 1>{}); break;
     }
@@ -413,110 +537,203 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
     cp_async_wait<0>();
     __syncthreads();
 
+    auto& acc = partial[0];
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m) {
+        #pragma unroll
+        for (int n = 0; n < N_FRAGMENTS; ++n) {
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                acc[m][n][h] += partial[1][m][n][h];
+            }
+        }
+    }
     const int active_rows = active_mt * 16;
     const int gid = lane >> 2;
     const int tid_in_g = lane & 3;
 
-    if constexpr (!FUSE_SWIGLU) {
-        constexpr int C_STRIDE = 136;
-        uint16_t* s_C = reinterpret_cast<uint16_t*>(pipe_base);
-        const int warp_n_off = warp_id * 16;
+    constexpr int COLS = FUSE_SWIGLU ? 64 : 128;
+    constexpr int STRIDE = COLS + 8;
+    uint16_t* out = reinterpret_cast<uint16_t*>(pipe_base);
+    const int warp_col = warp_id * 16;
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m) {
+        if (m >= active_mt) continue;
         #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            if (m < active_mt) {
-                const int r0 = (m << 4) + gid;
-                const int r1 = r0 + 8;
-                const float tw0 = mul_topk_weights ? s_tw[r0] : 1.0f;
-                const float tw1 = mul_topk_weights ? s_tw[r1] : 1.0f;
+        for (int h = 0; h < 2; ++h) {
+            const int row = m * 16 + gid + h * 8;
+            const uint32_t weight = mul_topk_weights ? s_tw[row] : 0;
+            #pragma unroll
+            for (int n = 0; n < (FUSE_SWIGLU ? 2 : N_FRAGMENTS); ++n) {
+                const int col = warp_col + (n % 2) * 8 + (n / 2) * 64 + tid_in_g * 2;
+                uint32_t value = marlin_output_pair(
+                    acc[m][n][2 * h], acc[m][n][2 * h + 1], weight, mul_topk_weights);
+                if constexpr (FUSE_SWIGLU) {
+                    const uint32_t up = marlin_output_pair(
+                        acc[m][n + 2][2 * h], acc[m][n + 2][2 * h + 1], weight, mul_topk_weights);
+                    value = swiglu_pair(value, up, swiglu_limit);
+                }
+                *reinterpret_cast<uint32_t*>(out + row * STRIDE + col) = value;
+            }
+        }
+    }
+    __syncthreads();
+
+    constexpr int THREADS_PER_ROW = COLS / 8;
+    const int out_col = (tid % THREADS_PER_ROW) * 8;
+    const int out_cols = FUSE_SWIGLU ? size_n / 2 : size_n;
+    for (int r = tid / THREADS_PER_ROW; r < active_rows; r += Tile::threads / THREADS_PER_ROW) {
+        const int row = s_c_row[r];
+        if (row >= 0) {
+            *reinterpret_cast<uint4*>(C + static_cast<size_t>(row) * out_cols + n_tile * COLS + out_col) =
+                *reinterpret_cast<const uint4*>(out + r * STRIDE + out_col);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+struct TailStage {
+    static constexpr int count = 3;
+    uint16_t a[32][64];
+    uint4 b[4][32];
+    uint8_t scale[2][64];
+};
+
+// Reproduce the serial FP32 reduction of the final Marlin wave. A warp owns
+// 16 rows and 16 columns of each projection. Gate and up can have different
+// split boundaries, so each visits its K intervals independently, last to first.
+template <bool FUSE_SWIGLU>
+__global__ __launch_bounds__(128, 3) void mxfp4_moe_reference_tail(
+    const __nv_bfloat16* __restrict__ A, const uint4* __restrict__ weights,
+    const uint8_t* __restrict__ scales, __nv_bfloat16* __restrict__ C,
+    const int32_t* sorted, const int32_t* experts, const int32_t* padded,
+    const float* topk_weights, int size_m, int size_n, int size_k,
+    int top_k, int weighted, float limit, int alignment, int ref_grid, int tail_bound, int ref_m) {
+    const int blocks = (padded[0] + alignment - 1) / alignment;
+    const int cols = size_n / 128;
+    const int slices = alignment / 32;
+    const int local_m = blockIdx.x / cols;
+    const int parent = max(0, blocks - tail_bound) + local_m / slices;
+    if (parent >= blocks || experts[parent] < 0) return;
+    const int slice = local_m % slices;
+    const int n_tile = blockIdx.x % cols;
+    const int slots = size_m * top_k;
+    const int k_tiles = size_k / 64;
+    const int2 compact = reference_m_tiles(sorted, experts, blocks, alignment, parent, slots, ref_m);
+    const auto wave = reference_wave(compact.y, cols, k_tiles, ref_grid);
+    if (wave.full_tiles == wave.total_tiles || (compact.x + max(1, alignment / ref_m)) * cols <= wave.full_tiles) return;
+
+    constexpr int STAGES = TailStage::count;
+    extern __shared__ uint8_t smem_raw[];
+    auto* pipe = reinterpret_cast<TailStage*>(smem_raw);
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int base_row = parent * alignment + slice * 32;
+    int slots_out[4];
+    uint32_t tw[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int slot = sorted[base_row + r * 8 + lane / 4];
+        slots_out[r] = static_cast<unsigned>(slot) < static_cast<unsigned>(slots) ? slot : -1;
+        const float v = weighted && slots_out[r] >= 0 && topk_weights ? topk_weights[slot] : 1.0f;
+        tw[r] = pack_bf16x2(v, v);
+    }
+    if (!__any_sync(0xffffffffu, slots_out[0] >= 0 || slots_out[1] >= 0 || slots_out[2] >= 0 || slots_out[3] >= 0)) return;
+    // All warps inspect identical rows, so the return above is CTA-uniform.
+    const __nv_bfloat16* a_src[2];
+    int bytes[2];
+    const int ar = tid / 8, ac = tid % 8;
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        int slot = sorted[base_row + m * 16 + ar];
+        const bool valid = static_cast<unsigned>(slot) < static_cast<unsigned>(slots);
+        a_src[m] = valid ? A + static_cast<size_t>(slot / top_k) * size_k + ac * 8 : A;
+        bytes[m] = valid ? 16 : 0;
+    }
+    const int expert = experts[parent];
+    const size_t stride = size_n / 2;
+    weights += static_cast<size_t>(expert) * (size_k / 16) * stride;
+    scales += static_cast<size_t>(expert) * (size_k / 32) * size_n;
+    const int so = (lane / 4) * 8 + ((warp & 2) << 1) + (warp & 1);
+    uint32_t gate[2][4];
+    #pragma unroll 1
+    for (int p = 0; p < 2; ++p) {
+        const int n64 = FUSE_SWIGLU ? n_tile + p * cols : 2 * n_tile + p;
+        const int tile = (compact.x + slice * 32 / ref_m) * cols + n64 / 2;
+        const int offset = (tile - wave.full_tiles) * k_tiles;
+        const uint4* b_src = weights + warp * stride + n64 * 32 + lane;
+        const uint8_t* s_src = scales + ((tid % 8) / 4) * size_n + n64 * 64 + (tid % 4) * 16;
+        auto issue = [&](int st, int kt) {
+            #pragma unroll
+            for (int m = 0; m < 2; ++m)
+                cp_async_cg_16(smem_u32(&pipe[st].a[m * 16 + ar][(ac ^ (ar & 7)) * 8]),
+                               a_src[m] + kt * 64, bytes[m]);
+            cp_async_cg_16_full(smem_u32(&pipe[st].b[warp][lane]), b_src + kt * 4 * stride);
+            if (tid < 8)
+                cp_async_cg_16_full(smem_u32(&pipe[st].scale[tid / 4][(tid % 4) * 16]), s_src + kt * 2 * size_n);
+        };
+        float sum[2][2][4] = {};
+        for (int end = k_tiles; end > 0;) {
+            const int begin = tile < wave.full_tiles ? 0 :
+                max(0, ((offset + end - 1) / wave.quota) * wave.quota - offset);
+            float acc[2][2][2][4] = {};
+            #pragma unroll
+            for (int st = 0; st < STAGES - 1; ++st) {
+                if (begin + st < end) issue(st, begin + st);
+                cp_async_commit();
+            }
+            int st = 0;
+            for (int kt = begin; kt < end; ++kt) {
+                cp_async_wait<STAGES - 2>();
+                __syncthreads();
+                if (kt + STAGES - 1 < end) issue((st + STAGES - 1) % STAGES, kt + STAGES - 1);
+                cp_async_commit();
                 #pragma unroll
-                for (int n = 0; n < 2; ++n) {
-                    const int c_off = warp_n_off + (n << 3) + (tid_in_g << 1);
-                    *reinterpret_cast<uint32_t*>(s_C + r0 * C_STRIDE + c_off) =
-                        pack_bf16x2(acc[m][n][0] * tw0, acc[m][n][1] * tw0);
-                    *reinterpret_cast<uint32_t*>(s_C + r1 * C_STRIDE + c_off) =
-                        pack_bf16x2(acc[m][n][2] * tw1, acc[m][n][3] * tw1);
-                }
-            }
-        }
-        __syncthreads();
-
-        const int n_base = n_tile * 128;
-        const int rr = tid >> 4;
-        const int cc = tid & 15;
-        for (int rb = 0; rb < active_rows; rb += 16) {
-            const int r = rb + rr;
-            const int c_row = s_c_row[r];
-            if (c_row >= 0) {
-                *reinterpret_cast<uint4*>(C + static_cast<size_t>(c_row) * size_n + n_base + (cc << 3)) =
-                    *reinterpret_cast<const uint4*>(s_C + r * C_STRIDE + (cc << 3));
-            }
-        }
-    } else {
-        constexpr int G_STRIDE = 66;
-        constexpr int O_STRIDE = 72;
-        constexpr int GATE_BYTES = ((128 * G_STRIDE * 4 + 127) / 128) * 128;
-        float* s_gate = reinterpret_cast<float*>(pipe_base);
-        uint16_t* s_out = reinterpret_cast<uint16_t*>(pipe_base + GATE_BYTES);
-        const int half_n_off = (warp_id & 3) * 16;
-
-        if (warp_id < 4) {
-            #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                if (m < active_mt) {
-                    const int r0 = (m << 4) + gid;
-                    const int r1 = r0 + 8;
+                for (int ks = 0; ks < 2; ++ks) {
+                    const uint32_t f0 = e8m0_bf16x2(pipe[st].scale[ks][so]);
+                    const uint32_t f1 = e8m0_bf16x2(pipe[st].scale[ks][so + 2]);
                     #pragma unroll
-                    for (int n = 0; n < 2; ++n) {
-                        const int c_off = half_n_off + (n << 3) + (tid_in_g << 1);
-                        s_gate[r0 * G_STRIDE + c_off + 0] = acc[m][n][0];
-                        s_gate[r0 * G_STRIDE + c_off + 1] = acc[m][n][1];
-                        s_gate[r1 * G_STRIDE + c_off + 0] = acc[m][n][2];
-                        s_gate[r1 * G_STRIDE + c_off + 1] = acc[m][n][3];
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int k = 2 * ks + sub;
+                        uint32_t b[2][2];
+                        unpack_fp4_pairs(reinterpret_cast<const uint32_t*>(&pipe[st].b[k][lane])[warp], f0, f1,
+                                         b[0][0], b[0][1], b[1][0], b[1][1]);
+                        #pragma unroll
+                        for (int m = 0; m < 2; ++m) {
+                            uint32_t aa[4];
+                            const int row = 16 * m + lane % 16;
+                            const int col = ((2 * k + lane / 16) ^ (lane % 8)) * 8;
+                            ldmatrix_x4(aa[0], aa[1], aa[2], aa[3], smem_u32(&pipe[st].a[row][col]));
+                            #pragma unroll
+                            for (int n = 0; n < 2; ++n)
+                                mma_m16n8k16_bf16(acc[ks][m][n][0], acc[ks][m][n][1], acc[ks][m][n][2], acc[ks][m][n][3],
+                                                  aa[0], aa[1], aa[2], aa[3], b[n][0], b[n][1]);
+                        }
                     }
                 }
+                st = (st + 1) % STAGES;
             }
-        }
-        __syncthreads();
-
-        if (warp_id >= 4) {
+            cp_async_wait<0>();
+            __syncthreads();
             #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                if (m < active_mt) {
-                    const int r0 = (m << 4) + gid;
-                    const int r1 = r0 + 8;
-                    const float tw0 = mul_topk_weights ? s_tw[r0] : 1.0f;
-                    const float tw1 = mul_topk_weights ? s_tw[r1] : 1.0f;
-                    #pragma unroll
-                    for (int n = 0; n < 2; ++n) {
-                        const int c_off = half_n_off + (n << 3) + (tid_in_g << 1);
-                        const float g00 = s_gate[r0 * G_STRIDE + c_off + 0] * tw0;
-                        const float g01 = s_gate[r0 * G_STRIDE + c_off + 1] * tw0;
-                        const float g10 = s_gate[r1 * G_STRIDE + c_off + 0] * tw1;
-                        const float g11 = s_gate[r1 * G_STRIDE + c_off + 1] * tw1;
-                        *reinterpret_cast<uint32_t*>(s_out + r0 * O_STRIDE + c_off) = pack_bf16x2(
-                            swiglu_clamp_f32(g00, acc[m][n][0] * tw0, swiglu_limit),
-                            swiglu_clamp_f32(g01, acc[m][n][1] * tw0, swiglu_limit));
-                        *reinterpret_cast<uint32_t*>(s_out + r1 * O_STRIDE + c_off) = pack_bf16x2(
-                            swiglu_clamp_f32(g10, acc[m][n][2] * tw1, swiglu_limit),
-                            swiglu_clamp_f32(g11, acc[m][n][3] * tw1, swiglu_limit));
-                    }
-                }
-            }
+            for (int m = 0; m < 2; ++m)
+                for (int n = 0; n < 2; ++n)
+                    for (int h = 0; h < 4; ++h)
+                        sum[m][n][h] += acc[0][m][n][h] + acc[1][m][n][h];
+            end = begin;
         }
-        __syncthreads();
-
-        const int inter_size = size_n >> 1;
-        const int n_base = n_tile * 64;
-        const int rr = tid >> 3;
-        const int cc = tid & 7;
-        for (int rb = 0; rb < active_rows; rb += 32) {
-            const int r = rb + rr;
-            if (r < active_rows) {
-                const int c_row = s_c_row[r];
-                if (c_row >= 0) {
-                    *reinterpret_cast<uint4*>(
-                        C + static_cast<size_t>(c_row) * inter_size + n_base + (cc << 3)) =
-                        *reinterpret_cast<const uint4*>(s_out + r * O_STRIDE + (cc << 3));
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float* pair = &sum[r / 2][n][2 * (r % 2)];
+                uint32_t v = marlin_output_pair(pair[0], pair[1], tw[r], weighted);
+                if (FUSE_SWIGLU && p == 0) {
+                    gate[n][r] = v;
+                } else if (slots_out[r] >= 0) {
+                    if constexpr (FUSE_SWIGLU) v = swiglu_pair(gate[n][r], v, limit);
+                    const int col = (FUSE_SWIGLU ? n_tile : n64) * 64 + warp * 16 + n * 8 + (lane % 4) * 2;
+                    const int out_cols = FUSE_SWIGLU ? size_n / 2 : size_n;
+                    *reinterpret_cast<uint32_t*>(C + static_cast<size_t>(slots_out[r]) * out_cols + col) = v;
                 }
             }
         }
@@ -524,7 +741,7 @@ __global__ __launch_bounds__(256, 2) void mxfp4_moe_adaptive16_bm128_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2 (Drop-In BM=64/32/16): Zero-64bit-Kloop, 4-Stage cp.async.cg
+// Kernel 2 (BM16 fallback): Zero-64bit-Kloop, 4-Stage cp.async.cg
 // ---------------------------------------------------------------------------
 template <int BM, int BN, int STAGES, bool FUSE_SWIGLU, int MIN_BLOCKS>
 __global__ __launch_bounds__((BN / 32) * 32, MIN_BLOCKS) void mxfp4_moe_standard_kernel(
@@ -1211,28 +1428,67 @@ static int ensure_dynamic_smem(KernelT kernel, int smem_bytes, bool (&configured
     return 0;
 }
 
-template <bool FUSE_SWIGLU>
-static int launch_adaptive16_bm128(
+template <int BM, bool FUSE_SWIGLU>
+static int launch_adaptive16(
     const void* a, const void* b_q_weight, const void* b_scales, void* c,
     const int32_t* sorted_token_ids, const int32_t* expert_ids,
     const int32_t* num_tokens_post_padded, const float* topk_weights,
     int size_m, int size_n, int size_k, int max_m_blocks,
     int top_k, int mul_topk_weights, float swiglu_limit, cudaStream_t stream) {
-    static bool configured[16] = {false};
-    constexpr int smem_bytes = 1664 + 3 * (16384 + 4096 + 256);  // 63872 B (2 CTAs/SM on SM80)
-    int rc = ensure_dynamic_smem(
-        mxfp4_moe_adaptive16_bm128_kernel<FUSE_SWIGLU>, smem_bytes, configured);
+    constexpr int TILE_M = BM == 128 ? 64 : BM;
+    const bool reference_shape = FUSE_SWIGLU
+        ? size_k == 5120 && size_n == 3072 && top_k == 6 && !mul_topk_weights
+        : size_k == 1536 && size_n == 5120 && top_k == 1 && mul_topk_weights;
+    // hdlab:v7 caps Marlin's prefill block at 32 for these EP4 shapes
+    // through M=2048. w2 sees the flattened six-expert activation.
+    const int tokens = FUSE_SWIGLU ? size_m : size_m / 6;
+    const int ref_m = tokens > 2048 ? 64 : 32;
+    int ref_grid = 0, tail_blocks = 0;
+    if (reference_shape) {
+        int dev, sms;
+        cudaError_t err = cudaGetDevice(&dev);
+        if (err != cudaSuccess) return static_cast<int>(err);
+        static thread_local int cache[16] = {};
+        if (dev < 16 && cache[dev]) {
+            sms = cache[dev];
+        } else {
+            err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            if (err != cudaSuccess) return static_cast<int>(err);
+            if (dev < 16) cache[dev] = sms;
+        }
+        ref_grid = 2 * sms;
+        // Allow an initial half-tile when two caller blocks share a reference tile.
+        const int reference_rows = (2 * ref_grid + size_n / 128 - 1) / (size_n / 128);
+        tail_blocks = BM < ref_m ? 2 * reference_rows + 1 : reference_rows;
+    }
+    static thread_local bool configured[16] = {false};
+    constexpr int smem_bytes = AdaptiveTile<TILE_M>::shared_bytes;
+    int rc = ensure_dynamic_smem(mxfp4_moe_adaptive16_kernel<TILE_M, FUSE_SWIGLU, BM>, smem_bytes, configured);
     if (rc != 0) return rc;
-    const int grid = max_m_blocks * (size_n >> 7);
-    if (grid <= 0) return 0;
-    mxfp4_moe_adaptive16_bm128_kernel<FUSE_SWIGLU><<<grid, 256, smem_bytes, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(a),
-        reinterpret_cast<const uint4*>(b_q_weight),
-        reinterpret_cast<const uint8_t*>(b_scales),
-        reinterpret_cast<__nv_bfloat16*>(c),
-        sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
-        size_m, size_n, size_k, top_k, mul_topk_weights, swiglu_limit);
-    return static_cast<int>(cudaGetLastError());
+    const int cols = size_n / 128;
+    mxfp4_moe_adaptive16_kernel<TILE_M, FUSE_SWIGLU, BM>
+        <<<max_m_blocks * (BM / TILE_M) * cols, AdaptiveTile<TILE_M>::threads, smem_bytes, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(a),
+            reinterpret_cast<const uint4*>(b_q_weight),
+            reinterpret_cast<const uint8_t*>(b_scales),
+            reinterpret_cast<__nv_bfloat16*>(c),
+            sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
+            size_m, size_n, size_k, top_k, mul_topk_weights, swiglu_limit, ref_grid, tail_blocks, ref_m);
+    rc = static_cast<int>(cudaGetLastError());
+    if (rc != 0) return rc;
+    if (tail_blocks) {
+        const int blocks = (max_m_blocks < tail_blocks ? max_m_blocks : tail_blocks) * (BM / 32);
+        mxfp4_moe_reference_tail<FUSE_SWIGLU>
+            <<<blocks * cols, 128, TailStage::count * sizeof(TailStage), stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(a),
+                reinterpret_cast<const uint4*>(b_q_weight),
+                reinterpret_cast<const uint8_t*>(b_scales),
+                reinterpret_cast<__nv_bfloat16*>(c),
+                sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
+                size_m, size_n, size_k, top_k, mul_topk_weights, swiglu_limit, BM, ref_grid, tail_blocks, ref_m);
+        return static_cast<int>(cudaGetLastError());
+    }
+    return 0;
 }
 
 template <int BM, int BN, int STAGES, bool FUSE_SWIGLU, int MIN_BLOCKS>
@@ -1275,7 +1531,7 @@ extern "C" {
 //   b_q_weight     : [E, size_k / 16, size_n * 2] int32 (Marlin 4-bit FP4 layout)
 //   b_scales       : [E, size_k / 32, size_n] uint8 (float8_e8m0fnu, Marlin permuted)
 //   C              : [size_m * top_k, size_n] bfloat16
-//   moe_block_size : 16, 32, 64, or 128 (128 recommended for prefill via Adaptive-16)
+//   moe_block_size : 16, 32, 64, or 128 (adaptive 16-row prefill for 32/64/128)
 int sm80_mxfp4_moe_gemm(
     const void* a,
     const void* b_q_weight,
@@ -1297,31 +1553,19 @@ int sm80_mxfp4_moe_gemm(
     if ((size_n & 127) != 0 || (size_k & 63) != 0) return -2;
 
     if (moe_block_size == 128) {
-        return launch_adaptive16_bm128<false>(
+        return launch_adaptive16<128, false>(
             a, b_q_weight, b_scales, c, sorted_token_ids, expert_ids,
             num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
             max_m_blocks, top_k, mul_topk_weights, 0.0f, stream);
     }
     if (moe_block_size == 64) {
-        if ((size_n & 255) == 0) {
-            return launch_standard<64, 256, 4, false, 2>(
-                a, b_q_weight, b_scales, c, sorted_token_ids, expert_ids,
-                num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
-                max_m_blocks, top_k, mul_topk_weights, 0.0f, stream);
-        }
-        return launch_standard<64, 128, 4, false, 3>(
+        return launch_adaptive16<64, false>(
             a, b_q_weight, b_scales, c, sorted_token_ids, expert_ids,
             num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
             max_m_blocks, top_k, mul_topk_weights, 0.0f, stream);
     }
     if (moe_block_size == 32) {
-        if ((size_n & 255) == 0) {
-            return launch_standard<32, 256, 4, false, 2>(
-                a, b_q_weight, b_scales, c, sorted_token_ids, expert_ids,
-                num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
-                max_m_blocks, top_k, mul_topk_weights, 0.0f, stream);
-        }
-        return launch_standard<32, 128, 4, false, 4>(
+        return launch_adaptive16<32, false>(
             a, b_q_weight, b_scales, c, sorted_token_ids, expert_ids,
             num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
             max_m_blocks, top_k, mul_topk_weights, 0.0f, stream);
@@ -1341,7 +1585,7 @@ int sm80_mxfp4_moe_gemm(
 //   b_scales       : [E, size_k / 32, 2 * I] uint8 (float8_e8m0fnu, Marlin permuted)
 //   out_inter2     : [size_m * top_k, I] bfloat16
 //   size_n         : 2 * I (must be multiple of 128, i.e., I multiple of 64)
-//   moe_block_size : 16, 32, 64, or 128 (128 recommended for prefill via Adaptive-16)
+//   moe_block_size : 16, 32, 64, or 128 (adaptive 16-row prefill for 32/64/128)
 //   swiglu_limit   : <= 0 disables clamp; > 0 clamps gate <= limit and up in [-limit, limit]
 int sm80_mxfp4_moe_w13_swiglu(
     const void* a,
@@ -1365,31 +1609,19 @@ int sm80_mxfp4_moe_w13_swiglu(
     if ((size_n & 127) != 0 || (size_k & 63) != 0) return -2;
 
     if (moe_block_size == 128) {
-        return launch_adaptive16_bm128<true>(
+        return launch_adaptive16<128, true>(
             a, b_q_weight, b_scales, out_inter2, sorted_token_ids, expert_ids,
             num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
             max_m_blocks, top_k, mul_topk_weights, swiglu_limit, stream);
     }
     if (moe_block_size == 64) {
-        if ((size_n & 255) == 0) {
-            return launch_standard<64, 256, 4, true, 2>(
-                a, b_q_weight, b_scales, out_inter2, sorted_token_ids, expert_ids,
-                num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
-                max_m_blocks, top_k, mul_topk_weights, swiglu_limit, stream);
-        }
-        return launch_standard<64, 128, 4, true, 3>(
+        return launch_adaptive16<64, true>(
             a, b_q_weight, b_scales, out_inter2, sorted_token_ids, expert_ids,
             num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
             max_m_blocks, top_k, mul_topk_weights, swiglu_limit, stream);
     }
     if (moe_block_size == 32) {
-        if ((size_n & 255) == 0) {
-            return launch_standard<32, 256, 4, true, 2>(
-                a, b_q_weight, b_scales, out_inter2, sorted_token_ids, expert_ids,
-                num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
-                max_m_blocks, top_k, mul_topk_weights, swiglu_limit, stream);
-        }
-        return launch_standard<32, 128, 4, true, 4>(
+        return launch_adaptive16<32, true>(
             a, b_q_weight, b_scales, out_inter2, sorted_token_ids, expert_ids,
             num_tokens_post_padded, topk_weights, size_m, size_n, size_k,
             max_m_blocks, top_k, mul_topk_weights, swiglu_limit, stream);

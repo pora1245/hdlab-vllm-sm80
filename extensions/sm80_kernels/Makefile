@@ -11,7 +11,7 @@ OBJS := $(SRCS:.cu=.o)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 libsm80_kernels.so: $(OBJS)
-	$(NVCC) $(NVCCFLAGS) -shared $(OBJS) -lcublas -o $@
+	$(NVCC) $(NVCCFLAGS) -shared $(OBJS) -lcublas -lcublasLt -o $@
 
 clean:
 	rm -f $(OBJS) libsm80_kernels.so
