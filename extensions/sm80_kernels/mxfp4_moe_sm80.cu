@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room SM80+ MXFP4 MoE kernels (Adaptive-16 large-M + chunk=8 small-M EP4 decode).
+// Clean-room SM80+ MXFP4 MoE kernels for small-M, grouped mid-M and adaptive prefill.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <type_traits>
+#include <algorithm>
 #include <cstddef>
 #include "sm80_common.cuh"
 
@@ -190,6 +191,7 @@ __device__ __forceinline__ uint32_t swiglu_pair(uint32_t gate, uint32_t up, floa
     return pack_bf16x2(lo, hi);
 }
 
+template <bool Prescaled = false>
 __device__ __forceinline__ void unpack_fp4_pairs(
     uint32_t w, uint32_t sc0, uint32_t sc1,
     uint32_t& b0_0, uint32_t& b1_0, uint32_t& b0_1, uint32_t& b1_1) {
@@ -197,19 +199,22 @@ __device__ __forceinline__ void unpack_fp4_pairs(
     const uint32_t r1 = lop3_ea(w << 2,  0x01C001C0u, (w << 8)  & 0x80008000u);
     const uint32_t r2 = lop3_ea(w >> 2,  0x01C001C0u, (w << 4)  & 0x80008000u);
     const uint32_t r3 = lop3_ea(w >> 6,  0x01C001C0u, w         & 0x80008000u);
-    b0_0 = scale_fp4_pair(r0, sc0);
-    b1_0 = scale_fp4_pair(r1, sc0);
-    b0_1 = scale_fp4_pair(r2, sc1);
-    b1_1 = scale_fp4_pair(r3, sc1);
+    auto scale = [](uint32_t raw, uint32_t sc) {
+        if constexpr (Prescaled) return mul_bf16x2(raw, sc);
+        return scale_fp4_pair(raw, sc);
+    };
+    b0_0 = scale(r0, sc0);
+    b1_0 = scale(r1, sc0);
+    b0_1 = scale(r2, sc1);
+    b1_1 = scale(r3, sc1);
 }
 
 template <int BM>
 struct AdaptiveTile {
-    static_assert(BM == 32 || BM == 64);
+    static_assert(BM == 16 || BM == 32 || BM == 64);
     static constexpr int threads = 128;
     static constexpr int min_ctas = BM == 64 ? 2 : 4;
     static constexpr int stages = BM == 32 ? 4 : 3;
-    static constexpr int group = 4;
     static constexpr int meta_bytes = ((BM * 12 + (BM / 16) * 4 + 127) / 128) * 128;
     static constexpr int a_bytes = BM * 64 * 2;
     static constexpr int b_bytes = 4 * 2 * 32 * sizeof(uint4);
@@ -269,27 +274,24 @@ __device__ __forceinline__ int2 reference_m_tiles(
                      __shfl_sync(0xffffffffu, total, 0));
 }
 
-template <int BM, bool FUSE_SWIGLU, int ALIGN = BM>
-__global__ __launch_bounds__(AdaptiveTile<BM>::threads, AdaptiveTile<BM>::min_ctas)
-void mxfp4_moe_adaptive16_kernel(
+template <int BM, bool FUSE_SWIGLU>
+__device__ __forceinline__ void adaptive16_tile(
     const __nv_bfloat16* __restrict__ A,
     const uint4* __restrict__ B_marlin,
     const uint8_t* __restrict__ S_marlin,
     __nv_bfloat16* __restrict__ C,
     const int32_t* __restrict__ sorted_token_ids,
-    const int32_t* __restrict__ expert_ids,
-    const int32_t* __restrict__ num_tokens_post_padded,
+    int physical_m, int n_tile, int expert_id,
     const float* __restrict__ topk_weights,
     int size_m,
     int size_n,
     int size_k,
     int top_k,
     int mul_topk_weights,
-    float swiglu_limit, int ref_grid, int tail_bound, int ref_m) {
+    float swiglu_limit) {
     constexpr int M_TILES = BM / 16;
     using Tile = AdaptiveTile<BM>;
     constexpr int STAGES = Tile::stages;
-    constexpr int M_GROUP = Tile::group;
     constexpr int ROWS_PER_COPY = Tile::threads / 8;
     constexpr int A_CHUNKS = BM / ROWS_PER_COPY;
     constexpr int N_FRAGMENTS = 4;
@@ -300,32 +302,6 @@ void mxfp4_moe_adaptive16_kernel(
     static_assert(epilogue_bytes <= Tile::shared_bytes - Tile::meta_bytes);
 
     const int num_n_tiles = size_n / 128;
-    const int n_pad = num_tokens_post_padded[0];
-    const int aligned_blocks = (n_pad + ALIGN - 1) / ALIGN;
-    const int valid_m_blocks = aligned_blocks * (ALIGN / BM);
-    const int total_valid = valid_m_blocks * num_n_tiles;
-    const int pid = blockIdx.x;
-    if (pid >= total_valid) return;
-
-    // Group nearby M blocks while sweeping across the output columns.
-    const int tiles_per_group = M_GROUP * num_n_tiles;
-    const int group_id = pid / tiles_per_group;
-    const int first_m = group_id * M_GROUP;
-    const int group_m = min(M_GROUP, valid_m_blocks - first_m);
-    const int in_group = pid - group_id * tiles_per_group;
-    const int physical_m = first_m + (in_group % group_m);
-    const int m_blk = physical_m / (ALIGN / BM);
-    const int n_tile = in_group / group_m;
-
-    if (ref_grid && m_blk >= aligned_blocks - tail_bound) {
-        const int2 ref = reference_m_tiles(sorted_token_ids, expert_ids, aligned_blocks, ALIGN, m_blk, size_m * top_k, ref_m);
-        const auto wave = reference_wave(ref.y, num_n_tiles, size_k / 64, ref_grid);
-        if (wave.full_tiles < wave.total_tiles && (ref.x + max(1, ALIGN / ref_m)) * num_n_tiles > wave.full_tiles)
-            return;
-    }
-    const int expert_id = expert_ids[m_blk];
-    if (expert_id < 0) return;
-
     extern __shared__ uint8_t smem_raw[];
     int32_t* s_a_row = reinterpret_cast<int32_t*>(smem_raw);
     int32_t* s_c_row = s_a_row + BM;
@@ -355,23 +331,28 @@ void mxfp4_moe_adaptive16_kernel(
             s_c_row[tid] = -1;
             s_tw[tid] = 0;
         }
-        const unsigned mask = __ballot_sync(0xFFFFFFFFu, ok);
-        if (lane == 0) {
-            s_tile_valid[warp_id * 2 + 0] = ((mask & 0xFFFFu) != 0u) ? 1 : 0;
-            s_tile_valid[warp_id * 2 + 1] = ((mask >> 16) != 0u) ? 1 : 0;
+        if constexpr (BM > 16) {
+            const unsigned mask = __ballot_sync(0xFFFFFFFFu, ok);
+            if (lane == 0) {
+                s_tile_valid[warp_id * 2] = (mask & 0xFFFFu) != 0;
+                s_tile_valid[warp_id * 2 + 1] = (mask >> 16) != 0;
+            }
         }
     }
     __syncthreads();
 
-    int active_mt = 0;
-    #pragma unroll
-    for (int t = M_TILES - 1; t >= 0; --t) {
-        if (s_tile_valid[t]) {
-            active_mt = t + 1;
-            break;
+    int active_mt = 1;
+    if constexpr (BM > 16) {
+        active_mt = 0;
+        #pragma unroll
+        for (int t = M_TILES - 1; t >= 0; --t) {
+            if (s_tile_valid[t]) {
+                active_mt = t + 1;
+                break;
+            }
         }
+        if (!active_mt) return;
     }
-    if (active_mt == 0) return;
 
     const int num_k_tiles = size_k >> 6;
     const size_t w_row_stride_u4 = static_cast<size_t>(size_n >> 1);
@@ -530,7 +511,7 @@ void mxfp4_moe_adaptive16_kernel(
     switch (active_mt) {
         case 4: if constexpr (M_TILES >= 4) run_mt(std::integral_constant<int, 4>{}); break;
         case 3: if constexpr (M_TILES >= 3) run_mt(std::integral_constant<int, 3>{}); break;
-        case 2: run_mt(std::integral_constant<int, 2>{}); break;
+        case 2: if constexpr (M_TILES >= 2) run_mt(std::integral_constant<int, 2>{}); break;
         default: run_mt(std::integral_constant<int, 1>{}); break;
     }
 
@@ -589,6 +570,56 @@ void mxfp4_moe_adaptive16_kernel(
                 *reinterpret_cast<const uint4*>(out + r * STRIDE + out_col);
         }
     }
+}
+
+template <int BM, bool FUSE_SWIGLU, int ALIGN = BM>
+__global__ __launch_bounds__(AdaptiveTile<BM>::threads, AdaptiveTile<BM>::min_ctas)
+void mxfp4_moe_adaptive16_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint4* __restrict__ B_marlin,
+    const uint8_t* __restrict__ S_marlin,
+    __nv_bfloat16* __restrict__ C,
+    const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    const float* __restrict__ topk_weights,
+    int size_m,
+    int size_n,
+    int size_k,
+    int top_k,
+    int mul_topk_weights,
+    float swiglu_limit, int ref_grid, int tail_bound, int ref_m) {
+    constexpr int M_GROUP = 4;
+    const int num_n_tiles = size_n / 128;
+    const int n_pad = num_tokens_post_padded[0];
+    const int pid = blockIdx.x;
+    const int aligned_blocks = (n_pad + ALIGN - 1) / ALIGN;
+    const int valid_m_blocks = aligned_blocks * (ALIGN / BM);
+    const int total_valid = valid_m_blocks * num_n_tiles;
+    if (pid >= total_valid) return;
+
+    // Group nearby M blocks while sweeping across the output columns.
+    const int tiles_per_group = M_GROUP * num_n_tiles;
+    const int group_id = pid / tiles_per_group;
+    const int first_m = group_id * M_GROUP;
+    const int group_m = min(M_GROUP, valid_m_blocks - first_m);
+    const int in_group = pid - group_id * tiles_per_group;
+    const int physical_m = first_m + (in_group % group_m);
+    const int m_blk = physical_m / (ALIGN / BM);
+    const int n_tile = in_group / group_m;
+
+    if (ref_grid && m_blk >= aligned_blocks - tail_bound) {
+        const int2 ref = reference_m_tiles(sorted_token_ids, expert_ids, aligned_blocks, ALIGN, m_blk, size_m * top_k, ref_m);
+        const auto wave = reference_wave(ref.y, num_n_tiles, size_k / 64, ref_grid);
+        if (wave.full_tiles < wave.total_tiles && (ref.x + max(1, ALIGN / ref_m)) * num_n_tiles > wave.full_tiles)
+            return;
+    }
+    const int expert_id = expert_ids[m_blk];
+    if (expert_id < 0) return;
+
+    adaptive16_tile<BM, FUSE_SWIGLU>(
+        A, B_marlin, S_marlin, C, sorted_token_ids, physical_m, n_tile, expert_id, topk_weights,
+        size_m, size_n, size_k, top_k, mul_topk_weights, swiglu_limit);
 }
 
 // ---------------------------------------------------------------------------
@@ -1890,7 +1921,7 @@ __device__ __forceinline__ void unpack(uint32_t w, uint32_t e0, uint32_t e1, uin
 }
 // Transpose the product: sixteen weight columns form the m16 operand;
 // up to eight routed rows occupy the n8 operand. Two K=16 steps share one
-// UE8M0 scale load. Adjacent gate warps cover adjacent 64-column tiles.
+// UE8M0 scale load.
 template <int K, int N, int WK, int COLUMN_WARPS = 1>
 __device__ __forceinline__ void dot(const __nv_bfloat16* __restrict__ x, const uint4* __restrict__ w,
                                     const uint8_t* __restrict__ s, int nt, float (&a)[4][4], int kb = 0,
@@ -1911,11 +1942,12 @@ __device__ __forceinline__ void dot(const __nv_bfloat16* __restrict__ x, const u
             b1[sub] = *reinterpret_cast<const uint32_t*>(x + (k + sub) * 16 + 2 * t + 8);
         }
         int tile = nt;
-        uint4 v0 = load4(w + k * (N / 2) + tile * 32 + lane),
-              v1 = load4(w + (k + 1) * (N / 2) + tile * 32 + lane);
-        uint2 scales = *reinterpret_cast<const uint2*>(s + (k >> 1) * N + tile * 64 + q * 8);
+        uint4 v0 = load4(w + size_t(k) * (N / 2) + tile * 32 + lane),
+              v1 = load4(w + size_t(k + 1) * (N / 2) + tile * 32 + lane);
+        uint2 scales = *reinterpret_cast<const uint2*>(s + size_t(k >> 1) * N + tile * 64 + q * 8);
         uint32_t words[2][4] = {{v0.x, v0.y, v0.z, v0.w}, {v1.x, v1.y, v1.z, v1.w}};
-        if (__builtin_expect(((scales.x | scales.y) & 0x80808080u) == 0, 1)) {
+        const bool fast = __all_sync(0xffffffffu, ((scales.x | scales.y) & 0x80808080u) == 0);
+        if (__builtin_expect(fast, 1)) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 uint32_t sc = (j < 2 ? scales.x : scales.y) >> ((j & 1) * 8);
@@ -2156,3 +2188,373 @@ extern "C" int sm80_mxfp4_moe_small_m(const void* x, const void* w13, const void
 }
 
 }  // namespace hdlab_mxfp4_small_m
+
+namespace hdlab_mxfp4_large_m {
+namespace {
+// Group only live local routes into 16-row tiles. A warp owns a contiguous
+// interval of slot IDs. Its private histogram supplies stable within-warp
+// ranks; the second pass combines the eight histograms in input order.
+namespace mid_m {
+constexpr int bm = 16, warps = 8, threads = warps * 32;
+constexpr int max_experts = threads, max_pairs = 192 * 8;
+// A populated expert costs at most bm-1 padding rows. No empty expert gets a tile.
+constexpr int tile_capacity(int pairs, int experts) {
+    return (pairs + (bm - 1) * (experts < pairs ? experts : pairs)) / bm;
+}
+constexpr size_t metadata_bytes(int tiles) {
+    return (sizeof(int) * (1 + tiles * (1 + bm)) + 15) & ~size_t(15);
+}
+
+__global__ __launch_bounds__(threads) void group_routes(
+    const int* ids, const int* map, int pairs, int experts, int map_size,
+    int* padded, int* tile_experts, int* sorted) {
+    __shared__ int counts[warps][max_experts];
+    __shared__ short local[max_pairs], rank[max_pairs];
+    __shared__ int tile_base[max_experts], warp_sum[warps];
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    for (int i = t; i < warps * max_experts; i += threads)
+        counts[i / max_experts][i % max_experts] = 0;
+    __syncthreads();
+
+    const int rounds = (pairs + threads - 1) / threads;
+    for (int i = 0; i < rounds; ++i) {
+        const int slot = (warp * rounds + i) * 32 + lane;
+        const int id = slot < pairs ? ids[slot] : -1;
+        const int e = unsigned(id) < unsigned(map_size) ? map[id] : -1;
+        const unsigned peers = __match_any_sync(0xffffffffu, e);
+        if (slot < pairs) local[slot] = unsigned(e) < unsigned(experts) ? e : -1;
+        if (unsigned(e) < unsigned(experts)) {
+            const int leader = __ffs(peers) - 1;
+            int base = 0;
+            if (lane == leader) {
+                base = counts[warp][e];
+                counts[warp][e] = base + __popc(peers);
+            }
+            rank[slot] = __shfl_sync(peers, base, leader) + __popc(peers & ((1u << lane) - 1));
+        }
+        __syncwarp();
+    }
+    __syncthreads();
+
+    int total = 0;
+    #pragma unroll
+    for (int w = 0; w < warps; ++w) {
+        const int n = counts[w][t];
+        counts[w][t] = total;
+        total += n;
+    }
+    const int tiles = (total + bm - 1) / bm;
+    int prefix = tiles;
+    #pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        int prev = __shfl_up_sync(0xffffffffu, prefix, d);
+        if (lane >= d) prefix += prev;
+    }
+    if (lane == 31) warp_sum[warp] = prefix;
+    __syncthreads();
+    for (int w = 0; w < warp; ++w) prefix += warp_sum[w];
+    const int first = prefix - tiles;
+    tile_base[t] = first;
+    if (t == threads - 1) *padded = prefix * bm;
+    for (int b = first; b < prefix; ++b) tile_experts[b] = t;
+    for (int r = first * bm + total; r < prefix * bm; ++r) sorted[r] = -1;
+    __syncthreads();
+    for (int i = 0; i < rounds; ++i) {
+        const int slot = (warp * rounds + i) * 32 + lane;
+        if (slot < pairs && local[slot] >= 0) {
+            const int e = local[slot];
+            sorted[tile_base[e] * bm + counts[warp][e] + rank[slot]] = slot;
+        }
+    }
+}
+
+// Four BK64 stages hold eight swizzled activation rows, four K16 weight
+// slices for each N64 panel, and the two K32 scale groups for each panel.
+struct alignas(16) SparseStage {
+    uint16_t a[8][64];
+    uint4 w[2][2][2][32];  // K32 stripe, panel, K16, lane
+    uint8_t s[2][2][64];
+};
+constexpr int sparse_stages = 4;
+constexpr int sparse_bytes = sparse_stages * sizeof(SparseStage);
+using StripeReduction = float[2][2][8][64];
+static_assert(AdaptiveTile<16>::shared_bytes >= sizeof(StripeReduction));
+static_assert(sparse_bytes >= sizeof(StripeReduction));
+
+template <int Byte>
+__device__ __forceinline__ uint32_t broadcast_scale(uint32_t biased) {
+    // Duplicate the selected exponent byte in two zero-extended halfwords.
+    return __byte_perm(biased, 0, 0x4040 + Byte * 0x101) << 7;
+}
+
+template <bool Fast>
+__device__ __forceinline__ void sparse_mma(uint4 v0, uint4 v1, uint2 scales,
+                                           const uint32_t (&b)[4], float (&frag)[4][4]) {
+    namespace decode = hdlab_mxfp4_small_m::small_m;
+    if constexpr (Fast) {
+        // All bytes are <=127. This packed addition cannot carry into a neighbor.
+        scales.x += 0x7e7e7e7eu;
+        scales.y += 0x7e7e7e7eu;
+    }
+    const uint32_t words[2][4] = {{v0.x, v0.y, v0.z, v0.w}, {v1.x, v1.y, v1.z, v1.w}};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t pair = (j < 2 ? scales.x : scales.y) >> ((j & 1) * 8);
+        const uint32_t sc0 = Fast ? broadcast_scale<0>(pair) : e8m0_bf16x2(pair & 255);
+        const uint32_t sc1 = Fast ? broadcast_scale<2>(pair) : e8m0_bf16x2((pair >> 16) & 255);
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            uint32_t a0, a1, a2, a3;
+            const uint32_t w = words[sub][j];
+            unpack_fp4_pairs<Fast>(w, sc0, sc1, a0, a2, a1, a3);
+            decode::mma(frag[j], a0, a1, a2, a3, b[2 * sub], b[2 * sub + 1]);
+        }
+    }
+}
+
+// For <=8 live rows transpose the MMA: eight slot lanes share each packed
+// weight load. Two warps split K into even/odd K32 stripes for each N64 panel.
+template <bool Gate, bool Prealigned>
+__device__ __forceinline__ void sparse_tile(
+    const __nv_bfloat16* x, const uint4* w, const uint8_t* scales, __nv_bfloat16* out,
+    const int* rows, int expert, int col, int n, int k, int topk,
+    const float* weights, float limit, int pairs) {
+    namespace decode = hdlab_mxfp4_small_m::small_m;
+    const int t = threadIdx.x, panel = (t / 32) % 2, stripe = t / 64;
+    const int lane = t & 31, nt = Gate ? col + panel * (n / 128) : 2 * col + panel;
+    const int row = (t / 8) & 7, chunk = t % 8;
+    const int slot = rows[row];
+    const bool valid = Prealigned ? unsigned(slot) < unsigned(pairs) : slot >= 0;
+    const size_t extent = size_t(n) * k;
+    const auto a = x + size_t((valid ? slot : 0) / topk) * k + chunk * 8;
+    const auto weight = w + expert * (extent / 32) + size_t(stripe) * n + nt * 32 + lane;
+    const auto scale = scales + expert * (extent / 32) + size_t(stripe) * n + nt * 64 + (lane % 4) * 16;
+    extern __shared__ uint8_t smem_raw[];
+    auto stages = reinterpret_cast<SparseStage*>(smem_raw);
+    const uint32_t adst = smem_u32(&stages[0].a[row][(chunk ^ row) * 8]);
+    const uint32_t wdst = smem_u32(&stages[0].w[stripe][panel][0][lane]);
+    const uint32_t sdst = smem_u32(&stages[0].s[stripe][panel][(lane % 4) * 16]);
+
+    auto issue = [&](int stage, int kt) {
+        const uint32_t off = stage * sizeof(SparseStage);
+        if (t < 64) cp_async_cg_16(adst + off, a + kt * 64, valid ? 16 : 0);
+        const uint4* wp = weight + size_t(kt) * 2 * n;
+        cp_async_cg_16_full(wdst + off, wp);
+        cp_async_cg_16_full(wdst + off + 32 * sizeof(uint4), wp + n / 2);
+        if (lane < 4) cp_async_cg_16_full(sdst + off, scale + size_t(kt) * 2 * n);
+    };
+    const int nk = k / 64;
+    #pragma unroll
+    for (int st = 0; st < sparse_stages - 1; ++st) {
+        if (st < nk) issue(st, st);
+        cp_async_commit();
+    }
+    float frag[4][4] = {};
+    auto consume = [&](int kt, int st) {
+        cp_async_wait<sparse_stages - 2>();
+        __syncthreads();
+        if (kt + 3 < nk) issue((st + 3) % sparse_stages, kt + 3);
+        cp_async_commit();
+        const auto& stage = stages[st];
+        // Matrix i supplies eight routed rows at K = stripe*32 + i*8.
+        const int r = lane & 7, c = (stripe * 4 + lane / 8) ^ r;
+        uint32_t b[4];
+        ldmatrix_x4(b[0], b[1], b[2], b[3], smem_u32(&stage.a[r][c * 8]));
+        const uint2 sc = *reinterpret_cast<const uint2*>(&stage.s[stripe][panel][(lane / 4) * 8]);
+        const uint4 v0 = stage.w[stripe][panel][0][lane], v1 = stage.w[stripe][panel][1][lane];
+        if (__all_sync(0xffffffffu, ((sc.x | sc.y) & 0x80808080u) == 0)) {
+            sparse_mma<true>(v0, v1, sc, b, frag);
+        } else {
+            sparse_mma<false>(v0, v1, sc, b, frag);
+        }
+    };
+    int kt = 0;
+    for (; kt + 4 <= nk; kt += 4) {
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) consume(kt + st, st);
+    }
+    #pragma unroll
+    for (int st = 0; st < 3; ++st)
+        if (kt + st < nk) consume(kt + st, st);
+    cp_async_wait<0>();
+    __syncthreads();  // every warp has finished reading before the stripe reduction reuses the ring
+    auto& red = *reinterpret_cast<StripeReduction*>(smem_raw);
+    decode::store_fragment(red[stripe][panel], frag);
+    __syncthreads();
+    constexpr int width = Gate ? 64 : 128;
+    for (int i = t; i < 8 * width / 2; i += 128) {
+        const int row = i / (width / 2), c = (i % (width / 2)) * 2;
+        const int dst = rows[row];
+        if (Prealigned ? unsigned(dst) >= unsigned(pairs) : dst < 0) continue;
+        const int swizzled = (c % 64) ^ ((row / 2) * 8);
+        auto load = [&](int side) {
+            const float2 a = *reinterpret_cast<const float2*>(&red[0][side][row][swizzled]);
+            const float2 b = *reinterpret_cast<const float2*>(&red[1][side][row][swizzled]);
+            return make_float2(a.x + b.x, a.y + b.y);
+        };
+        const float2 ab = load(c / 64);
+        uint32_t v;
+        if constexpr (Gate) {
+            const float2 up = load(1);
+            v = swiglu_pair(pack_bf16x2(ab.x, ab.y), pack_bf16x2(up.x, up.y), limit);
+        } else {
+            const float weight = weights[dst];
+            v = marlin_output_pair(ab.x, ab.y, pack_bf16x2(weight, weight), true);
+        }
+        *reinterpret_cast<uint32_t*>(out + size_t(dst) * (Gate ? n / 2 : n) + col * width + c) = v;
+    }
+}
+
+// Each CTA owns one possible row tile and column pair. Only the GPU-built
+// live prefix issues copies or MMAs. Independent CTAs let the SM scheduler
+// fill the tail as soon as a previous job finishes.
+template <bool Gate, bool Prealigned>
+__global__ __launch_bounds__(AdaptiveTile<bm>::threads, AdaptiveTile<bm>::min_ctas) void grouped(
+    const __nv_bfloat16* x, const uint4* w, const uint8_t* scales, __nv_bfloat16* out,
+    const int* padded, const int* experts, const int* sorted, const float* weights,
+    int m, int n, int k, int topk, float limit, int alignment, int local_experts) {
+    int block = blockIdx.y;
+    const int col = blockIdx.x, stride = Prealigned ? alignment : bm;
+    const int live = Prealigned ? min(*padded, int(gridDim.y) * stride) : *padded;
+    if (block * stride >= live) return;
+    if constexpr (Prealigned) {
+        if (stride == 8) {
+            const int even_blocks = (live + 8) / 16;
+            block = block < even_blocks ? 2 * block : 2 * (block - even_blocks) + 1;
+        }
+    }
+    const int offset = block * stride;
+    const int expert = experts[block], pairs = m * topk;
+    const int* rows = sorted + offset;
+    bool sparse;
+    if constexpr (Prealigned) {
+        if (unsigned(expert) >= unsigned(local_experts)) return;
+        if (stride == 8) {
+            // Pair an even block with its odd neighbor only within one
+            // expert. A block at an expert boundary can stand on its own.
+            const bool odd = block & 1;
+            if (odd && experts[block - 1] == expert) return;
+            sparse = odd || offset + 8 >= live || experts[block + 1] != expert;
+        } else {
+            sparse = unsigned(rows[8]) >= unsigned(pairs);
+        }
+    } else {
+        sparse = rows[8] < 0;
+    }
+    if (sparse) {
+        sparse_tile<Gate, Prealigned>(x, w, scales, out, rows, expert, col, n, k,
+                                      topk, weights, limit, pairs);
+    } else {
+        adaptive16_tile<bm, Gate>(x, w, scales, out, rows, 0, col, expert,
+                                  weights, m, n, k, topk, !Gate, limit);
+    }
+}
+
+template <bool Prealigned>
+int project(const void* x, const void* w13, const void* s13, const void* w2, const void* s2,
+            const float* weights, void* out, __nv_bfloat16* mid, const int* padded,
+            const int* tile_experts, const int* sorted, int tiles, int alignment, int experts,
+            int m, int topk, int hidden, int inter, float limit, int clear_nonlocal, cudaStream_t stream) {
+    const int pairs = m * topk;
+    constexpr int smem = std::max(AdaptiveTile<16>::shared_bytes, mid_m::sparse_bytes);
+    grouped<true, Prealigned><<<dim3(inter / 64, tiles), 128, smem, stream>>>(
+        static_cast<const __nv_bfloat16*>(x), static_cast<const uint4*>(w13),
+        static_cast<const uint8_t*>(s13), mid, padded, tile_experts, sorted, nullptr,
+        m, 2 * inter, hidden, topk, limit, alignment, experts);
+    cudaError_t rc = cudaGetLastError();
+    if (rc != cudaSuccess) return int(rc);
+    if (clear_nonlocal) {
+        rc = cudaMemsetAsync(out, 0, size_t(pairs) * hidden * sizeof(__nv_bfloat16), stream);
+        if (rc != cudaSuccess) return int(rc);
+    }
+    grouped<false, Prealigned><<<dim3(hidden / 128, tiles), 128, smem, stream>>>(
+        mid, static_cast<const uint4*>(w2), static_cast<const uint8_t*>(s2),
+        static_cast<__nv_bfloat16*>(out), padded, tile_experts, sorted, weights,
+        pairs, hidden, inter, 1, 0.0f, alignment, experts);
+    return int(cudaGetLastError());
+}
+}  // namespace mid_m
+}  // namespace
+
+extern "C" {
+// Workspace contains a tile count, local expert IDs, sorted slot IDs and BF16
+// [M * topk, inter]. No padding or split-K partials in the activation matrix.
+size_t sm80_mxfp4_moe_mid_m_workspace_bytes(int max_m, int topk, int num_local_experts,
+                                            int hidden, int inter) {
+    if (max_m < 16 || max_m > 192 || topk < 1 || topk > 8 ||
+        num_local_experts < 1 || num_local_experts > mid_m::max_experts ||
+        hidden != 5120 || inter < 64 || inter % 64 || inter > INT32_MAX / 4)
+        return 0;
+    const int pairs = max_m * topk;
+    const int tiles = mid_m::tile_capacity(pairs, num_local_experts);
+    if (int64_t(tiles) * (inter / 64) > INT32_MAX) return 0;
+    return mid_m::metadata_bytes(tiles) + size_t(pairs) * inter * sizeof(__nv_bfloat16);
+}
+
+// clear_nonlocal=0 leaves off-rank slots untouched. The consumer must mask
+// them with the same expert map and routing IDs on every replay.
+int sm80_mxfp4_moe_mid_m_v2(
+    const void* x, const void* w13, const void* s13, const void* w2, const void* s2,
+    const int* ids, const int* map, const float* weights, void* out, void* workspace,
+    size_t workspace_bytes, int m, int topk, int experts, int map_size, int hidden,
+    int inter, float limit, int clear_nonlocal, cudaStream_t stream) {
+    const size_t need = sm80_mxfp4_moe_mid_m_workspace_bytes(m, topk, experts, hidden, inter);
+    if ((clear_nonlocal != 0 && clear_nonlocal != 1) || !need || workspace_bytes < need ||
+        map_size < 1 || !x || !w13 || !s13 || !w2 || !s2 || !ids || !map || !weights || !out || !workspace)
+        return int(cudaErrorInvalidValue);
+    const uintptr_t vec = uintptr_t(x) | uintptr_t(w13) | uintptr_t(s13) | uintptr_t(w2) |
+                          uintptr_t(s2) | uintptr_t(out) | uintptr_t(workspace);
+    if ((vec & 15) || ((uintptr_t(ids) | uintptr_t(map) | uintptr_t(weights)) & 3))
+        return int(cudaErrorInvalidValue);
+
+    const int pairs = m * topk, tiles = mid_m::tile_capacity(pairs, experts);
+    auto padded = static_cast<int*>(workspace);
+    auto tile_experts = padded + 1;
+    auto sorted = tile_experts + tiles;
+    auto mid = reinterpret_cast<__nv_bfloat16*>(
+        static_cast<uint8_t*>(workspace) + mid_m::metadata_bytes(tiles));
+    mid_m::group_routes<<<1, mid_m::threads, 0, stream>>>(
+        ids, map, pairs, experts, map_size, padded, tile_experts, sorted);
+    cudaError_t rc = cudaGetLastError();
+    if (rc != cudaSuccess) return int(rc);
+    return mid_m::project<false>(x, w13, s13, w2, s2, weights, out, mid, padded, tile_experts, sorted,
+                                 tiles, 16, experts, m, topk, hidden, inter, limit, clear_nonlocal, stream);
+}
+
+// The production router supplies contiguous blocks in local-expert order.
+// Each live slot appears once. Padding slots contain m*topk. capacity is the
+// number of complete blocks addressable in BOTH sorted and tile_experts.
+int sm80_mxfp4_moe_mid_m_aligned(
+    const void* x, const void* w13, const void* s13, const void* w2, const void* s2,
+    const int* sorted, const int* tile_experts, const float* weights, void* out, void* workspace,
+    size_t workspace_bytes, int m, int topk, int experts, int capacity, int hidden,
+    int inter, float limit, int clear_nonlocal, const int* padded, int alignment, cudaStream_t stream) {
+    const size_t need = sm80_mxfp4_moe_mid_m_workspace_bytes(m, topk, experts, hidden, inter);
+    if (!need || workspace_bytes < need || capacity < 1 || (alignment != 8 && alignment != 16) ||
+        (clear_nonlocal != 0 && clear_nonlocal != 1) || !x || !w13 || !s13 || !w2 || !s2 ||
+        !sorted || !tile_experts || !weights || !out || !workspace || !padded)
+        return int(cudaErrorInvalidValue);
+    const uintptr_t vec = uintptr_t(x) | uintptr_t(w13) | uintptr_t(s13) | uintptr_t(w2) |
+                          uintptr_t(s2) | uintptr_t(out) | uintptr_t(workspace);
+    if ((vec & 15) || ((uintptr_t(sorted) | uintptr_t(tile_experts) | uintptr_t(weights) | uintptr_t(padded)) & 3))
+        return int(cudaErrorInvalidValue);
+    const int pairs = m * topk;
+    const int max_tiles = (pairs + (alignment - 1) * min(pairs, experts)) / alignment;
+    return mid_m::project<true>(x, w13, s13, w2, s2, weights, out, static_cast<__nv_bfloat16*>(workspace),
+                                padded, tile_experts, sorted, min(capacity, max_tiles), alignment, experts,
+                                m, topk, hidden, inter, limit, clear_nonlocal, stream);
+}
+
+// The original ABI always zeroes nonlocal slots.
+int sm80_mxfp4_moe_mid_m(
+    const void* x, const void* w13, const void* s13, const void* w2, const void* s2,
+    const int* ids, const int* map, const float* weights, void* out, void* workspace,
+    size_t workspace_bytes, int m, int topk, int experts, int map_size, int hidden,
+    int inter, float limit, cudaStream_t stream) {
+    return sm80_mxfp4_moe_mid_m_v2(x, w13, s13, w2, s2, ids, map, weights, out, workspace,
+                                   workspace_bytes, m, topk, experts, map_size, hidden, inter,
+                                   limit, 1, stream);
+}
+
+}  // extern "C"
+}  // namespace hdlab_mxfp4_large_m

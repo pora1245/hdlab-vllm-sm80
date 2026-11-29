@@ -1244,3 +1244,310 @@ extern "C" int sm80_fp8_mqa_logits_tc(const void* q,const void* k,const void* k_
 }
 
 }  // namespace hdlab_mqa_tc_prefill
+
+// Packed indexer decode. One CTA owns disjoint KV tiles of a query group.
+namespace hdlab_mqa_decode {
+namespace {
+
+constexpr int kTile = 64;
+constexpr int kThreads = 128;
+constexpr int kGroup = 6;
+
+struct PagedLogits {
+    const uint8_t* q;
+    const uint8_t* cache;
+    const float* weights;
+    const int32_t* lens;
+    const int32_t* table;
+    float* logits;
+    int batch, next_n, width, page_size, table_cols;
+    int64_t q_batch_stride, q_query_stride, page_stride, weight_stride;
+    int64_t lens_stride, table_row_stride, table_col_stride, logits_stride;
+};
+
+// off16 swizzles 16-byte BF16 chunks. unpack implements the indexer LUT,
+// including the signed finite replacements for byte codes 0x7f and 0xff.
+using hdlab_mqa_tc_prefill::off16;
+using hdlab_mqa_tc_prefill::unpack;
+
+__device__ __forceinline__ void stage_vector(uint8_t* dst, int row, int chunk, uint4 v) {
+    uint4 lo = make_uint4(unpack(v.x), unpack(v.x >> 16), unpack(v.y), unpack(v.y >> 16));
+    uint4 hi = make_uint4(unpack(v.z), unpack(v.z >> 16), unpack(v.w), unpack(v.w >> 16));
+    *reinterpret_cast<uint4*>(dst + off16(row, chunk * 32)) = lo;
+    *reinterpret_cast<uint4*>(dst + off16(row, chunk * 32 + 16)) = hi;
+}
+
+template<int Tokens = kTile>
+__device__ __forceinline__ void stage_keys(
+    const uint8_t* page, int page_size, int offset, int count, uint8_t* keys, float* scales) {
+    const uint8_t* src = page + int64_t(offset) * 128;
+    const bool aligned = (reinterpret_cast<uintptr_t>(src) & 15) == 0;
+    for (int i = threadIdx.x; i < Tokens * 8; i += kThreads) {
+        int row = i / 8;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (row < count) {
+            if (aligned) {
+                v = reinterpret_cast<const uint4*>(src)[i];
+            } else {
+                // A compact odd-sized page can start on a four-byte boundary.
+                const uint32_t* p = reinterpret_cast<const uint32_t*>(src) + 4 * i;
+                v = make_uint4(p[0], p[1], p[2], p[3]);
+            }
+        }
+        stage_vector(keys, row, i % 8, v);
+    }
+    if (threadIdx.x < Tokens) {
+        const float* sc = reinterpret_cast<const float*>(page + int64_t(page_size) * 128);
+        scales[threadIdx.x] = threadIdx.x < count ? sc[int64_t(offset) + threadIdx.x] : 0.f;
+    }
+}
+
+__device__ __forceinline__ unsigned matrix_address(const uint8_t* base, int row, int col) {
+    return static_cast<unsigned>(__cvta_generic_to_shared(base + off16(row, col)));
+}
+
+__device__ __forceinline__ void score_tile(
+    const uint8_t* query, const uint8_t* keys, const float* scales,
+    const float* weights, float* dst, int count, int key_base) {
+    const int lane = threadIdx.x % 32;
+    const int col = key_base + (lane % 4) * 2;
+    float acc[2][2][4] = {};  // [head half][eight keys][MMA accumulators]
+    #pragma unroll
+    for (int d = 0; d < 8; ++d) {
+        unsigned b[4];
+        const int kr = key_base + lane % 8 + (lane / 16) * 8;
+        sm80_common::ldmatrix_x4(b[0], b[1], b[2], b[3],
+            matrix_address(keys, kr, 32 * d + ((lane / 8) % 2) * 16));
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            unsigned a[4];
+            sm80_common::ldmatrix_x4(a[0], a[1], a[2], a[3],
+                matrix_address(query, h * 16 + lane % 16, 32 * d + (lane / 16) * 16));
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                hdlab_mqa_tc_prefill::mma(acc[h][n], a[0], a[1], a[2], a[3], b[2 * n], b[2 * n + 1]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int t = col + n * 8 + i;
+            float scale = scales[t], positive[4];
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float dot = acc[h / 2][n][2 * (h % 2) + i];
+                // Keep the FP32 scale before ordered ReLU and weighting, even
+                // for NaN, negative or zero scales. Match the paged reference.
+                asm("mul.rn.f32 %0, %1, %2; max.f32 %0, %0, 0f00000000;"
+                    : "=f"(positive[h]) : "f"(dot), "f"(scale));
+            }
+            // Paged reduction order. Explicit FP32 instructions preserve
+            // subnormal scales and weights under the project fast-math flags.
+            const float* w = weights + lane / 4;
+            float sum;
+            asm("mul.rn.f32 %0, %1, %2;" : "=f"(sum) : "f"(positive[1]), "f"(w[8]));
+            asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(sum) : "f"(positive[0]), "f"(w[0]));
+            asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(sum) : "f"(positive[2]), "f"(w[16]));
+            asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(sum) : "f"(positive[3]), "f"(w[24]));
+            #pragma unroll
+            for (int delta = 16; delta >= 4; delta /= 2) {
+                float other = __shfl_xor_sync(0xffffffffu, sum, delta);
+                asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(other));
+            }
+            if (lane < 4 && t < count) dst[t] = sum;
+        }
+    }
+}
+
+// Cooperatively fill [lo, width) across all x-CTAs for this group. Wide
+// vector stores keep empty graph-padding rows out of the MMA/page-table path.
+__device__ __forceinline__ void mask_suffix(float* row, int lo, int width) {
+    int64_t i = int64_t(blockIdx.x) * kThreads + threadIdx.x;
+    int64_t step = int64_t(gridDim.x) * kThreads;
+    int n = width - lo;
+    float* dst = row + lo;
+    int prefix = min(n, int((-(reinterpret_cast<uintptr_t>(dst) / 4)) & 3));
+    if (i < prefix) dst[i] = -INFINITY;
+    int vecs = (n - prefix) / 4;
+    for (int64_t v = i; v < vecs; v += step)
+        reinterpret_cast<float4*>(dst + prefix)[v] =
+            make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+    int tail = prefix + 4 * vecs;
+    if (i < n - tail) dst[tail + i] = -INFINITY;
+}
+
+template<int Threads = kThreads>
+__device__ __forceinline__ void stage_query(
+    const uint8_t* src, const float* w, uint8_t* query, float* weights) {
+    const int tid = Threads == kThreads ? int(threadIdx.x) : int(threadIdx.x) % Threads;
+    #pragma unroll
+    for (int i = tid; i < 32 * 8; i += Threads)
+        stage_vector(query, i / 8, i % 8, reinterpret_cast<const uint4*>(src)[i]);
+    if (tid < 32) weights[tid] = w[tid];
+}
+
+// A small packed batch has too few 64-key tiles to fill the device. Here a
+// warp scores one query against 16 shared keys. Four queries can run together.
+__global__ __launch_bounds__(kThreads) void paged_logits_short(PagedLogits p) {
+    constexpr int tokens = 16;
+    __shared__ __align__(16) uint8_t keys[tokens * 256], queries[4][32 * 256];
+    __shared__ float scales[tokens], weights[4][32];
+    __shared__ int physical_page;
+
+    const int b = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int parts = 1 + (p.page_size - 1) / tokens;
+    const int page_col = int(blockIdx.x) / parts;
+    const int offset = (int(blockIdx.x) % parts) * tokens;
+    const int start = page_col * p.page_size + offset;
+    const int span = min(tokens, min(p.page_size - offset, p.width - start));
+    const int ctx = max(0, p.lens[int64_t(b) * p.lens_stride]);
+    const int live = page_col < p.table_cols ? min(span, ctx - start) : 0;
+    if (live > 0) {
+        if (threadIdx.x == 0)
+            physical_page = p.table[int64_t(b) * p.table_row_stride + int64_t(page_col) * p.table_col_stride];
+        __syncthreads();
+        stage_keys<tokens>(p.cache + int64_t(physical_page) * p.page_stride, p.page_size,
+                           offset, live, keys, scales);
+        __syncthreads();
+    }
+    for (int j = warp; j < p.next_n; j += 4) {
+        int64_t row = int64_t(b) * p.next_n + j;
+        float* dst = p.logits + row * p.logits_stride + start;
+        int count = max(0, min(live, ctx - (p.next_n - 1 - j) - start));
+        if (lane >= count && lane < span) dst[lane] = -INFINITY;
+        if (!count) continue;
+        const uint8_t* q = p.q + int64_t(b) * p.q_batch_stride + int64_t(j) * p.q_query_stride;
+        stage_query<32>(q, p.weights + row * p.weight_stride, queries[warp], weights[warp]);
+        __syncwarp();
+        score_tile(queries[warp], keys, scales, weights[warp], dst, count, 0);
+        __syncwarp();
+    }
+}
+
+int tile_count(int width, int page_size, int tokens) {
+    int tiles_per_page = 1 + (page_size - 1) / tokens;
+    int last = width - 1;
+    return (last / page_size) * tiles_per_page + (last % page_size) / tokens + 1;
+}
+
+enum class QueryLayout { Single, Packed, Flattened };
+
+// Flattened groups adjacent single-query requests. Rows may belong to unrelated
+// requests: only the physical page ID for this logical tile establishes reuse.
+template<QueryLayout Layout>
+__global__ __launch_bounds__(kThreads) void paged_logits_h32_d128(PagedLogits p) {
+    __shared__ __align__(16) uint8_t keys[kTile * 256], query[32 * 256];
+    __shared__ float scales[kTile], weights[32];
+    __shared__ int bounds[kGroup], pages[kGroup];
+
+    constexpr bool flat = Layout == QueryLayout::Flattened;
+    constexpr bool single = Layout == QueryLayout::Single;
+    const int first = flat ? int(blockIdx.y) * kGroup : int(blockIdx.y);
+    const int rows = single ? 1 : (flat ? min(kGroup, p.batch - first) : p.next_n);
+    const int tid = threadIdx.x;
+    if (tid < rows) {
+        int req = first + (flat ? tid : 0);
+        int ctx = max(0, p.lens[int64_t(req) * p.lens_stride]);
+        int end = ctx - (flat ? 0 : rows - 1 - tid);
+        int64_t capacity = int64_t(p.table_cols) * p.page_size;
+        bounds[tid] = min(max(0, end), int(min(capacity, int64_t(p.width))));
+    }
+    __syncthreads();
+    const int64_t row0 = int64_t(first) * p.next_n;
+    int max_end = 0;
+    for (int j = 0; j < rows; ++j) {
+        int end = bounds[j];
+        max_end = max(max_end, end);
+        if (end < p.width) mask_suffix(p.logits + (row0 + j) * p.logits_stride, end, p.width);
+    }
+    if (!max_end) return;
+    const int tiles_per_page = 1 + (p.page_size - 1) / kTile;
+    const int last = max_end - 1;
+    const int last_tile = (last / p.page_size) * tiles_per_page + (last % p.page_size) / kTile;
+    if (int(blockIdx.x) > last_tile) return;
+    if constexpr (single)
+        stage_query(p.q + int64_t(first) * p.q_batch_stride, p.weights + row0 * p.weight_stride, query, weights);
+    for (int64_t tile = blockIdx.x; tile <= last_tile; tile += gridDim.x) {
+        int page_col = int(tile) / tiles_per_page;
+        int offset = (int(tile) % tiles_per_page) * kTile;
+        int start = page_col * p.page_size + offset;
+        int span = min(kTile, p.page_size - offset);
+        if (tid < (flat ? rows : 1)) {
+            int req = first + (flat ? tid : 0);
+            pages[tid] = (!flat || start < bounds[tid]) ?
+                p.table[int64_t(req) * p.table_row_stride + int64_t(page_col) * p.table_col_stride] : -1;
+        }
+        __syncthreads();
+        int cached = -1;
+        for (int j = 0; j < rows; ++j) {
+            int count = min(span, bounds[j] - start);
+            if (count <= 0) continue;
+            int page = pages[flat ? j : 0];
+            if (page != cached) {
+                int end = max_end;
+                if constexpr (flat) {
+                    end = bounds[j];
+                    for (int k = j + 1; k < rows; ++k)
+                        if (pages[k] == page) end = max(end, bounds[k]);
+                }
+                stage_keys(p.cache + int64_t(page) * p.page_stride, p.page_size, offset,
+                           min(span, end - start), keys, scales);
+                cached = page;
+            }
+            if constexpr (!single) {
+                const uint8_t* q = p.q + int64_t(first + (flat ? j : 0)) * p.q_batch_stride
+                                       + int64_t(flat ? 0 : j) * p.q_query_stride;
+                stage_query(q, p.weights + (row0 + j) * p.weight_stride, query, weights);
+            }
+            __syncthreads();
+            score_tile(query, keys, scales, weights, p.logits + (row0 + j) * p.logits_stride + start,
+                       count, int(threadIdx.x / 32) * 16);
+            __syncthreads();  // all warps consumed Q, K, scale and weight storage
+        }
+    }
+}
+}  // namespace
+
+extern "C" int sm80_fp8_paged_mqa_logits(
+    const void* q, const void* kv_cache, const void* weights, const void* context_lens,
+    const void* block_table, void* logits, int batch, int next_n, int width, int page_size,
+    int table_cols, int64_t q_stride_b, int64_t q_stride_n, int64_t page_stride,
+    int64_t weight_stride, int64_t lens_stride, int64_t table_stride_b,
+    int64_t table_stride_col, int64_t logits_stride, void* stream_ptr) {
+    if (batch < 0 || width < 0 || next_n < 1 || next_n > kGroup ||
+        page_size <= 0 || table_cols < 0) return -1;
+    if (!batch || !width) return 0;
+    if (!q || !weights || !context_lens || !logits || (table_cols && (!kv_cache || !block_table)) ||
+        (reinterpret_cast<uintptr_t>(q) & 15) || (q_stride_b & 15) || (q_stride_n & 15) ||
+        ((reinterpret_cast<uintptr_t>(kv_cache) | reinterpret_cast<uintptr_t>(weights) |
+          reinterpret_cast<uintptr_t>(context_lens) | reinterpret_cast<uintptr_t>(block_table) |
+          reinterpret_cast<uintptr_t>(logits) | page_stride) & 3) ||
+        q_stride_b < 0 || q_stride_n < 0 || page_stride < int64_t(page_size) * 132 ||
+        weight_stride < 0 || lens_stride < 0 || table_stride_b < 0 ||
+        table_stride_col < 0 || logits_stride < width) return -1;
+    // Small single-token batches need independent CTAs for latency. Large
+    // flattened graph buckets have enough rows to share a CTA across six.
+    const bool flat = next_n == 1 && batch >= 64 && width >= 32768;
+    int groups = flat ? 1 + (batch - 1) / kGroup : batch;
+    if (groups > 65535) return -1;
+    int tiles = tile_count(width, page_size, kTile);
+    // Cap the cost of graph-padding tiles while exposing independent work for short batches.
+    dim3 grid(min(tiles, max(16, (1024 + groups - 1) / groups)), groups);
+    PagedLogits p{static_cast<const uint8_t*>(q), static_cast<const uint8_t*>(kv_cache),
+        static_cast<const float*>(weights), static_cast<const int32_t*>(context_lens),
+        static_cast<const int32_t*>(block_table), static_cast<float*>(logits),
+        batch, next_n, width, page_size, table_cols, q_stride_b, q_stride_n, page_stride,
+        weight_stride, lens_stride, table_stride_b, table_stride_col, logits_stride};
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (next_n > 1 && int64_t(tiles) * batch <= 128) {
+        dim3 short_grid(tile_count(width, page_size, 16), batch);
+        paged_logits_short<<<short_grid, kThreads, 0, stream>>>(p);
+    } else if (flat) paged_logits_h32_d128<QueryLayout::Flattened><<<grid, kThreads, 0, stream>>>(p);
+    else if (next_n == 1) paged_logits_h32_d128<QueryLayout::Single><<<grid, kThreads, 0, stream>>>(p);
+    else paged_logits_h32_d128<QueryLayout::Packed><<<grid, kThreads, 0, stream>>>(p);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+}  // namespace hdlab_mqa_decode

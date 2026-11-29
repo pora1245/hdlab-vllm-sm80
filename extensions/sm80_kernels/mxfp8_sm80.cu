@@ -4,11 +4,36 @@
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
 #include "sm80_common.cuh"
+
+namespace {
+
+// CUDA ordinals are process-local. Concurrent first callers may repeat this
+// read-only query. Only a successful device property is published.
+int get_sm_count(int device) {
+    static std::atomic<int> sm_counts[16]{};
+    const bool cached = device >= 0 && device < 16;
+    if (cached) {
+        const int count = sm_counts[device].load(std::memory_order_relaxed);
+        if (count > 0) return count;
+    }
+    int count = 0;
+    if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || count <= 0) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    if (cached) sm_counts[device].store(count, std::memory_order_relaxed);
+    return count;
+}
+
+}  // namespace
 
 // ===========================================================================
 // Part 1: mxfp8_sm80.cu
@@ -345,16 +370,8 @@ __global__ void marlin_fp8_bf16scale_unrepack_dequant_bf16_kernel(
 }
 
 static int get_aligned_sm_count(int device) {
-    static int cached[16] = {0};
-    if (device >= 0 && device < 16 && cached[device] > 0) return cached[device];
-    int sm = 0;
-    cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device);
-    // Align awkward non-divisible SM counts (e.g. 110 -> 108) to avoid wave tail stragglers
-    if (sm >= 16 && (sm % 4) != 0) {
-        sm = sm - (sm % 4);
-    }
-    if (device >= 0 && device < 16) cached[device] = sm;
-    return sm;
+    const int sm = get_sm_count(device);
+    return sm >= 16 ? sm - sm % 4 : sm;
 }
 
 // ---------------------------------------------------------------------------
@@ -599,9 +616,10 @@ int sm80_mxfp8_dequant_bf16(
     int K,
     cudaStream_t stream) {
     if (N <= 0 || K <= 0 || (K & 31) != 0) return -1;
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return -3;
     const int sm = get_aligned_sm_count(dev);
+    if (sm <= 0) return -3;
     const int total_chunks = N * (K >> 4);
     const int threads = 256;
     const int blocks = min(sm * 8, (total_chunks + threads - 1) / threads);
@@ -623,9 +641,10 @@ int sm80_marlin_mxfp8_unrepack_dequant_bf16(
     int out_k,
     cudaStream_t stream) {
     if (padded_n <= 0 || padded_k <= 0 || (padded_n & 63) != 0 || (padded_k & 31) != 0) return -1;
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return -3;
     const int sm = get_aligned_sm_count(dev);
+    if (sm <= 0) return -3;
     const int total_tiles = (padded_n >> 6) * (padded_k >> 5);
     const int blocks = min(sm * 16, total_tiles);
     marlin_mxfp8_unrepack_dequant_bf16_kernel<<<blocks, 128, 0, stream>>>(
@@ -648,9 +667,10 @@ int sm80_marlin_fp8_bf16scale_unrepack_dequant_bf16(
     cudaStream_t stream) {
     if (padded_n <= 0 || padded_k <= 0 || (padded_n & 63) != 0 || (padded_k & 31) != 0) return -1;
     if (group_size != 32 && group_size != 128) return -2;
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return -3;
     const int sm = get_aligned_sm_count(dev);
+    if (sm <= 0) return -3;
     const int total_tiles = (padded_n >> 6) * (padded_k >> 5);
     const int blocks = min(sm * 16, total_tiles);
     marlin_fp8_bf16scale_unrepack_dequant_bf16_kernel<<<blocks, 128, 0, stream>>>(
@@ -825,13 +845,84 @@ static int bounded_splits(void* workspace, int requested, int k_units, size_t ti
     return max(1, min(min(requested, k_units), static_cast<int>(available / slice_bytes)));
 }
 
-static int get_sm_count(int device) {
-    static thread_local int cached[16] = {0};
-    if (device >= 0 && device < 16 && cached[device] > 0) return cached[device];
+static bool asymmetric_sm_partition(int sm) {
+    return sm == 108 || sm == 110 || sm == 126 || sm == 128;
+}
+
+struct WaveConfig {
     int sm = 0;
-    cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device);
-    if (device >= 0 && device < 16) cached[device] = sm;
-    return sm;
+    bool tune = false;
+};
+
+static bool asym_wave_enabled(int sm) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HDLAB_MXFP8_ASYM_WAVE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled && asymmetric_sm_partition(sm);
+}
+
+// Kernel instantiations have fixed thread and dynamic shared-memory sizes.
+// Query after configuring opt-in shared memory, and retry failed lookups.
+template <auto Kernel>
+static int resident_wave(int sm, int threads, int smem) {
+    static std::atomic<int> blocks_per_sm[16]{};
+    int dev = 0;
+    int blocks = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        const bool cached = dev >= 0 && dev < 16;
+        if (cached) blocks = blocks_per_sm[dev].load(std::memory_order_relaxed);
+        if (blocks > 0) return sm * blocks;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, Kernel, threads, smem)
+                == cudaSuccess && blocks > 0) {
+            if (cached) blocks_per_sm[dev].store(blocks, std::memory_order_relaxed);
+            return sm * blocks;
+        }
+    }
+    (void)cudaGetLastError();
+    return 0;
+}
+
+static int choose_split_k(int num_tiles, int total_k_tiles, int sm_count, int min_kt_per_cta, int wave_ctas) {
+    if (total_k_tiles <= min_kt_per_cta) return 1;
+    const int target_ctas = 2 * (wave_ctas > 0 ? wave_ctas : sm_count);
+    if (num_tiles >= target_ctas) return 1;
+    if (wave_ctas > 0) {
+        // K remainders are distributed over the first splits by the kernel.
+        return min(target_ctas / num_tiles, total_k_tiles / min_kt_per_cta);
+    }
+    int sk = (target_ctas + num_tiles - 1) / num_tiles;
+    const int max_sk = total_k_tiles / min_kt_per_cta;
+    if (sk > max_sk) sk = max_sk;
+    if (sk < 1) sk = 1;
+    if (sk > 1 && (total_k_tiles % sk) != 0) {
+        for (int delta = 1; delta <= 2; ++delta) {
+            if (sk + delta <= max_sk && (total_k_tiles % (sk + delta)) == 0) {
+                sk = sk + delta;
+                break;
+            }
+            if (sk - delta >= 2 && (total_k_tiles % (sk - delta)) == 0) {
+                sk = sk - delta;
+                break;
+            }
+        }
+    }
+    return sk;
+}
+
+static int trim_split_tail(int splits, size_t tiles, int k_units, size_t wave) {
+    if (splits <= 1 || wave == 0) return splits;
+    const size_t blocks = tiles * splits;
+    const size_t tail = blocks % wave;
+    if (blocks <= wave || tail == 0 || tail * 4 > wave)
+        return splits;
+    const int shorter = static_cast<int>((blocks - tail) / tiles);
+    if (shorter < 1) return splits;
+    const size_t waves = (blocks + wave - 1) / wave;
+    const size_t shorter_waves = (tiles * shorter + wave - 1) / wave;
+    const size_t shorter_depth = shorter_waves * ((k_units + shorter - 1) / shorter);
+    const size_t original_depth = waves * ((k_units + splits - 1) / splits);
+    return shorter_depth < original_depth ? shorter : splits;
 }
 
 template <typename KernelT>
@@ -1406,7 +1497,7 @@ static int launch_mxfp8_decode(
     int padded_n,
     int padded_k,
     int split_k,
-    cudaStream_t stream) {
+    cudaStream_t stream, WaveConfig config = {}, int min_k_tiles = 0) {
     if constexpr (FIXED_K != 0) {
         if (size_k != FIXED_K || padded_k != FIXED_K || size_n != FIXED_N || padded_n != FIXED_N ||
             split_k != 1 || size_m > 192) return -3;
@@ -1421,50 +1512,39 @@ static int launch_mxfp8_decode(
     const int num_m_blks = (size_m + BM - 1) / BM;
     const int num_n_blks = (padded_n + BN - 1) / BN;
     const int total_k_tiles = padded_k / BK;
-    split_k = bounded_splits(workspace, split_k, total_k_tiles,
-                             static_cast<size_t>(num_m_blks) * num_n_blks, BM * BN, size_m, padded_n);
-
-    int32_t* ws_counters = nullptr;
-    float* ws_partials = nullptr;
-    if (split_k > 1) {
-        ws_counters = reinterpret_cast<int32_t*>(workspace);
-        ws_partials = reinterpret_cast<float*>(
-            reinterpret_cast<uint8_t*>(workspace) + MAX_COUNTER_BYTES);
-    }
-
-    const dim3 grid(num_m_blks * num_n_blks, split_k);
+    const size_t tiles = static_cast<size_t>(num_m_blks) * num_n_blks;
     constexpr int THREADS = WARPS_M * WARPS_N * WARPS_K * 32;
-
-    if (FIXED_K || size_k == padded_k) {
-        int rc = ensure_dynamic_smem(
-            mxfp8_decode_gemm_kernel<BM, BN, WARPS_M, WARPS_N, WARPS_K, STAGES, MIN_BLKS, true, FIXED_K, FIXED_N, BK, CHECK_SCALE_TILE>,
-            SMEM_BYTES, cfg_aligned);
+    auto launch = [&](auto aligned, bool (&configured)[16]) {
+        constexpr bool ALIGNED = decltype(aligned)::value;
+        constexpr auto kernel = mxfp8_decode_gemm_kernel<BM, BN, WARPS_M, WARPS_N, WARPS_K,
+            STAGES, MIN_BLKS, ALIGNED, FIXED_K, FIXED_N, BK, CHECK_SCALE_TILE>;
+        int rc = ensure_dynamic_smem(kernel, SMEM_BYTES, configured);
         if (rc != 0) return rc;
-        mxfp8_decode_gemm_kernel<BM, BN, WARPS_M, WARPS_N, WARPS_K, STAGES, MIN_BLKS, true, FIXED_K, FIXED_N, BK, CHECK_SCALE_TILE>
-            <<<grid, THREADS, SMEM_BYTES, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(a_bf16),
-                reinterpret_cast<const uint4*>(w_marlin),
-                reinterpret_cast<const uint8_t*>(s_marlin),
-                reinterpret_cast<const __nv_bfloat16*>(bias_bf16),
-                reinterpret_cast<__nv_bfloat16*>(c_bf16),
-                ws_counters, ws_partials,
-                size_m, size_n, size_k, padded_n, padded_k, split_k);
-    } else if constexpr (!FIXED_K) {
-        int rc = ensure_dynamic_smem(
-            mxfp8_decode_gemm_kernel<BM, BN, WARPS_M, WARPS_N, WARPS_K, STAGES, MIN_BLKS, false>,
-            SMEM_BYTES, cfg_unaligned);
-        if (rc != 0) return rc;
-        mxfp8_decode_gemm_kernel<BM, BN, WARPS_M, WARPS_N, WARPS_K, STAGES, MIN_BLKS, false>
-            <<<grid, THREADS, SMEM_BYTES, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(a_bf16),
-                reinterpret_cast<const uint4*>(w_marlin),
-                reinterpret_cast<const uint8_t*>(s_marlin),
-                reinterpret_cast<const __nv_bfloat16*>(bias_bf16),
-                reinterpret_cast<__nv_bfloat16*>(c_bf16),
-                ws_counters, ws_partials,
-                size_m, size_n, size_k, padded_n, padded_k, split_k);
+        int wave = 0;
+        if (workspace && config.tune && (min_k_tiles || split_k > 1))
+            wave = resident_wave<kernel>(config.sm, THREADS, SMEM_BYTES);
+        if (min_k_tiles)
+            split_k = choose_split_k(tiles, total_k_tiles, config.sm, min_k_tiles, wave);
+        split_k = bounded_splits(workspace, split_k, total_k_tiles, tiles, BM * BN, size_m, padded_n);
+        if (!min_k_tiles && wave)
+            split_k = trim_split_tail(split_k, tiles, total_k_tiles, wave);
+        float* partials = split_k > 1 ? reinterpret_cast<float*>(
+            reinterpret_cast<uint8_t*>(workspace) + MAX_COUNTER_BYTES) : nullptr;
+        const dim3 grid(num_m_blks * num_n_blks, split_k);
+        kernel<<<grid, THREADS, SMEM_BYTES, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(a_bf16),
+            reinterpret_cast<const uint4*>(w_marlin),
+            reinterpret_cast<const uint8_t*>(s_marlin),
+            reinterpret_cast<const __nv_bfloat16*>(bias_bf16),
+            reinterpret_cast<__nv_bfloat16*>(c_bf16),
+            split_k > 1 ? reinterpret_cast<int32_t*>(workspace) : nullptr, partials,
+            size_m, size_n, size_k, padded_n, padded_k, split_k);
+        return static_cast<int>(cudaGetLastError());
+    };
+    if constexpr (!FIXED_K) {
+        if (size_k != padded_k) return launch(std::false_type{}, cfg_unaligned);
     }
-    return static_cast<int>(cudaGetLastError());
+    return launch(std::true_type{}, cfg_aligned);
 }
 
 // A Marlin K16 tile already contains the two B registers of every MMA
@@ -1611,13 +1691,17 @@ direct_decode(const __nv_bfloat16 *__restrict__ a, const uint4 *__restrict__ w,
 
 template <int MT, int HALVES, int WK, bool SHORT_M = false>
 int launch_direct(const void *a, const void *w, const void *s, const void *bias, void *c, void *ws, int m,
-                  int n, int k, int pn, int pk, int splits, cudaStream_t stream) {
+                  int n, int k, int pn, int pk, int splits, cudaStream_t stream, WaveConfig config = {}) {
     if (k != pk)
         return -3;
     constexpr int BM = SHORT_M ? 8 : 16 * MT, BN = 32 * HALVES;
     const int mb = (m + BM - 1) / BM, nb = pn / BN;
     const size_t tiles = static_cast<size_t>(mb) * nb;
     splits = bounded_splits(ws, splits, k / 32, tiles, BM * BN, m, pn);
+    if (splits > 1 && config.tune) {
+        const int wave = resident_wave<direct_decode<MT, HALVES, WK, SHORT_M>>(config.sm, 32 * WK, 0);
+        splits = trim_split_tail(splits, tiles, k / 32, wave);
+    }
     float *partials =
         splits > 1 ? reinterpret_cast<float *>(static_cast<char *>(ws) + MAX_COUNTER_BYTES) : nullptr;
     const dim3 grid(nb, mb, splits);
@@ -1626,29 +1710,6 @@ int launch_direct(const void *a, const void *w, const void *s, const void *bias,
         static_cast<const uint32_t *>(s), static_cast<const __nv_bfloat16 *>(bias),
         static_cast<__nv_bfloat16 *>(c), static_cast<unsigned *>(ws), partials, m, n, k, pn, splits);
     return (int)cudaGetLastError();
-}
-
-static int choose_split_k(int num_tiles, int total_k_tiles, int sm_count, int min_kt_per_cta, int target_waves) {
-    if (total_k_tiles <= min_kt_per_cta) return 1;
-    const int target_ctas = sm_count * target_waves;
-    if (num_tiles >= target_ctas) return 1;
-    int sk = (target_ctas + num_tiles - 1) / num_tiles;
-    const int max_sk = total_k_tiles / min_kt_per_cta;
-    if (sk > max_sk) sk = max_sk;
-    if (sk < 1) sk = 1;
-    if (sk > 1 && (total_k_tiles % sk) != 0) {
-        for (int delta = 1; delta <= 2; ++delta) {
-            if (sk + delta <= max_sk && (total_k_tiles % (sk + delta)) == 0) {
-                sk = sk + delta;
-                break;
-            }
-            if (sk - delta >= 2 && (total_k_tiles % (sk - delta)) == 0) {
-                sk = sk - delta;
-                break;
-            }
-        }
-    }
-    return sk;
 }
 
 // For short Engram batches, transpose the MMA: sixteen weight columns form
@@ -1882,7 +1943,7 @@ size_t sm80_mxfp8_decode_workspace_bytes(int max_m, int max_padded_n) {
     return compute_workspace_bytes(max_m, max_padded_n);
 }
 
-int sm80_mxfp8_decode_gemm_cfg(
+static int dispatch_decode_cfg(
     const void* a_bf16,
     const void* w_marlin,
     const void* s_marlin,
@@ -1896,7 +1957,7 @@ int sm80_mxfp8_decode_gemm_cfg(
     int padded_k,
     int cfg_id,
     int split_k,
-    cudaStream_t stream) {
+    cudaStream_t stream, WaveConfig config) {
     if (size_m <= 0 || size_n <= 0 || size_k <= 0 || padded_n <= 0 || padded_k <= 0) return -1;
     if ((padded_n & 63) != 0 || (padded_k & 63) != 0 || (size_n & 3) != 0 ||
         (size_k & 7) != 0 || size_n > padded_n || size_k > padded_k) return -2;
@@ -1904,9 +1965,9 @@ int sm80_mxfp8_decode_gemm_cfg(
     // Staged arguments: BM, BN, warps in M/N/K, pipeline stages, residency bound.
     // Direct arguments: M16 tiles, N32 halves, K warps, eight-row output tile.
 #define STAGED(...) launch_mxfp8_decode<__VA_ARGS__>(a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace, \
-        size_m, size_n, size_k, padded_n, padded_k, split_k, stream)
+        size_m, size_n, size_k, padded_n, padded_k, split_k, stream, config)
 #define DIRECT(...) launch_direct<__VA_ARGS__>(a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace, \
-        size_m, size_n, size_k, padded_n, padded_k, split_k, stream)
+        size_m, size_n, size_k, padded_n, padded_k, split_k, stream, config)
     // The transposed kernels read full Engram tiles with fixed packed strides.
     if ((cfg_id == 27 || cfg_id == 29) &&
         (size_k != ENGRAM_K || padded_k != ENGRAM_K || size_n != ENGRAM_N ||
@@ -1962,7 +2023,7 @@ int sm80_mxfp8_decode_gemm_cfg(
 #undef STAGED
 }
 
-int sm80_mxfp8_decode_gemm(
+int sm80_mxfp8_decode_gemm_cfg(
     const void* a_bf16,
     const void* w_marlin,
     const void* s_marlin,
@@ -1974,23 +2035,46 @@ int sm80_mxfp8_decode_gemm(
     int size_k,
     int padded_n,
     int padded_k,
+    int cfg_id,
+    int split_k,
     cudaStream_t stream) {
+    return dispatch_decode_cfg(a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
+                               size_m, size_n, size_k, padded_n, padded_k, cfg_id, split_k, stream, {});
+}
+
+static int decode_gemm(
+    const void* a_bf16,
+    const void* w_marlin,
+    const void* s_marlin,
+    const void* bias_bf16,
+    void* c_bf16,
+    void* workspace,
+    int size_m,
+    int size_n,
+    int size_k,
+    int padded_n,
+    int padded_k,
+    cudaStream_t stream, bool replicated) {
     if (size_m <= 0 || size_n <= 0 || size_k <= 0 || padded_n <= 0 || padded_k <= 0) return -1;
     if ((padded_n & 63) != 0 || (padded_k & 63) != 0 || (size_n & 3) != 0 ||
         (size_k & 7) != 0 || size_n > padded_n || size_k > padded_k) return -2;
 
     int dev = 0;
-    cudaGetDevice(&dev);
-    const int sm = get_sm_count(dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) return -3;
+    const int local_sm = get_sm_count(dev);
+    if (local_sm <= 0) return -3;
+    // A replicated projection can feed indexer top-k or the drafter. Use one
+    // common launch plan across ranks when asymmetric tuning is requested.
+    const int sm = replicated ? 128 : local_sm;
+    const WaveConfig config{sm, !replicated && asym_wave_enabled(sm)};
     if (sm >= 100 && size_n == padded_n && size_k == padded_k) {
         if (const DecodePlan* plan = tuned_plan(size_m, size_n, size_k, sm)) {
-            return sm80_mxfp8_decode_gemm_cfg(
+            return dispatch_decode_cfg(
                 a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
                 size_m, size_n, size_k, padded_n, padded_k,
-                workspace ? plan->cfg : plan->workspace_free_cfg, workspace ? plan->splits : 1, stream);
+                workspace ? plan->cfg : plan->workspace_free_cfg, workspace ? plan->splits : 1, stream, config);
         }
     }
-    const int total_k_tiles = padded_k >> 6;
     const bool n128 = ((padded_n & 127) == 0);
 
     // With no split-K workspace, a 32-column tile gives narrow matrices
@@ -2014,48 +2098,52 @@ int sm80_mxfp8_decode_gemm(
 
     if (size_m <= 16) {
         if (n128) {
-            const int sk = choose_split_k(padded_n >> 7, total_k_tiles, sm, 3, 2);
             return launch_mxfp8_decode<16, 128, 1, 4, 2, 3, 2>(
                 a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
-                size_m, size_n, size_k, padded_n, padded_k, sk, stream);
+                size_m, size_n, size_k, padded_n, padded_k, 1, stream, config, 3);
         }
-        const int sk = choose_split_k(padded_n >> 6, total_k_tiles, sm, 3, 2);
         return launch_mxfp8_decode<16, 64, 1, 2, 2, 4, 4>(
             a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
-            size_m, size_n, size_k, padded_n, padded_k, sk, stream);
+            size_m, size_n, size_k, padded_n, padded_k, 1, stream, config, 3);
     }
 
     if (size_m <= 32) {
-        const int sk = choose_split_k(padded_n >> 6, total_k_tiles, sm, 4, 2);
         return launch_mxfp8_decode<32, 64, 1, 2, 2, 4, 3>(
             a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
-            size_m, size_n, size_k, padded_n, padded_k, sk, stream);
+            size_m, size_n, size_k, padded_n, padded_k, 1, stream, config, 4);
     }
 
     if (size_m <= 48) {
         if (n128 && (padded_n >> 7) >= 32) {
-            const int sk = choose_split_k(padded_n >> 7, total_k_tiles, sm, 4, 2);
             return launch_mxfp8_decode<48, 128, 1, 4, 2, 3, 2>(
                 a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
-                size_m, size_n, size_k, padded_n, padded_k, sk, stream);
+                size_m, size_n, size_k, padded_n, padded_k, 1, stream, config, 4);
         }
-        const int sk = choose_split_k(padded_n >> 6, total_k_tiles, sm, 4, 2);
         return launch_mxfp8_decode<48, 64, 1, 2, 2, 3, 2>(
             a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
-            size_m, size_n, size_k, padded_n, padded_k, sk, stream);
+            size_m, size_n, size_k, padded_n, padded_k, 1, stream, config, 4);
     }
 
-    const int m_blks64 = (size_m + 63) / 64;
     if (n128) {
-        const int sk = choose_split_k(m_blks64 * (padded_n >> 7), total_k_tiles, sm, 4, 2);
         return launch_mxfp8_decode<64, 128, 1, 4, 2, 3, 1>(
             a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
-            size_m, size_n, size_k, padded_n, padded_k, sk, stream);
+            size_m, size_n, size_k, padded_n, padded_k, 1, stream, config, 4);
     }
-    const int sk = choose_split_k(m_blks64 * (padded_n >> 6), total_k_tiles, sm, 4, 2);
     return launch_mxfp8_decode<64, 64, 1, 2, 2, 3, 2>(
         a_bf16, w_marlin, s_marlin, bias_bf16, c_bf16, workspace,
-        size_m, size_n, size_k, padded_n, padded_k, sk, stream);
+        size_m, size_n, size_k, padded_n, padded_k, 1, stream, config, 4);
+}
+
+int sm80_mxfp8_decode_gemm(const void* a, const void* w, const void* scales,
+                           const void* bias, void* c, void* workspace, int m, int n,
+                           int k, int padded_n, int padded_k, cudaStream_t stream) {
+    return decode_gemm(a, w, scales, bias, c, workspace, m, n, k, padded_n, padded_k, stream, false);
+}
+
+int sm80_mxfp8_decode_gemm_replicated(const void* a, const void* w, const void* scales,
+                           const void* bias, void* c, void* workspace, int m, int n,
+                           int k, int padded_n, int padded_k, cudaStream_t stream) {
+    return decode_gemm(a, w, scales, bias, c, workspace, m, n, k, padded_n, padded_k, stream, true);
 }
 
 }  // extern "C"

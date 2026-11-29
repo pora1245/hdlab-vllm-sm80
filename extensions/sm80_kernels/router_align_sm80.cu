@@ -30,6 +30,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <type_traits>
 
@@ -39,6 +40,11 @@ static constexpr int MAX_EXPERTS = 512;
 static constexpr int MAX_TOPK = 8;
 static constexpr int MAX_M_FUSED = 512;
 static constexpr int MAX_SMEM_SORT_ITEMS = 4096;
+// Per-device barrier block (int32): [0] last-CTA align barrier,
+// [TICKET_BASE, TICKET_BASE + 16) small-M router tickets. Zero between launches.
+static constexpr int TICKET_BASE = 16;
+static constexpr int TICKET_GLOBAL = 15;                // relative to TICKET_BASE
+static constexpr size_t BARRIER_BYTES = 256;
 
 // ---------------------------------------------------------------------------
 // SM80 PTX Primitives
@@ -133,11 +139,23 @@ __device__ __forceinline__ void cmp_swap(uint16_t& a, uint16_t& b) {
 //   Double-buffered ldmatrix + mma pipeline, grid = (N_blks, SPLIT_K, M_blks)
 // ---------------------------------------------------------------------------
 template <int BM, int BN, int STAGES>
-__global__ __launch_bounds__(128, (STAGES == 2 && BM == 64) ? 3 : 2) void router_gemm_bk128_kernel(
+struct RouterGemmShape {
+    static constexpr int BK = 128;
+    static constexpr size_t STAGE_A = (size_t)BM * BK * 2;
+    static constexpr size_t STAGE_B = (size_t)BN * BK * 2;
+    static constexpr size_t SMEM_BYTES = STAGES * (STAGE_A + STAGE_B);
+};
+
+// One (BN expert tile, K split, BM token tile) of the split-K gate GEMM.
+// Writes part_logits[bid_k, m0.., n0..]. smem_raw: SMEM_BYTES, 16B aligned.
+template <int BM, int BN, int STAGES>
+__device__ __forceinline__ void router_gemm_bk128_tile(
     const __nv_bfloat16* __restrict__ x_ptr,
     const __nv_bfloat16* __restrict__ w_ptr,
     float* __restrict__ part_logits,
-    int M, int K, int E, int split_k) {
+    int M, int K, int E, int split_k,
+    int n0, int bid_k, int m0,
+    uint8_t* smem_raw) {
     static constexpr int BK = 128;
     static constexpr int THREADS = 128;
     static constexpr int WM = (BM == 16) ? 1 : 2;
@@ -147,10 +165,7 @@ __global__ __launch_bounds__(128, (STAGES == 2 && BM == 64) ? 3 : 2) void router
     static constexpr size_t STAGE_A = (size_t)BM * BK * 2;
     static constexpr size_t STAGE_B = (size_t)BN * BK * 2;
 
-    __shared__ __align__(16) uint8_t smem_raw[STAGES * (STAGE_A + STAGE_B)];
-
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    const int n0 = blockIdx.x * BN, bid_k = blockIdx.y, m0 = blockIdx.z * BM;
 
     const int total_kt = K >> 7;
     const int kt_per_split = (total_kt + split_k - 1) / split_k;
@@ -281,6 +296,17 @@ __global__ __launch_bounds__(128, (STAGES == 2 && BM == 64) ? 3 : 2) void router
             if (gr1 < M) { if (gc0 < E) out_base[(size_t)gr1 * E + gc0] = acc[mi][ni][2]; if (gc0 + 1 < E) out_base[(size_t)gr1 * E + gc0 + 1] = acc[mi][ni][3]; }
         }
     }
+}
+
+template <int BM, int BN, int STAGES>
+__global__ __launch_bounds__(128, (STAGES == 2 && BM == 64) ? 3 : 2) void router_gemm_bk128_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    float* __restrict__ part_logits,
+    int M, int K, int E, int split_k) {
+    __shared__ __align__(16) uint8_t smem_raw[RouterGemmShape<BM, BN, STAGES>::SMEM_BYTES];
+    router_gemm_bk128_tile<BM, BN, STAGES>(x_ptr, w_ptr, part_logits, M, K, E, split_k,
+                                           blockIdx.x * BN, blockIdx.y, blockIdx.z * BM, smem_raw);
 }
 
 // Fallback BK=64 GEMM for K % 128 != 0
@@ -747,7 +773,7 @@ __global__ __launch_bounds__(256, 4) void router_reduce_topk_align_fast_kernel(
             if (tid == 0) {
                 int done = atomicAdd(barrier_cnt, 1) + 1;
                 int is_last = (done == (int)gridDim.x) ? 1 : 0;
-                if (is_last) *barrier_cnt = 0;
+                if (is_last) atomicExch(barrier_cnt, 0);
                 s_is_last = is_last;
             }
             __syncthreads();
@@ -777,16 +803,14 @@ __global__ __launch_bounds__(512, 2) void router_fast_align_512_kernel(
 // Per-device state & 164 KiB SMEM carveout opt-in
 // ---------------------------------------------------------------------------
 struct RouterDeviceState {
+    // Calls and graph replays sharing device state must execute in order.
     float* part_buf = nullptr;
-    size_t part_bytes = 0;
     int32_t* barrier = nullptr;
 };
 
 static std::mutex g_router_mu;
 static RouterDeviceState g_dev_state[64];
 static std::atomic<uint64_t> g_smem_cfg_mask{0};
-
-static constexpr size_t DEFAULT_PART_BYTES = 16 * 1024 * 1024;
 
 static void ensure_smem_attrs(int dev) {
     uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << dev) : 0ULL;
@@ -811,35 +835,39 @@ static void ensure_smem_attrs(int dev) {
     if (bit != 0ULL) g_smem_cfg_mask.fetch_or(bit, std::memory_order_release);
 }
 
-static int ensure_device_state(int dev, cudaStream_t stream, bool allow_alloc) {
+static int ensure_device_state(int dev, cudaStream_t stream, bool need_part) {
     if (dev < 0 || dev >= 64) return -1;
     std::lock_guard<std::mutex> lock(g_router_mu);
     RouterDeviceState& st = g_dev_state[dev];
-    if (st.part_buf != nullptr && st.barrier != nullptr) return 0;
-    if (!allow_alloc) return -1;
+    if (st.barrier && (!need_part || st.part_buf)) return 0;
 
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+    if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess ||
         cap_status != cudaStreamCaptureStatusNone) {
         return -1;
     }
 
     int prev_dev = -1;
-    cudaGetDevice(&prev_dev);
-    if (prev_dev != dev) cudaSetDevice(dev);
+    if (cudaGetDevice(&prev_dev) != cudaSuccess ||
+        (prev_dev != dev && cudaSetDevice(dev) != cudaSuccess)) return -2;
 
-    cudaError_t err1 = cudaSuccess, err2 = cudaSuccess;
-    if (st.part_buf == nullptr) {
-        err1 = cudaMalloc(&st.part_buf, DEFAULT_PART_BYTES);
-        if (err1 == cudaSuccess) st.part_bytes = DEFAULT_PART_BYTES;
+    cudaError_t err = cudaSuccess;
+    if (!st.barrier) {
+        int32_t* tmp = nullptr;
+        err = cudaMalloc(&tmp, BARRIER_BYTES);
+        if (err == cudaSuccess) err = cudaMemsetAsync(tmp, 0, BARRIER_BYTES, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+        if (err == cudaSuccess) st.barrier = tmp;
+        else if (tmp) cudaFree(tmp);
     }
-    if (st.barrier == nullptr) {
-        err2 = cudaMalloc(&st.barrier, 64);
-        if (err2 == cudaSuccess) err2 = cudaMemset(st.barrier, 0, 64);
+    if (err == cudaSuccess && need_part && !st.part_buf) {
+        float* tmp = nullptr;
+        err = cudaMalloc(&tmp, size_t{8} * MAX_M_FUSED * MAX_EXPERTS * sizeof(float));
+        if (err == cudaSuccess) st.part_buf = tmp;
     }
     ensure_smem_attrs(dev);
     if (prev_dev != dev && prev_dev >= 0) cudaSetDevice(prev_dev);
-    if (err1 != cudaSuccess || err2 != cudaSuccess) {
+    if (err != cudaSuccess) {
         (void)cudaGetLastError();
         return -2;
     }
@@ -848,7 +876,9 @@ static int ensure_device_state(int dev, cudaStream_t stream, bool allow_alloc) {
 
 // A warp owns one E=384 row. Hardware integer reductions choose a stable
 // floating-point maximum, then the smallest expert index on ties.
-template<int SPLIT,int ROWS>
+// ALIGN=false is the top-k-only variant: no output initialization, no ticket,
+// no align pass (consumers read topk_ids / topk_weights directly).
+template<int SPLIT,int ROWS,bool ALIGN=true>
 __global__ __launch_bounds__(256,4) void router_warp384_kernel(
     const float* part, const float* bias, const int32_t* expert_map,
     const float* bias_vl, const int64_t* input_ids, int32_t* barrier,
@@ -861,7 +891,7 @@ __global__ __launch_bounds__(256,4) void router_warp384_kernel(
     // Distribute full-capacity output initialization across the producer CTAs.
     // Every initializing warp publishes its stores before the last-CTA ticket.
     // The final align pass can then overwrite only the actual routed entries.
-    if(t<ROWS*32){
+    if(ALIGN && t<ROWS*32){
         int i=blockIdx.x*(ROWS*32)+t,stride=gridDim.x*(ROWS*32);
         int4 fill=make_int4(M*6,M*6,M*6,M*6);
         for(int j=i;j<max_tokens/4;j+=stride)reinterpret_cast<int4*>(sorted)[j]=fill;
@@ -906,10 +936,180 @@ __global__ __launch_bounds__(256,4) void router_warp384_kernel(
         }
         if(l<6){ids[m*6+l]=selected_id;weights[m*6+l]=selected*(scale/(sum>0?sum:1));}
     }
+    if constexpr(!ALIGN) return;
     if(t/32<ROWS)__threadfence();__syncthreads();
-    if(t==0){last=(atomicAdd(barrier,1)+1)==gridDim.x;if(last)*barrier=0;}
+    if(t==0){last=(atomicAdd(barrier,1)+1)==gridDim.x;if(last)atomicExch(barrier,0);}
     __syncthreads();if(!last)return;
     cta_fast_align<256,true,true>(al,ids,expert_map,sorted,experts,padded,M,E_cnt,6,block_size,max_tokens,max_blocks,ignore_invalid);
+}
+
+// ---------------------------------------------------------------------------
+// Small-M (M <= 16) single-launch router for E=384, top-6.
+//
+//   all CTAs : split-K gate GEMM tile (BM=16, BN=32, BK=128, 3 stages), grid
+//              (12 expert tiles, split_k); with DO_ALIGN they also prefill the
+//              sorted_token_ids sentinels / expert_ids=-1 like router_warp384.
+//   last CTA per expert tile (ticket 1): fixed-order split reduction (same
+//              order as router_warp384), sqrtsoftplus (log1pf/expf guards) +
+//              per-row bias / image bias + NaN guard.  Score and weight are
+//              stored in place into the split-0 / split-1 partial slots of the
+//              same (row, expert) so no extra workspace is needed.
+//   last expert-tile finisher (ticket 2): deterministic top-6 per row (stable
+//              float max, smallest expert id on ties), renormalize + scale,
+//              write topk_ids / topk_weights; with DO_ALIGN run the group-only
+//              in-SMEM align (cta_fast_align<128, true, true>).
+// Topk-only mode (DO_ALIGN=false) never touches the align outputs: it is the
+// fast path when sm80_mxfp4_moe_small_m consumes topk_ids/topk_weights
+// directly and builds its own compact metadata.
+// ---------------------------------------------------------------------------
+static constexpr int SMALL_M_MAX = 16;
+static constexpr int SMALL_E = 384;
+static constexpr int SMALL_BN = 32;
+static constexpr int SMALL_TILES = SMALL_E / SMALL_BN;   // 12
+static constexpr int SMALL_TOPK = 6;
+static constexpr int SMALL_SPLIT = 8;
+static_assert(SMALL_TILES <= TICKET_GLOBAL, "per-tile tickets overlap the global ticket");
+static_assert((TICKET_BASE + TICKET_GLOBAL + 1) * sizeof(int32_t) <= BARRIER_BYTES, "ticket block");
+
+// Ticket pattern (as in CUTLASS semaphores): writes ordered by __syncthreads,
+// one thread publishes with a gpu-scope acq_rel atomic (release cumulative over
+// the barrier, acquire of earlier arrivals); consumers use L1-bypassing loads.
+__device__ __forceinline__ int atom_add_acq_rel_gpu(int* p, int v) {
+    int old;
+    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;\n" : "=r"(old) : "l"(p), "r"(v) : "memory");
+    return old;
+}
+
+using SmallGemm = RouterGemmShape<16, SMALL_BN, 3>;
+static constexpr size_t SMALL_SMEM =
+    SmallGemm::SMEM_BYTES > sizeof(AlignSmem) ? SmallGemm::SMEM_BYTES : sizeof(AlignSmem);
+
+template <bool DO_ALIGN>
+__global__ __launch_bounds__(128, 2) void router_small_m_fused_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    float* part,                                  // [split_k, M, 384] workspace
+    const float* __restrict__ bias,
+    const float* __restrict__ bias_vl,
+    const int64_t* __restrict__ input_ids,
+    const int32_t* __restrict__ expert_map,
+    int32_t* tickets,                             // [16]: per-tile 0..11, global 15
+    float* __restrict__ weights,
+    int32_t* ids,
+    int32_t* sorted, int32_t* experts, int32_t* padded,
+    int M, int K, int E_cnt, int split_k, int block_size, int max_tokens, int max_blocks,
+    float scale, int ignore_invalid, int64_t sentinel) {
+    __shared__ __align__(16) uint8_t smem_raw[SMALL_SMEM];
+    __shared__ int s_flag;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int tile = blockIdx.x;
+    const int n0 = tile * SMALL_BN;
+
+    if constexpr (DO_ALIGN) {
+        // Distributed full-capacity initialization (see router_warp384_kernel);
+        // published by the ticket fences below.
+        const int nthreads = gridDim.x * gridDim.y * blockDim.x;
+        const int i = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + tid;
+        const int fill_v = M * SMALL_TOPK;
+        const int4 fill = make_int4(fill_v, fill_v, fill_v, fill_v);
+        for (int j = i; j < max_tokens / 4; j += nthreads) reinterpret_cast<int4*>(sorted)[j] = fill;
+        if ((max_tokens / 4) * 4 + i < max_tokens) sorted[(max_tokens / 4) * 4 + i] = fill_v;
+        for (int j = i; j < max_blocks; j += nthreads) experts[j] = -1;
+    }
+
+    router_gemm_bk128_tile<16, SMALL_BN, 3>(x_ptr, w_ptr, part, M, K, SMALL_E, split_k,
+                                            n0, blockIdx.y, 0, smem_raw);
+
+    // ---- ticket 1: last K split of this expert tile reduces it --------------
+    __syncthreads();
+    if (tid == 0) {
+        int prev = atom_add_acq_rel_gpu(&tickets[tile], 1);
+        int last = (prev == split_k - 1) ? 1 : 0;
+        if (last) atomicExch(&tickets[tile], 0);
+        s_flag = last;
+    }
+    __syncthreads();
+    if (!s_flag) return;
+
+    const size_t split_stride = (size_t)M * SMALL_E;
+    for (int i = tid; i < M * SMALL_BN; i += blockDim.x) {
+        const int row = i >> 5;
+        const int e = n0 + (i & 31);
+        float* p = part + (size_t)row * SMALL_E + e;
+        float v = 0;
+        for (int sp = 0; sp < split_k; ++sp) v += __ldcg(p + sp * split_stride);
+        const bool img = bias_vl && input_ids && sentinel > 0 && input_ids[row] >= sentinel &&
+                         input_ids[row] < sentinel + 5;
+        const float* bp = img ? bias_vl : bias;
+        const float w = eval_sqrtsoftplus(v);
+        float value = w + (bp ? bp[e] : 0);
+        if (isnan(value)) value = -1e30f;
+        __stcg(p, value);                 // split-0 slot -> selection score
+        __stcg(p + split_stride, w);      // split-1 slot -> routing weight
+    }
+
+    // ---- ticket 2: last finished tile selects top-6 per row ------------------
+    __syncthreads();
+    if (tid == 0) {
+        int prev = atom_add_acq_rel_gpu(&tickets[TICKET_GLOBAL], 1);
+        int last = (prev == (int)gridDim.x - 1) ? 1 : 0;
+        if (last) atomicExch(&tickets[TICKET_GLOBAL], 0);
+        s_flag = last;
+    }
+    __syncthreads();
+    if (!s_flag) return;
+
+    for (int m = wid; m < M; m += (int)(blockDim.x >> 5)) {
+        float value[12], weight[12];
+        #pragma unroll
+        for (int i = 0; i < 12; i++) {
+            value[i] = __ldcg(part + (size_t)m * SMALL_E + i * 32 + lane);
+            weight[i] = __ldcg(part + split_stride + (size_t)m * SMALL_E + i * 32 + lane);
+        }
+        float selected = 0, sum = 0;
+        int selected_id = 0;
+        #pragma unroll
+        for (int rank = 0; rank < SMALL_TOPK; rank++) {
+            float vmax = value[0];
+            #pragma unroll
+            for (int i = 1; i < 12; i++) vmax = fmaxf(vmax, value[i]);
+            unsigned u = __float_as_uint(vmax);
+            unsigned ordered = u ^ ((int(u) < 0) ? 0xffffffffU : 0x80000000U);
+            ordered = __reduce_max_sync(0xffffffff, ordered);
+            u = ordered ^ ((ordered & 0x80000000U) ? 0x80000000U : 0xffffffffU);
+            vmax = __uint_as_float(u);
+            int winner = SMALL_E;
+            #pragma unroll
+            for (int i = 0; i < 12; i++) if (value[i] == vmax) winner = min(winner, i * 32 + lane);
+            winner = __reduce_min_sync(0xffffffff, winner);
+            float picked = 0;
+            #pragma unroll
+            for (int i = 0; i < 12; i++) if (i * 32 + lane == winner) { picked = weight[i]; value[i] = -INFINITY; }
+            picked = __shfl_sync(0xffffffff, picked, winner & 31);
+            sum += picked;
+            if (lane == rank) { selected = picked; selected_id = winner; }
+        }
+        if (lane < SMALL_TOPK) {
+            ids[m * SMALL_TOPK + lane] = selected_id;
+            weights[m * SMALL_TOPK + lane] = selected * (scale / (sum > 0 ? sum : 1));
+        }
+    }
+
+    if constexpr (DO_ALIGN) {
+        __syncthreads();  // topk_ids visible CTA-wide; GEMM SMEM is free for reuse
+        AlignSmem& al = *reinterpret_cast<AlignSmem*>(smem_raw);
+        cta_fast_align<128, true, true>(al, ids, expert_map, sorted, experts, padded, M, E_cnt,
+                                        SMALL_TOPK, block_size, max_tokens, max_blocks, ignore_invalid);
+    }
+}
+
+static int router_small_m_max() {
+    static const int v = [] {
+        const char* e = std::getenv("HDLAB_ROUTER_SMALL_M_MAX");
+        int m = e ? std::atoi(e) : 8;
+        return m < 0 ? 0 : (m > SMALL_M_MAX ? SMALL_M_MAX : m);
+    }();
+    return v;
 }
 
 static int launch_reduce_topk_align(
@@ -927,11 +1127,12 @@ static int launch_reduce_topk_align(
     int M, int E, int E_cnt, int topk, int split_k, int block_size,
     int max_num_tokens_padded, int max_num_m_blocks,
     float routed_scaling_factor, int ignore_invalid_experts, int64_t image_sentinel_lo,
-    cudaStream_t stream, bool fast384=false) {
-    if(fast384 && E==384 && topk==6 && M<=192 && barrier_ptr && split_k==8) {
+    cudaStream_t stream, bool fast384=false, bool topk_only=false) {
+    if(E==384 && topk==6 && M<=192 && split_k==8 && fast384 && barrier_ptr) {
         auto run384=[&](auto rows){
             constexpr int R=decltype(rows)::value;
-            router_warp384_kernel<8,R><<<(M+R-1)/R,256,0,stream>>>(
+            auto kern=topk_only ? router_warp384_kernel<8,R,false> : router_warp384_kernel<8,R,true>;
+            kern<<<(M+R-1)/R,256,0,stream>>>(
                 part_buf,bias_ptr,expert_map,bias_vl_ptr,input_ids,barrier_ptr,
                 topk_weights,topk_ids,sorted_token_ids,expert_ids,num_tokens_post_padded,
                 M,E_cnt,block_size,max_num_tokens_padded,max_num_m_blocks,routed_scaling_factor,
@@ -941,7 +1142,7 @@ static int launch_reduce_topk_align(
         else run384(std::integral_constant<int,1>{});
         return cudaGetLastError()==cudaSuccess?0:-2;
     }
-    const bool fuse_align = (M <= 192) && (M <= 2 || barrier_ptr != nullptr);
+    const bool fuse_align = !topk_only && (M <= 192) && (M <= 2 || barrier_ptr != nullptr);
     int grid_x = (M + 1) / 2;
     if (grid_x > 108) grid_x = 108;
 
@@ -984,7 +1185,7 @@ static int launch_reduce_topk_align(
 
     if (cudaGetLastError() != cudaSuccess) return -2;
 
-    if (!fuse_align) {
+    if (!fuse_align && !topk_only) {
         router_fast_align_512_kernel<<<1, 512, 0, stream>>>(
             topk_ids, expert_map, sorted_token_ids, expert_ids, num_tokens_post_padded,
             M, E_cnt, topk, block_size, max_num_tokens_padded, max_num_m_blocks, ignore_invalid_experts);
@@ -1006,7 +1207,7 @@ size_t sm80_fused_gate_topk_align_workspace_bytes(int M, int num_experts) {
     return (size_t)8 * (size_t)M * (size_t)num_experts * sizeof(float);
 }
 
-int sm80_fused_gate_topk_align(
+static int fused_gate_topk_align(
     const void* x_bf16,
     const void* w_gate_bf16,
     const void* e_score_bias_fp32,
@@ -1022,7 +1223,7 @@ int sm80_fused_gate_topk_align(
     int M, int K, int num_experts, int num_local_experts, int topk, int block_size,
     int max_num_tokens_padded, int max_num_m_blocks,
     float routed_scaling_factor, int ignore_invalid_experts, int64_t image_sentinel_lo,
-    void* stream_ptr) {
+    void* stream_ptr, bool ep4_topk_consumer) {
     if (M <= 0 || M > MAX_M_FUSED || K <= 0 || (K & 63) != 0 ||
         num_experts <= 0 || num_experts > MAX_EXPERTS ||
         topk <= 0 || topk > MAX_TOPK || block_size <= 0 ||
@@ -1034,14 +1235,50 @@ int sm80_fused_gate_topk_align(
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return -2;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
 
+    // Null align outputs = top-k only (sm80_mxfp4_moe_small_m reads topk_ids /
+    // topk_weights directly); a partial set of align outputs is an error.
+    const int n_align_null = (sorted_token_ids_i32 == nullptr) + (expert_ids_i32 == nullptr) +
+                             (num_tokens_post_padded_i32 == nullptr);
+    if (n_align_null != 0 && n_align_null != 3) return -1;
+    const bool topk_only = (n_align_null == 3);
+
     int E_cnt = (expert_map_i32 != nullptr && ignore_invalid_experts != 0 && num_local_experts > 0)
                     ? num_local_experts
                     : num_experts;
     if (E_cnt > MAX_EXPERTS) return -1;
 
-    bool have_state = (ensure_device_state(dev, stream, true) == 0);
-    float* part_buf = reinterpret_cast<float*>(workspace_ptr);
-    int32_t* barrier_ptr = have_state ? g_dev_state[dev].barrier : nullptr;
+    if (ensure_device_state(dev, stream, !workspace_ptr) != 0) return -3;
+    auto* barrier_ptr = g_dev_state[dev].barrier;
+    auto* part_buf = workspace_ptr ? static_cast<float*>(workspace_ptr) : g_dev_state[dev].part_buf;
+
+    // The dedicated top-k API represents the EP4 consumer without an expert map.
+    const bool ep4 = K == 5120 && num_experts == SMALL_E && topk == SMALL_TOPK &&
+                     ((E_cnt == 96 && expert_map_i32 && ignore_invalid_experts) ||
+                      ep4_topk_consumer);
+    if (ep4 && M <= router_small_m_max()) {
+        ensure_smem_attrs(dev);
+        dim3 grid(SMALL_TILES, SMALL_SPLIT);
+        auto run = [&](auto align_c) {
+            router_small_m_fused_kernel<decltype(align_c)::value><<<grid, 128, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                reinterpret_cast<const __nv_bfloat16*>(w_gate_bf16), part_buf,
+                reinterpret_cast<const float*>(e_score_bias_fp32),
+                reinterpret_cast<const float*>(bias_vl_fp32),
+                reinterpret_cast<const int64_t*>(input_ids_i64),
+                reinterpret_cast<const int32_t*>(expert_map_i32),
+                barrier_ptr + TICKET_BASE,
+                reinterpret_cast<float*>(topk_weights_fp32),
+                reinterpret_cast<int32_t*>(topk_ids_i32),
+                reinterpret_cast<int32_t*>(sorted_token_ids_i32),
+                reinterpret_cast<int32_t*>(expert_ids_i32),
+                reinterpret_cast<int32_t*>(num_tokens_post_padded_i32),
+                M, K, E_cnt, SMALL_SPLIT, block_size, max_num_tokens_padded, max_num_m_blocks,
+                routed_scaling_factor, ignore_invalid_experts, image_sentinel_lo);
+        };
+        if (topk_only) run(std::false_type{});
+        else run(std::true_type{});
+        return cudaGetLastError() == cudaSuccess ? 0 : -2;
+    }
 
     const bool k128 = ((K & 127) == 0);
     int split_k = 8;
@@ -1072,11 +1309,6 @@ int sm80_fused_gate_topk_align(
     }
     if (split_k < 1) split_k = 1;
 
-    size_t need_bytes = (size_t)split_k * (size_t)M * (size_t)num_experts * sizeof(float);
-    if (part_buf == nullptr) {
-        if (!have_state || g_dev_state[dev].part_bytes < need_bytes) return -3;
-        part_buf = g_dev_state[dev].part_buf;
-    }
     ensure_smem_attrs(dev);
 
     if (mode == 0) {
@@ -1126,7 +1358,32 @@ int sm80_fused_gate_topk_align(
         M, num_experts, E_cnt, topk, split_k, block_size,
         max_num_tokens_padded, max_num_m_blocks,
         routed_scaling_factor, ignore_invalid_experts, image_sentinel_lo, stream,
-        K==5120 && E_cnt==96 && expert_map_i32 && ignore_invalid_experts!=0);
+        ep4, topk_only);
+}
+
+int sm80_fused_gate_topk_align(
+    const void* x_bf16,
+    const void* w_gate_bf16,
+    const void* e_score_bias_fp32,
+    const void* expert_map_i32,
+    const void* bias_vl_fp32,
+    const void* input_ids_i64,
+    void* topk_weights_fp32,
+    void* topk_ids_i32,
+    void* sorted_token_ids_i32,
+    void* expert_ids_i32,
+    void* num_tokens_post_padded_i32,
+    void* workspace_ptr,
+    int M, int K, int num_experts, int num_local_experts, int topk, int block_size,
+    int max_num_tokens_padded, int max_num_m_blocks,
+    float routed_scaling_factor, int ignore_invalid_experts, int64_t image_sentinel_lo,
+    void* stream_ptr) {
+    return fused_gate_topk_align(
+        x_bf16, w_gate_bf16, e_score_bias_fp32, expert_map_i32, bias_vl_fp32, input_ids_i64,
+        topk_weights_fp32, topk_ids_i32, sorted_token_ids_i32, expert_ids_i32, num_tokens_post_padded_i32,
+        workspace_ptr, M, K, num_experts, num_local_experts, topk, block_size,
+        max_num_tokens_padded, max_num_m_blocks, routed_scaling_factor, ignore_invalid_experts,
+        image_sentinel_lo, stream_ptr, false);
 }
 
 int sm80_fused_topk_align_from_logits(
@@ -1150,6 +1407,9 @@ int sm80_fused_topk_align_from_logits(
         M * topk > MAX_SMEM_SORT_ITEMS) {
         return -1;
     }
+    const int n_align_null = (sorted_token_ids_i32 == nullptr) + (expert_ids_i32 == nullptr) +
+                             (num_tokens_post_padded_i32 == nullptr);
+    if (n_align_null != 0 && n_align_null != 3) return -1;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return -2;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -1158,8 +1418,8 @@ int sm80_fused_topk_align_from_logits(
                     : num_experts;
     if (E_cnt > MAX_EXPERTS) return -1;
 
-    bool have_state = (ensure_device_state(dev, stream, true) == 0);
-    int32_t* barrier_ptr = have_state ? g_dev_state[dev].barrier : nullptr;
+    if (ensure_device_state(dev, stream, false) != 0) return -3;
+    auto* barrier_ptr = g_dev_state[dev].barrier;
 
     return launch_reduce_topk_align(
         reinterpret_cast<const float*>(logits_fp32),
@@ -1175,7 +1435,34 @@ int sm80_fused_topk_align_from_logits(
         reinterpret_cast<int32_t*>(num_tokens_post_padded_i32),
         M, num_experts, E_cnt, topk, 1, block_size,
         max_num_tokens_padded, max_num_m_blocks,
-        routed_scaling_factor, ignore_invalid_experts, image_sentinel_lo, stream);
+        routed_scaling_factor, ignore_invalid_experts, image_sentinel_lo, stream,
+        false, n_align_null == 3);
+}
+
+// Top-k only router (gate GEMM + sqrtsoftplus + bias + deterministic top-k +
+// renorm) for consumers that read topk_ids / topk_weights directly, such as
+// sm80_mxfp4_moe_small_m.  Equivalent to sm80_fused_gate_topk_align with null
+// sorted_token_ids / expert_ids / num_tokens_post_padded; topk_ids are global
+// expert ids.  M <= HDLAB_ROUTER_SMALL_M_MAX (default 8, max 16) with E=384,
+// topk=6, K == 5120 runs as one launch; other shapes run the two-kernel
+// path with no alignment work.
+int sm80_router_topk_only(
+    const void* x_bf16,
+    const void* w_gate_bf16,
+    const void* e_score_bias_fp32,
+    const void* bias_vl_fp32,
+    const void* input_ids_i64,
+    void* topk_weights_fp32,
+    void* topk_ids_i32,
+    void* workspace_ptr,
+    int M, int K, int num_experts, int topk,
+    float routed_scaling_factor, int64_t image_sentinel_lo,
+    void* stream_ptr) {
+    return fused_gate_topk_align(
+        x_bf16, w_gate_bf16, e_score_bias_fp32, nullptr, bias_vl_fp32, input_ids_i64,
+        topk_weights_fp32, topk_ids_i32, nullptr, nullptr, nullptr, workspace_ptr,
+        M, K, num_experts, num_experts, topk, 1, 0, 0,
+        routed_scaling_factor, 0, image_sentinel_lo, stream_ptr, true);
 }
 
 }  // extern "C"

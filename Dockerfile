@@ -17,6 +17,7 @@ ARG ENABLE_ADAPTIVE_VERIFY_SM80=1
 ARG ENABLE_SM80_KERNELS=1
 ARG ENABLE_KV_OFFLOAD_DSV41=1
 ARG CLEAN_BASE=1
+ARG HDLAB_ENABLE_EPLB_PATCH=auto
 
 # Optional: clean unused third-party hooks / AGPL artifacts from base image
 COPY patches/patch_clean_base.py /tmp/patch_clean_base.py
@@ -27,6 +28,12 @@ COPY patches/sm80/ /tmp/sm80-patches/
 RUN if [ "$ENABLE_SM80_PATCHES" = "1" ]; then \
       chmod +x /tmp/sm80-patches/apply_sm80_patches.sh && \
       /tmp/sm80-patches/apply_sm80_patches.sh /usr/local/lib/python3.12/dist-packages; \
+    elif [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
+      python3 /tmp/sm80-patches/patch_wo_a_free.py /usr/local/lib/python3.12/dist-packages --install-module-only; \
+    fi && \
+    if [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
+      mhc_module=/usr/local/lib/python3.12/dist-packages/vllm/model_executor/kernels/mhc/dsv41_mhc_fused.py; \
+      if [ -f "$mhc_module" ]; then cp /tmp/sm80-patches/dsv41_mhc_fused.py "$mhc_module"; fi; \
     fi && rm -rf /tmp/sm80-patches
 
 # Module 2: PCIe Multi-GPU Collectives (SM >= 8.0 fatbin)
@@ -77,14 +84,19 @@ RUN if [ "$ENABLE_KV_OFFLOAD_DSV41" = "1" ]; then \
 # Router+TopK+Align, Layer-20 prefill pruning, TP-local greedy argmax, SM-weighted EPLB)
 COPY extensions/sm80_kernels/ /opt/sm80-kernels/
 COPY patches/patch_sm80_kernels.py /tmp/patch_sm80_kernels.py
+COPY patches/patch_eplb_dsv41.py /tmp/patch_eplb_dsv41.py
+COPY patches/patch_paged_mqa_dsv41.py /tmp/patch_paged_mqa_dsv41.py
 COPY patches/patch_prefill_tbo.py /tmp/patch_prefill_tbo.py
+COPY patches/patch_mla_decode_inv_rope.py /tmp/patch_mla_decode_inv_rope.py
 COPY patches/patch_prefill_layer20.py /tmp/patch_prefill_layer20.py
 COPY patches/patch_v2_greedy_argmax.py /tmp/patch_v2_greedy_argmax.py
 COPY patches/patch_moe_epilogue.py /tmp/patch_moe_epilogue.py
 RUN if [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
-      make -j"$(nproc)" -C /opt/sm80-kernels && \
+      make -B -j"$(nproc)" -C /opt/sm80-kernels && \
       python3 /tmp/patch_sm80_kernels.py && \
+      python3 /tmp/patch_paged_mqa_dsv41.py && \
       if [ "$ENABLE_PCIE_AR" = "1" ]; then python3 /tmp/patch_prefill_tbo.py; fi && \
+      python3 /tmp/patch_mla_decode_inv_rope.py && \
       python3 /tmp/patch_prefill_layer20.py && \
       python3 /tmp/patch_v2_greedy_argmax.py && \
       python3 -m py_compile \
@@ -114,7 +126,9 @@ RUN if [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
         /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/runner/moe_runner.py \
         /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py; \
     fi && \
-    rm -f /tmp/patch_sm80_kernels.py /tmp/patch_prefill_tbo.py /tmp/patch_prefill_layer20.py /tmp/patch_v2_greedy_argmax.py /tmp/patch_moe_epilogue.py
+    rm -f /tmp/patch_sm80_kernels.py /tmp/patch_eplb_dsv41.py /tmp/patch_paged_mqa_dsv41.py \
+      /tmp/patch_prefill_tbo.py /tmp/patch_mla_decode_inv_rope.py /tmp/patch_prefill_layer20.py \
+      /tmp/patch_v2_greedy_argmax.py /tmp/patch_moe_epilogue.py
 
 # Record compiled module capabilities for runtime scripts
 RUN printf 'HDLAB_CAP_SM80_PATCHES=%s\nHDLAB_CAP_ENGRAM=%s\nHDLAB_CAP_PCIE_AR=%s\nHDLAB_CAP_ADAPTIVE_VERIFY=%s\nHDLAB_CAP_SM80_KERNELS=%s\nHDLAB_CAP_KV_OFFLOAD=%s\n' \
