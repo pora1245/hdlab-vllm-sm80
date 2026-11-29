@@ -39,16 +39,6 @@ __device__ __forceinline__ void mla_ldmatrix_x4(
 #endif
 }
 
-__device__ __forceinline__ void mla_ldmatrix_x2(
-    uint32_t& r0, uint32_t& r1, uint32_t smem_addr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-        : "=r"(r0), "=r"(r1)
-        : "r"(smem_addr));
-#endif
-}
-
 __device__ __forceinline__ void mla_ldmatrix_x4_trans(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -59,18 +49,37 @@ __device__ __forceinline__ void mla_ldmatrix_x4_trans(
 #endif
 }
 
-__device__ __forceinline__ void mla_cp_async_16(uint32_t smem_addr, const void* gmem_ptr, bool pred) {
+// 16 B global -> SMEM copies; src_in_bytes == 0 zero-fills the destination without touching gmem_ptr.
+// Two flavours because they hit different SM80 limits (measured on a 108-SM GA100, L2-resident source):
+//   .cg (L1 bypass): ~28 GB/s per SM, slows concurrent ldmatrix + MMA work by only ~1.2x.
+//   .ca (L1 path)  : ~47 GB/s per SM, but nearly serializes with concurrent ldmatrix (unified L1/SMEM).
+__device__ __forceinline__ void mla_cp_async_16_cg(uint32_t smem_addr, const void* gmem_ptr, int src_in_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    int src_in_bytes = pred ? 16 : 0;
     asm volatile(
         "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
         :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_in_bytes));
 #endif
 }
 
+__device__ __forceinline__ void mla_cp_async_16_ca(uint32_t smem_addr, const void* gmem_ptr, int src_in_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_in_bytes));
+#endif
+}
+
+__device__ __forceinline__ void mla_cp_async_4_ca(uint32_t smem_addr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 4;\n"
+        :: "r"(smem_addr), "l"(gmem_ptr));
+#endif
+}
+
 __device__ __forceinline__ void mla_cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 
@@ -81,47 +90,97 @@ __device__ __forceinline__ void mla_cp_async_wait() {
 #endif
 }
 
-// XOR-swizzled offset within [ROWS, 512] bf16 (64 chunks of 16B per row).
-// Swizzle low 3 bits of chunk with low 3 bits of row -> zero bank conflicts for all ldmatrix & cp.async!
-__device__ __forceinline__ uint32_t mla_swz512(int row, int ch64) {
-    return (uint32_t)(((row << 6) | (ch64 ^ (row & 7))) << 4);
-}
-
 __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
     __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 
-static constexpr int MLA_BK = 32;
-static constexpr int MLA_SP_STRIDE = 40;                   // +8 float pad -> 2 lanes/bank (float2 minimum) vs 8
-static constexpr int MLA_SQ_BYTES = 16 * 512 * 2;          // 16,384 B
-static constexpr int MLA_SKV_BYTES = MLA_BK * 512 * 2;     // 32,768 B
-static constexpr int MLA_SP_BYTES = 16 * MLA_SP_STRIDE * 4;//  2,560 B (total 51,712 B -> still 3 CTAs/SM!)
+// ---------------------------------------------------------------------------------------------------
+// SMEM layout (72,192 B = 70.5 KiB -> 2 CTAs/SM on SM80):
+//   [2 x KV stage: 32 rows x 1040 B] [s_p: 2 split-K halves x 16 heads x 40 float] [cos|sin row: 128 float]
+//
+// Skewed rows: row r of a [ROWS, 512] bf16 tile starts at r * 1040 B (1024 + one 16 B chunk). Eight
+// consecutive rows at one chunk index land in eight different 16 B bank groups, so every ldmatrix 8x8
+// (plain or .trans) is bank-conflict free - and, unlike an XOR swizzle, the address is LINEAR: a per-lane
+// base register + a compile-time immediate, i.e. zero integer math per ldmatrix / cp.async in the tile loop.
+//
+// Why this shape (all measured on the 108-SM card, ~1.45 GHz):
+//   * The SM serves ONE 128 B SMEM matrix per cycle (ldmatrix.x4 = 4 cycles) while its tensor cores take one
+//     m16n8k16 every 2 cycles, so SMEM reads - not MMAs - bound the compute. Q therefore lives in REGISTERS
+//     (64 A-fragment regs per thread) instead of being re-read from SMEM for every tile, and K is loaded as
+//     two B operands per ldmatrix.x4: 32 ldmatrix per warp-tile instead of 80.
+//   * Dropping Q from SMEM is also what pays for the second KV stage: tile t+1 is gathered while tile t runs
+//     QK^T + softmax + PV. BK stays 32 (BK = 16 double-buffered was slower than single-buffered BK = 32:
+//     twice the barriers / softmax bookkeeping per key and no gather win, the gather is bandwidth- not
+//     latency-bound).
+//   * The gather alternates rows between cp.async.cg and cp.async.ca (see above); all-.cg is path-limited,
+//     all-.ca stalls the ldmatrix stream.
+// ---------------------------------------------------------------------------------------------------
+static constexpr int MLA_RS = 1040;                            // skewed SMEM row stride (bytes)
+static constexpr int MLA_BK = 32;                              // keys per tile
+static constexpr int MLA_SP_STRIDE = 40;                       // 32 keys + 8 float pad -> 2 lanes/bank (float2 minimum)
+static constexpr int MLA_SP_HALF = 16 * MLA_SP_STRIDE;         // floats per split-K half
+static constexpr int MLA_STAGE_BYTES = MLA_BK * MLA_RS;        // 33,280 B per KV stage
+static constexpr int MLA_SP_BYTES = 2 * MLA_SP_HALF * 4;       //  5,120 B
+static constexpr int MLA_SCS_FLOATS = 128;                     // max rope_head_dim
+static constexpr int MLA_SMEM_BYTES = 2 * MLA_STAGE_BYTES + MLA_SP_BYTES + MLA_SCS_FLOATS * 4;   // 72,192 B
 
-__global__ __launch_bounds__(128, 3) void sparse_mla_prefill_h16_d512_kernel(
+// Issue the cp.async gather of one 32-key tile and return its 32-bit validity mask.
+// `slot` holds, per lane, the tile's slot index (lane i <-> key i, -1 beyond kv_len), so validity is one
+// ballot kept in a register (no SMEM s_valid -> nothing for the next tile's gather to overwrite). Warp w
+// gathers rows [8w, 8w+8): 16 cp.async per thread, every instruction = 512 contiguous bytes of one KV row.
+// `g_lane_s` = destination stage + 8*w rows + 16*lane.
+__device__ __forceinline__ uint32_t mla_issue_kv_tile(
+    const uint8_t* __restrict__ kv_lane_b, int slot, int num_kv, uint32_t kv_stride_b, uint32_t g_lane_s, int wid) {
+    const uint32_t vmask = __ballot_sync(0xffffffffu, static_cast<uint32_t>(slot) < static_cast<uint32_t>(num_kv));
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int s = __shfl_sync(0xffffffffu, slot, wid * 8 + r);
+        const bool ok = static_cast<uint32_t>(s) < static_cast<uint32_t>(num_kv);
+        const uint8_t* src = kv_lane_b + static_cast<uint64_t>(static_cast<uint32_t>(ok ? s : 0)) * kv_stride_b;
+        const int nbytes = ok ? 16 : 0;
+        if (r & 1) {
+            mla_cp_async_16_ca(g_lane_s + r * MLA_RS, src, nbytes);
+            mla_cp_async_16_ca(g_lane_s + r * MLA_RS + 512, src + 512, nbytes);
+        } else {
+            mla_cp_async_16_cg(g_lane_s + r * MLA_RS, src, nbytes);
+            mla_cp_async_16_cg(g_lane_s + r * MLA_RS + 512, src + 512, nbytes);
+        }
+    }
+    return vmask;
+}
+
+// FUSE_INV_ROPE = true additionally applies the inverse GPT-J RoPE to dims [512 - rope_head_dim, 512) in
+// the epilogue (bit-identical NoPE dims, no extra pass over the [T, H, 512] output).
+template <bool FUSE_INV_ROPE>
+__global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
     const uint16_t* __restrict__ q_ptr,        // [num_queries, 16, 512]
     const uint16_t* __restrict__ kv_ptr,       // [num_kv, 512]
     const int32_t* __restrict__ indices_ptr,   // [nnz]
     const int32_t* __restrict__ indptr_ptr,    // [num_queries + 1]
     const float* __restrict__ attn_sink_ptr,   // [16] or nullptr
+    const void* __restrict__ positions_ptr,    // [num_queries] int64 / int32   (FUSE_INV_ROPE only)
+    const float* __restrict__ cos_sin_ptr,     // [max_pos, rope_head_dim]      (FUSE_INV_ROPE only)
     uint16_t* __restrict__ out_ptr,            // [num_queries, 16, 512]
     int64_t q_stride_t,
     int64_t q_stride_h,
     int64_t kv_stride_n,
     int64_t out_stride_t,
     int64_t out_stride_h,
+    int64_t cos_sin_stride,
     int num_heads,
     int num_kv,
+    int rope_head_dim,
+    int pos_is_i32,
     float scale,
-    int has_attn_sink) {
-    // 16-byte aligned base: every cp.async 16 B destination / ldmatrix row (s_q, s_kv) and the
-    // float2 accesses into s_p sit at multiples of 16 B / 8 B from smem_raw.
+    int has_attn_sink,
+    int out_vec16) {
+    // 16-byte aligned base: every cp.async 16 B destination / ldmatrix row and the float2 accesses into s_p
+    // sit at multiples of 16 B / 8 B from smem_raw.
     extern __shared__ __align__(16) uint8_t smem_raw[];
-    const uint32_t smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));
-    const uint32_t sq_base  = smem_base;
-    const uint32_t skv_base = smem_base + MLA_SQ_BYTES;
-    float* s_p = reinterpret_cast<float*>(smem_raw + MLA_SQ_BYTES + MLA_SKV_BYTES);  // [16][MLA_SP_STRIDE]
-    __shared__ uint8_t s_valid[MLA_BK];
+    const uint32_t skv_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));   // stage 0 | stage 1
+    float* s_p = reinterpret_cast<float*>(smem_raw + 2 * MLA_STAGE_BYTES);                 // [2][16][MLA_SP_STRIDE]
+    float* s_cs = s_p + 2 * MLA_SP_HALF;                                                   // [MLA_SCS_FLOATS]
 
     const int q_idx = blockIdx.x;
     const int tid = threadIdx.x;
@@ -130,25 +189,71 @@ __global__ __launch_bounds__(128, 3) void sparse_mla_prefill_h16_d512_kernel(
     const int gid = lane >> 2;  // 0..7
     const int tid_g = lane & 3; // 0..3
 
-    const int kv_start = indptr_ptr[q_idx];
-    const int kv_end = indptr_ptr[q_idx + 1];
-    const int kv_len = kv_end - kv_start;
+    // Inverse-RoPE position: read now (warp 3 only) so the load is long done when the last tile iteration
+    // fetches the cos|sin row; pos < 0 skips both the fetch and the rotation.
+    int64_t rope_pos = -1;
+    if (FUSE_INV_ROPE) {
+        if (wid == 3) {
+            rope_pos = pos_is_i32
+                ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(positions_ptr)[q_idx])
+                : reinterpret_cast<const int64_t*>(positions_ptr)[q_idx];
+        }
+    }
 
-    // 1. Cooperative cp.async load of Q[q_idx, 0..15, 0..511] into s_q (16*64 = 1024 chunks / 128 threads = 8/thr)
-    const uint16_t* q_base = q_ptr + (int64_t)q_idx * q_stride_t;
-    #pragma unroll
-    for (int step = 0; step < 8; ++step) {
-        int idx = tid + step * 128;
-        int h = idx >> 6;
-        int ch = idx & 63;
-        mla_cp_async_16(sq_base + mla_swz512(h, ch),
-                        q_base + (int64_t)h * q_stride_h + (ch << 3), h < num_heads);
+    const int kv_start = indptr_ptr[q_idx];
+    const int kv_len = indptr_ptr[q_idx + 1] - kv_start;
+    const int32_t* idx_lane = indices_ptr + kv_start + lane;
+    const int num_tiles = (kv_len + MLA_BK - 1) >> 5;
+
+    // Per-lane SMEM bases (everything inside the tile loop is base + immediate).
+    const int mat = lane >> 3;
+    const int a_row = (lane & 7) + ((mat & 1) << 3);   // A-operand / V.trans lane row (0..15)
+    const int a_ch = (mat >> 1);                       // A-operand / V.trans lane chunk (0..1)
+    const int kh = wid >> 1;                           // QK^T: warps {0,1} -> keys 0..15, warps {2,3} -> keys 16..31
+    const int dh = wid & 1;                            //       even warp -> dims 0..255, odd warp -> dims 256..511
+    // K as two B operands per ldmatrix.x4: {keys 16kh+0..7 | chunk c, c+1}, {keys 16kh+8..15 | chunk c, c+1}
+    const uint32_t k_lane0 = skv_base + (kh * 16 + (lane & 7) + ((lane >> 4) << 3)) * MLA_RS + (dh * 32 + ((lane >> 3) & 1)) * 16;
+    const uint32_t v_lane0 = skv_base + a_row * MLA_RS + (wid * 16 + a_ch) * 16;
+    const uint32_t g_lane0 = skv_base + (wid * 8) * MLA_RS + lane * 16;       // gather destination in stage 0
+    const uint8_t* kv_lane = reinterpret_cast<const uint8_t*>(kv_ptr) + lane * 16;
+    const uint32_t kv_stride_b = static_cast<uint32_t>(kv_stride_n) * 2u;     // host: 0 <= kv_stride_n < 2^30
+    // (num_kv is clamped to >= 0 by the host, so the unsigned "slot < num_kv" tests reject negative slots.)
+
+    // ---- Prologue: Q (-> stage 1 rows 0..15) and KV tile 0 (-> stage 0) are issued together, ONE wait for
+    // both. Slots are read one tile ahead (lane i <-> key i) so the index load never sits in the tile chain.
+    int slot_nxt = -1;
+    uint32_t vmask;
+    {
+        int slot_cur = -1;
+        if (lane < kv_len) slot_cur = idx_lane[0];
+        if (lane < kv_len - MLA_BK) slot_nxt = idx_lane[MLA_BK];
+        // Q[q_idx, 0..15, 0..511]: 1024 chunks / 128 threads = 8 cp.async/thread, 512 contiguous bytes per instr
+        const uint32_t dst = skv_base + MLA_STAGE_BYTES + (tid >> 6) * MLA_RS + (tid & 63) * 16;
+        const uint16_t* q_src = q_ptr + (int64_t)q_idx * q_stride_t + (int64_t)(tid >> 6) * q_stride_h + ((tid & 63) << 3);
+        #pragma unroll
+        for (int step = 0; step < 8; ++step) {
+            mla_cp_async_16_ca(dst + step * 2 * MLA_RS, q_src + (int64_t)(step * 2) * q_stride_h,
+                               (((tid >> 6) + step * 2) < num_heads) ? 16 : 0);
+        }
+        // kv_len <= 0: every slot is -1 -> an all-invalid (zero-filled) tile and vmask == 0.
+        vmask = mla_issue_kv_tile(kv_lane, slot_cur, num_kv, kv_stride_b, g_lane0, wid);
     }
     mla_cp_async_commit();
     mla_cp_async_wait<0>();
     __syncthreads();
 
-    // Per-warp accumulators O_w[16, 128] = 16 n8-tiles x 4 floats = 64 float regs!
+    // Q A-fragments for this warp's 256 dims -> 64 registers; the tile loop never reads Q from SMEM.
+    uint32_t qf[16][4];
+    {
+        const uint32_t q_lane_s = skv_base + MLA_STAGE_BYTES + a_row * MLA_RS + (dh * 32 + a_ch) * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            mla_ldmatrix_x4(qf[i][0], qf[i][1], qf[i][2], qf[i][3], q_lane_s + i * 32);
+        }
+    }
+    __syncthreads();   // every warp holds its Q fragments -> stage 1 may be overwritten by tile 1
+
+    // Per-warp accumulators O_w[16, 128] = 16 n8-tiles x 4 floats = 64 float regs
     float o_acc[16][4];
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -158,99 +263,92 @@ __global__ __launch_bounds__(128, 3) void sparse_mla_prefill_h16_d512_kernel(
     const float NEG_LARGE = -3.4028234663852886e38f;
     float m_lo = NEG_LARGE, m_hi = NEG_LARGE;
     float l_lo = 0.f, l_hi = 0.f;
+    const bool h_lo = gid < num_heads;
+    const bool h_hi = (gid + 8) < num_heads;
+    // Split-K masking: the dims-half-0 warp stores NEG_LARGE for a masked score, the dims-half-1 warp stores 0,
+    // so (half0 + half1) is exactly NEG_LARGE for masked entries and the softmax never looks at the mask.
+    const float mask_fill = dh ? 0.f : NEG_LARGE;
+    float* sp_w = s_p + dh * MLA_SP_HALF + gid * MLA_SP_STRIDE + kh * 16 + tid_g * 2;   // QK^T partial store
+    const float* sp_r = s_p + gid * MLA_SP_STRIDE + tid_g * 2;                          // softmax loads
+    const int key_sh = kh * 16 + tid_g * 2;
+    const uint32_t scs_lane = skv_base + 2 * MLA_STAGE_BYTES + MLA_SP_BYTES + lane * 4;      // cos|sin staging (warp 3)
 
-    // ldmatrix lane offsets
-    const int mat = lane >> 3;
-    const int a_row = (lane & 7) + ((mat & 1) << 3);
-    const int a_ch = (mat >> 1);
-    const int b_row = wid * 8 + (lane & 7);  // warp w owns 8 keys: [wid*8 .. wid*8+7]!
-    const int b_ch = ((lane >> 3) & 1);      // x2 loads 2 chunks (16 bf16) for 8 rows!
-    const int v_row_off = (lane & 7) + ((mat & 1) << 3);
-    const int v_ch_off = (mat >> 1);
-
-    const int num_tiles = (kv_len + MLA_BK - 1) / MLA_BK;
     for (int tile = 0; tile < num_tiles; ++tile) {
-        const int k_start = tile * MLA_BK;
-
-        // Cooperative gather of 32 KV rows (32 * 64 = 2048 chunks across 128 threads -> 16 cp.async/thread)
-        // Lanes 0..7 perform ONE coalesced 32-byte load of 8 indices per warp, then shuffle-broadcast (32x fewer L1 loads).
-        int lane_slot = -1;
-        if (lane < 8) {
-            int k_pos_l = k_start + wid * 8 + lane;
-            if (k_pos_l < kv_len) lane_slot = indices_ptr[kv_start + k_pos_l];
-        }
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int k_local = wid * 8 + r;
-            int k_pos = k_start + k_local;
-            int slot = __shfl_sync(0xffffffffu, lane_slot, r);
-            bool ok = (k_pos < kv_len) && (slot >= 0) && (slot < num_kv);
-            if (lane == 0) s_valid[k_local] = ok ? 1 : 0;
-            const uint16_t* row_ptr = kv_ptr + (int64_t)(ok ? slot : 0) * kv_stride_n;
-            int ch0 = lane;
-            int ch1 = lane + 32;
-            mla_cp_async_16(skv_base + mla_swz512(k_local, ch0), row_ptr + (ch0 << 3), ok);
-            mla_cp_async_16(skv_base + mla_swz512(k_local, ch1), row_ptr + (ch1 << 3), ok);
+        const uint32_t stage_cur = static_cast<uint32_t>(tile & 1) * MLA_STAGE_BYTES;
+        // ---- Prefetch tile+1 into the other stage: it overlaps this tile's QK^T + softmax + PV. Every thread
+        // finished reading that stage (PV of tile-1, or the Q fragment load) before the __syncthreads() that
+        // closed the previous iteration / the prologue -> no WAR hazard. ----
+        uint32_t vmask_nxt = 0u;
+        if (tile + 1 < num_tiles) {
+            const int slot_use = slot_nxt;
+            slot_nxt = -1;
+            if (lane < kv_len - (tile + 2) * MLA_BK) slot_nxt = idx_lane[(tile + 2) * MLA_BK];   // slots of tile+2
+            vmask_nxt = mla_issue_kv_tile(kv_lane, slot_use, num_kv, kv_stride_b,
+                                          g_lane0 + (MLA_STAGE_BYTES - stage_cur), wid);
+        } else if (FUSE_INV_ROPE) {
+            // Last tile: nothing left to prefetch, so this group carries the cos|sin row of the query's
+            // position -> s_cs instead (4 B copies: cache rows are only float-aligned). Its latency hides
+            // behind the last tile's compute.
+            if (wid == 3 && rope_pos >= 0) {
+                const float* cs = cos_sin_ptr + rope_pos * cos_sin_stride;
+                #pragma unroll
+                for (int i = 0; i < MLA_SCS_FLOATS / 32; ++i) {
+                    if (i * 32 + lane < rope_head_dim) mla_cp_async_4_ca(scs_lane + i * 128, cs + i * 32 + lane);
+                }
+            }
         }
         mla_cp_async_commit();
-        mla_cp_async_wait<0>();
-        __syncthreads();
 
-        // --- Phase 1: QK^T (warp w computes Q[16, 512] @ K[wid*8..wid*8+7, 512]^T directly!) ---
-        // The 32 K-steps (16 dims each) are dealt round-robin onto FOUR independent FP32
-        // accumulator sets, so no MMA waits on the result of the previous one (each read-after-
-        // write chain is 8 MMAs long instead of 32) and the partial sums are added once at the end.
-        float acc_a[4] = {0.f, 0.f, 0.f, 0.f};
-        float acc_b[4] = {0.f, 0.f, 0.f, 0.f};
-        float acc_c[4] = {0.f, 0.f, 0.f, 0.f};
-        float acc_d[4] = {0.f, 0.f, 0.f, 0.f};
+        // ---- Phase 1: QK^T split-K: this warp = Q[16 heads, 256 dims] @ K[16 keys, 256 dims]^T (32 MMAs).
+        // One ldmatrix.x4 feeds TWO MMAs (two 8-key B operands) and the A operand comes from registers. The
+        // MMAs are dealt onto 4 independent FP32 accumulator sets (an m16n8k16 result is ~27 cycles away, the
+        // tensor core accepts one every 8), added once at the end. ----
+        const uint32_t k_lane = k_lane0 + stage_cur;
+        float acc[2][2][4];
         #pragma unroll
-        for (int ks = 0; ks < 32; ks += 4) {
-            uint32_t qa0, qa1, qa2, qa3, ka0, ka1;
-            uint32_t qb0, qb1, qb2, qb3, kb0, kb1;
-            mla_ldmatrix_x4(qa0, qa1, qa2, qa3, sq_base + mla_swz512(a_row, ((ks + 0) << 1) + a_ch));
-            mla_ldmatrix_x2(ka0, ka1, skv_base + mla_swz512(b_row, ((ks + 0) << 1) + b_ch));
-            mla_ldmatrix_x4(qb0, qb1, qb2, qb3, sq_base + mla_swz512(a_row, ((ks + 1) << 1) + a_ch));
-            mla_ldmatrix_x2(kb0, kb1, skv_base + mla_swz512(b_row, ((ks + 1) << 1) + b_ch));
-            mla_mma_m16n8k16_bf16(acc_a[0], acc_a[1], acc_a[2], acc_a[3], qa0, qa1, qa2, qa3, ka0, ka1);
-            mla_mma_m16n8k16_bf16(acc_b[0], acc_b[1], acc_b[2], acc_b[3], qb0, qb1, qb2, qb3, kb0, kb1);
-            mla_ldmatrix_x4(qa0, qa1, qa2, qa3, sq_base + mla_swz512(a_row, ((ks + 2) << 1) + a_ch));
-            mla_ldmatrix_x2(ka0, ka1, skv_base + mla_swz512(b_row, ((ks + 2) << 1) + b_ch));
-            mla_ldmatrix_x4(qb0, qb1, qb2, qb3, sq_base + mla_swz512(a_row, ((ks + 3) << 1) + a_ch));
-            mla_ldmatrix_x2(kb0, kb1, skv_base + mla_swz512(b_row, ((ks + 3) << 1) + b_ch));
-            mla_mma_m16n8k16_bf16(acc_c[0], acc_c[1], acc_c[2], acc_c[3], qa0, qa1, qa2, qa3, ka0, ka1);
-            mla_mma_m16n8k16_bf16(acc_d[0], acc_d[1], acc_d[2], acc_d[3], qb0, qb1, qb2, qb3, kb0, kb1);
+        for (int g = 0; g < 2; ++g) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) { acc[g][c][0] = 0.f; acc[g][c][1] = 0.f; acc[g][c][2] = 0.f; acc[g][c][3] = 0.f; }
         }
-        const float s0 = (acc_a[0] + acc_b[0]) + (acc_c[0] + acc_d[0]);
-        const float s1 = (acc_a[1] + acc_b[1]) + (acc_c[1] + acc_d[1]);
-        const float s2 = (acc_a[2] + acc_b[2]) + (acc_c[2] + acc_d[2]);
-        const float s3 = (acc_a[3] + acc_b[3]) + (acc_c[3] + acc_d[3]);
-
-        // Store exact [16, 8] scaled scores to s_p[16][MLA_SP_STRIDE] (float2: 2 lanes/bank minimum)
-        const int col_w = wid * 8 + tid_g * 2;
-        const bool v0 = s_valid[col_w] != 0;
-        const bool v1 = s_valid[col_w + 1] != 0;
-        const bool h_lo = gid < num_heads;
-        const bool h_hi = (gid + 8) < num_heads;
-        *reinterpret_cast<float2*>(s_p + gid * MLA_SP_STRIDE + col_w) =
-            make_float2((h_lo && v0) ? (s0 * scale) : NEG_LARGE,
-                        (h_lo && v1) ? (s1 * scale) : NEG_LARGE);
-        *reinterpret_cast<float2*>(s_p + (gid + 8) * MLA_SP_STRIDE + col_w) =
-            make_float2((h_hi && v0) ? (s2 * scale) : NEG_LARGE,
-                        (h_hi && v1) ? (s3 * scale) : NEG_LARGE);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            uint32_t k0, k1, k2, k3;
+            mla_ldmatrix_x4(k0, k1, k2, k3, k_lane + i * 32);
+            mla_mma_m16n8k16_bf16(acc[0][i & 1][0], acc[0][i & 1][1], acc[0][i & 1][2], acc[0][i & 1][3],
+                                  qf[i][0], qf[i][1], qf[i][2], qf[i][3], k0, k1);
+            mla_mma_m16n8k16_bf16(acc[1][i & 1][0], acc[1][i & 1][1], acc[1][i & 1][2], acc[1][i & 1][3],
+                                  qf[i][0], qf[i][1], qf[i][2], qf[i][3], k2, k3);
+        }
+        // Scaled partial scores -> s_p[dh][16][MLA_SP_STRIDE] (float2: 2 lanes/bank minimum).
+        {
+            const uint32_t vb = vmask >> key_sh;
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const bool v0 = ((vb >> (g * 8)) & 1u) != 0u;
+                const bool v1 = ((vb >> (g * 8)) & 2u) != 0u;
+                const float s0 = (acc[g][0][0] + acc[g][1][0]) * scale;
+                const float s1 = (acc[g][0][1] + acc[g][1][1]) * scale;
+                const float s2 = (acc[g][0][2] + acc[g][1][2]) * scale;
+                const float s3 = (acc[g][0][3] + acc[g][1][3]) * scale;
+                *reinterpret_cast<float2*>(sp_w + g * 8) =
+                    make_float2((h_lo && v0) ? s0 : mask_fill, (h_lo && v1) ? s1 : mask_fill);
+                *reinterpret_cast<float2*>(sp_w + g * 8 + 8 * MLA_SP_STRIDE) =
+                    make_float2((h_hi && v0) ? s2 : mask_fill, (h_hi && v1) ? s3 : mask_fill);
+            }
+        }
         __syncthreads();
 
-        // --- Phase 2: Online Softmax in registers (4 float2 loads/row-half, 2 lanes/bank minimum) ---
+        // ---- Phase 2: Online Softmax in registers (sum the two split-K halves; 16 float2 loads/thread) ----
         float sc[4][4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            int col = j * 8 + tid_g * 2;
-            float2 v_lo = *reinterpret_cast<const float2*>(s_p + gid * MLA_SP_STRIDE + col);
-            float2 v_hi = *reinterpret_cast<const float2*>(s_p + (gid + 8) * MLA_SP_STRIDE + col);
-            sc[j][0] = v_lo.x; sc[j][1] = v_lo.y;
-            sc[j][2] = v_hi.x; sc[j][3] = v_hi.y;
+            const float2 lo0 = *reinterpret_cast<const float2*>(sp_r + j * 8);
+            const float2 lo1 = *reinterpret_cast<const float2*>(sp_r + j * 8 + MLA_SP_HALF);
+            const float2 hi0 = *reinterpret_cast<const float2*>(sp_r + j * 8 + 8 * MLA_SP_STRIDE);
+            const float2 hi1 = *reinterpret_cast<const float2*>(sp_r + j * 8 + 8 * MLA_SP_STRIDE + MLA_SP_HALF);
+            sc[j][0] = lo0.x + lo1.x; sc[j][1] = lo0.y + lo1.y;
+            sc[j][2] = hi0.x + hi1.x; sc[j][3] = hi0.y + hi1.y;
         }
-
         float mb_lo = fmaxf(fmaxf(fmaxf(sc[0][0], sc[0][1]), fmaxf(sc[1][0], sc[1][1])),
                             fmaxf(fmaxf(sc[2][0], sc[2][1]), fmaxf(sc[3][0], sc[3][1])));
         float mb_hi = fmaxf(fmaxf(fmaxf(sc[0][2], sc[0][3]), fmaxf(sc[1][2], sc[1][3])),
@@ -260,22 +358,25 @@ __global__ __launch_bounds__(128, 3) void sparse_mla_prefill_h16_d512_kernel(
         mb_hi = fmaxf(mb_hi, __shfl_xor_sync(0xffffffffu, mb_hi, 1));
         mb_hi = fmaxf(mb_hi, __shfl_xor_sync(0xffffffffu, mb_hi, 2));
 
-        float m_new_lo = fmaxf(m_lo, mb_lo);
-        float m_new_hi = fmaxf(m_hi, mb_hi);
-        float alpha_lo = (m_lo > NEG_LARGE * 0.5f) ? __expf(m_lo - m_new_lo) : 0.f;
-        float alpha_hi = (m_hi > NEG_LARGE * 0.5f) ? __expf(m_hi - m_new_hi) : 0.f;
+        const float m_new_lo = fmaxf(m_lo, mb_lo);
+        const float m_new_hi = fmaxf(m_hi, mb_hi);
+        // alpha needs no "row was empty" select: an empty row has o_acc == 0 and l == 0, so any finite alpha
+        // (exp(0) = 1 while it stays empty, exp(-huge) = 0 when it becomes live) leaves both at 0.
+        const float alpha_lo = __expf(m_lo - m_new_lo);
+        const float alpha_hi = __expf(m_hi - m_new_hi);
+        // A still-empty row (no valid key so far) must give p == 0 although score == max == NEG_LARGE:
+        // subtract +LARGE instead of the max there (-> exp(-inf) == 0). One select per head, not per score.
+        const float msub_lo = (m_new_lo > NEG_LARGE * 0.5f) ? m_new_lo : -NEG_LARGE;
+        const float msub_hi = (m_new_hi > NEG_LARGE * 0.5f) ? m_new_hi : -NEG_LARGE;
 
         float l_add_lo = 0.f, l_add_hi = 0.f;
         float p_f[4][4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            int col = j * 8 + tid_g * 2;
-            bool va = s_valid[col] != 0;
-            bool vb = s_valid[col + 1] != 0;
-            p_f[j][0] = (h_lo && va) ? __expf(sc[j][0] - m_new_lo) : 0.f;
-            p_f[j][1] = (h_lo && vb) ? __expf(sc[j][1] - m_new_lo) : 0.f;
-            p_f[j][2] = (h_hi && va) ? __expf(sc[j][2] - m_new_hi) : 0.f;
-            p_f[j][3] = (h_hi && vb) ? __expf(sc[j][3] - m_new_hi) : 0.f;
+            p_f[j][0] = __expf(sc[j][0] - msub_lo);
+            p_f[j][1] = __expf(sc[j][1] - msub_lo);
+            p_f[j][2] = __expf(sc[j][2] - msub_hi);
+            p_f[j][3] = __expf(sc[j][3] - msub_hi);
             l_add_lo += p_f[j][0] + p_f[j][1];
             l_add_hi += p_f[j][2] + p_f[j][3];
         }
@@ -297,31 +398,33 @@ __global__ __launch_bounds__(128, 3) void sparse_mla_prefill_h16_d512_kernel(
             o_acc[j][3] *= alpha_hi;
         }
 
-        uint32_t pa0 = pack_bf16x2(p_f[0][0], p_f[0][1]);
-        uint32_t pa1 = pack_bf16x2(p_f[0][2], p_f[0][3]);
-        uint32_t pa2 = pack_bf16x2(p_f[1][0], p_f[1][1]);
-        uint32_t pa3 = pack_bf16x2(p_f[1][2], p_f[1][3]);
+        const uint32_t pa0 = pack_bf16x2(p_f[0][0], p_f[0][1]);
+        const uint32_t pa1 = pack_bf16x2(p_f[0][2], p_f[0][3]);
+        const uint32_t pa2 = pack_bf16x2(p_f[1][0], p_f[1][1]);
+        const uint32_t pa3 = pack_bf16x2(p_f[1][2], p_f[1][3]);
+        const uint32_t pb0 = pack_bf16x2(p_f[2][0], p_f[2][1]);
+        const uint32_t pb1 = pack_bf16x2(p_f[2][2], p_f[2][3]);
+        const uint32_t pb2 = pack_bf16x2(p_f[3][0], p_f[3][1]);
+        const uint32_t pb3 = pack_bf16x2(p_f[3][2], p_f[3][3]);
 
-        uint32_t pb0 = pack_bf16x2(p_f[2][0], p_f[2][1]);
-        uint32_t pb1 = pack_bf16x2(p_f[2][2], p_f[2][3]);
-        uint32_t pb2 = pack_bf16x2(p_f[3][0], p_f[3][1]);
-        uint32_t pb3 = pack_bf16x2(p_f[3][2], p_f[3][3]);
-
-        // --- Phase 3: PV (warp w owns 128 dims = chunks [wid*16 .. wid*16+15]) ---
-        const int ch_base = wid * 16;
+        // ---- Phase 3: PV (warp w owns 128 dims = chunks [16w, 16w+16)). Keys 0..15 first, then keys 16..31:
+        // the two MMAs that hit one accumulator are 16 MMAs apart (no read-after-write stall). ----
+        const uint32_t v_lane = v_lane0 + stage_cur;
         #pragma unroll
         for (int dp = 0; dp < 8; ++dp) {
-            int ch = ch_base + (dp << 1) + v_ch_off;
-            uint32_t v00, v01, v10, v11, v20, v21, v30, v31;
-            mla_ldmatrix_x4_trans(v00, v01, v10, v11, skv_base + mla_swz512(v_row_off, ch));
-            mla_ldmatrix_x4_trans(v20, v21, v30, v31, skv_base + mla_swz512(16 + v_row_off, ch));
-
+            uint32_t v00, v01, v10, v11;
+            mla_ldmatrix_x4_trans(v00, v01, v10, v11, v_lane + dp * 32);
             mla_mma_m16n8k16_bf16(o_acc[dp * 2 + 0][0], o_acc[dp * 2 + 0][1],
                                   o_acc[dp * 2 + 0][2], o_acc[dp * 2 + 0][3],
                                   pa0, pa1, pa2, pa3, v00, v01);
             mla_mma_m16n8k16_bf16(o_acc[dp * 2 + 1][0], o_acc[dp * 2 + 1][1],
                                   o_acc[dp * 2 + 1][2], o_acc[dp * 2 + 1][3],
                                   pa0, pa1, pa2, pa3, v10, v11);
+        }
+        #pragma unroll
+        for (int dp = 0; dp < 8; ++dp) {
+            uint32_t v20, v21, v30, v31;
+            mla_ldmatrix_x4_trans(v20, v21, v30, v31, v_lane + dp * 32 + 16 * MLA_RS);
             mla_mma_m16n8k16_bf16(o_acc[dp * 2 + 0][0], o_acc[dp * 2 + 0][1],
                                   o_acc[dp * 2 + 0][2], o_acc[dp * 2 + 0][3],
                                   pb0, pb1, pb2, pb3, v20, v21);
@@ -329,53 +432,128 @@ __global__ __launch_bounds__(128, 3) void sparse_mla_prefill_h16_d512_kernel(
                                   o_acc[dp * 2 + 1][2], o_acc[dp * 2 + 1][3],
                                   pb0, pb1, pb2, pb3, v30, v31);
         }
+
+        // Tile+1 has landed (own copies) and is visible to every warp; this barrier also closes all reads of
+        // s_p and of the current stage, which the next iteration's prefetch overwrites.
+        mla_cp_async_wait<0>();
         __syncthreads();
+        vmask = vmask_nxt;
     }
 
-    // Final normalization + optional attn_sink + vectorized BF16 store
+    // Final normalization + optional attn_sink
     float inv_lo = 0.f, inv_hi = 0.f;
     if (has_attn_sink) {
-        float sink_lo = (gid < num_heads) ? attn_sink_ptr[gid] : NEG_LARGE;
-        float sink_hi = ((gid + 8) < num_heads) ? attn_sink_ptr[gid + 8] : NEG_LARGE;
+        float sink_lo = h_lo ? attn_sink_ptr[gid] : NEG_LARGE;
+        float sink_hi = h_hi ? attn_sink_ptr[gid + 8] : NEG_LARGE;
         float mf_lo = fmaxf(m_lo, sink_lo);
         float mf_hi = fmaxf(m_hi, sink_hi);
         float a_lo = (m_lo > NEG_LARGE * 0.5f) ? __expf(m_lo - mf_lo) : 0.f;
         float a_hi = (m_hi > NEG_LARGE * 0.5f) ? __expf(m_hi - mf_hi) : 0.f;
-        float lf_lo = l_lo * a_lo + ((gid < num_heads) ? __expf(sink_lo - mf_lo) : 0.f);
-        float lf_hi = l_hi * a_hi + (((gid + 8) < num_heads) ? __expf(sink_hi - mf_hi) : 0.f);
+        float lf_lo = l_lo * a_lo + (h_lo ? __expf(sink_lo - mf_lo) : 0.f);
+        float lf_hi = l_hi * a_hi + (h_hi ? __expf(sink_hi - mf_hi) : 0.f);
         inv_lo = (lf_lo > 0.f) ? (a_lo / fmaxf(lf_lo, 1.0e-30f)) : 0.f;
         inv_hi = (lf_hi > 0.f) ? (a_hi / fmaxf(lf_hi, 1.0e-30f)) : 0.f;
     } else {
         inv_lo = (l_lo > 0.f) ? (1.0f / fmaxf(l_lo, 1.0e-30f)) : 0.f;
         inv_hi = (l_hi > 0.f) ? (1.0f / fmaxf(l_hi, 1.0e-30f)) : 0.f;
     }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        o_acc[j][0] *= inv_lo; o_acc[j][1] *= inv_lo;
+        o_acc[j][2] *= inv_hi; o_acc[j][3] *= inv_hi;
+    }
 
+    if (FUSE_INV_ROPE) {
+        // Inverse GPT-J RoPE on dims [512 - rope_head_dim, 512): all inside warp 3 (dims 384..511), and each
+        // (even, odd) pair already sits in ONE thread: (o_acc[j][0], o_acc[j][1]) for head gid and
+        // (o_acc[j][2], o_acc[j][3]) for head gid + 8. pos < 0 -> identity (no cache row is touched).
+        if (wid == 3 && rope_pos >= 0) {
+            if (num_tiles <= 0) {         // no tile iteration fetched the cos|sin row
+                const float* cs = cos_sin_ptr + rope_pos * cos_sin_stride;
+                #pragma unroll
+                for (int i = 0; i < MLA_SCS_FLOATS / 32; ++i) {
+                    if (i * 32 + lane < rope_head_dim) mla_cp_async_4_ca(scs_lane + i * 128, cs + i * 32 + lane);
+                }
+                mla_cp_async_commit();
+                mla_cp_async_wait<0>();
+            }
+            const int half = rope_head_dim >> 1;
+            const int nope_w = 128 - rope_head_dim;          // first RoPE column inside warp 3
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j * 8 + 8 > nope_w) {                    // warp-uniform: n8-tile j holds >= 1 RoPE column
+                    const int rel = j * 8 + tid_g * 2 - nope_w;
+                    const bool rot = rel >= 0;
+                    const int k = rot ? (rel >> 1) : 0;
+                    const float c = rot ? s_cs[k] : 1.0f;
+                    const float s = rot ? s_cs[half + k] : 0.0f;
+                    const float a_l = o_acc[j][0], b_l = o_acc[j][1];
+                    const float a_h = o_acc[j][2], b_h = o_acc[j][3];
+                    o_acc[j][0] = a_l * c + b_l * s;
+                    o_acc[j][1] = b_l * c - a_l * s;
+                    o_acc[j][2] = a_h * c + b_h * s;
+                    o_acc[j][3] = b_h * c - a_h * s;
+                }
+            }
+        }
+    }
+
+    if (out_vec16) {
+        // Per-thread 4 B stores (8 rows x 16 B per instruction) cost ~4x the time of whole-row stores for the
+        // same bytes, so transpose through SMEM first: every thread drops its 32 bf16 pairs into a [16][512]
+        // staging tile (KV stage 0 is free now; skewed rows -> conflict-free), then warp w streams rows
+        // [4w, 4w+4) out with 16 B per lane = 512 contiguous bytes per store instruction.
+        {
+            uint32_t* st_lo = reinterpret_cast<uint32_t*>(smem_raw + gid * MLA_RS + (wid * 128 + tid_g * 2) * 2);
+            uint32_t* st_hi = reinterpret_cast<uint32_t*>(smem_raw + (gid + 8) * MLA_RS + (wid * 128 + tid_g * 2) * 2);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                st_lo[j * 4] = pack_bf16x2(o_acc[j][0], o_acc[j][1]);
+                st_hi[j * 4] = pack_bf16x2(o_acc[j][2], o_acc[j][3]);
+            }
+        }
+        __syncthreads();
+        const uint8_t* st_lane = smem_raw + (wid * 4) * MLA_RS + lane * 16;
+        uint16_t* out_lane = out_ptr + (int64_t)q_idx * out_stride_t + (int64_t)(wid * 4) * out_stride_h + lane * 8;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (wid * 4 + r < num_heads) {
+                const uint4 a = *reinterpret_cast<const uint4*>(st_lane + r * MLA_RS);
+                const uint4 b = *reinterpret_cast<const uint4*>(st_lane + r * MLA_RS + 512);
+                uint16_t* orow = out_lane + (int64_t)r * out_stride_h;
+                *reinterpret_cast<uint4*>(orow) = a;
+                *reinterpret_cast<uint4*>(orow + 256) = b;
+            }
+        }
+        return;
+    }
+    // Output rows that are only 4 B aligned: per-thread uint32_t stores.
     uint16_t* out_base = out_ptr + (int64_t)q_idx * out_stride_t + wid * 128;
-    if (gid < num_heads) {
+    if (h_lo) {
         uint16_t* row_lo = out_base + (int64_t)gid * out_stride_h;
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
             int col = j * 8 + tid_g * 2;
-            *reinterpret_cast<uint32_t*>(row_lo + col) =
-                pack_bf16x2(o_acc[j][0] * inv_lo, o_acc[j][1] * inv_lo);
+            *reinterpret_cast<uint32_t*>(row_lo + col) = pack_bf16x2(o_acc[j][0], o_acc[j][1]);
         }
     }
-    if ((gid + 8) < num_heads) {
+    if (h_hi) {
         uint16_t* row_hi = out_base + (int64_t)(gid + 8) * out_stride_h;
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
             int col = j * 8 + tid_g * 2;
-            *reinterpret_cast<uint32_t*>(row_hi + col) =
-                pack_bf16x2(o_acc[j][2] * inv_hi, o_acc[j][3] * inv_hi);
+            *reinterpret_cast<uint32_t*>(row_hi + col) = pack_bf16x2(o_acc[j][2], o_acc[j][3]);
         }
     }
 }
 
-// Per-device one-time opt-in to > 48 KiB dynamic SMEM (+ 100% SMEM carveout so 3 CTAs fit per SM).
-// cudaFuncSetAttribute applies to the current device's context only, so the "done" state is one
-// bit per device ordinal (lock-free, safe for concurrent host threads) and a bit is set only
+// Per-device one-time opt-in to > 48 KiB dynamic SMEM (+ 100% SMEM carveout so 2 CTAs fit per SM).
+// cudaFuncSetAttribute applies to ONE kernel symbol in the current device's context, so the "done" state is
+// one bit per device ordinal PER template instantiation (the function-local static below is instantiated
+// once for <false> and once for <true>). Lock-free and safe for concurrent host threads; a bit is set only
 // after the mandatory attribute call succeeded - a failed call is retried on the next launch.
 // Device ordinals >= 64 are not cached and simply re-apply the (idempotent) attributes each time.
+template <bool FUSE_INV_ROPE>
 static int mla_ensure_dynamic_smem(int smem_bytes) {
     static std::atomic<uint64_t> configured_mask{0};
     int dev = -1;
@@ -386,7 +564,7 @@ static int mla_ensure_dynamic_smem(int smem_bytes) {
     const uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << dev) : 0ULL;
     if ((configured_mask.load(std::memory_order_acquire) & bit) != 0ULL) return 0;
     if (cudaFuncSetAttribute(
-            sparse_mla_prefill_h16_d512_kernel,
+            sparse_mla_prefill_h16_d512_kernel<FUSE_INV_ROPE>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             smem_bytes) != cudaSuccess) {
         (void)cudaGetLastError();  // clear the sticky error so it is not blamed on a later launch
@@ -394,13 +572,38 @@ static int mla_ensure_dynamic_smem(int smem_bytes) {
     }
     // The carveout is only an occupancy hint: a refusal must not disable the kernel.
     if (cudaFuncSetAttribute(
-            sparse_mla_prefill_h16_d512_kernel,
+            sparse_mla_prefill_h16_d512_kernel<FUSE_INV_ROPE>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100) != cudaSuccess) {
         (void)cudaGetLastError();
     }
     if (bit != 0ULL) configured_mask.fetch_or(bit, std::memory_order_release);
     return 0;
+}
+
+// Shared argument validation of both entry points.
+static bool mla_prefill_args_ok(
+    const void* q_ptr, const void* kv_ptr, const void* out_ptr,
+    int64_t q_stride_t, int64_t q_stride_h, int64_t kv_stride_n,
+    int64_t out_stride_t, int64_t out_stride_h, int num_queries, int num_heads) {
+    if (num_queries <= 0 || num_heads <= 0 || num_heads > 16) return false;
+    // cp.async requires 16B-aligned Q/KV row addresses and uint32_t stores require 4B-aligned output rows.
+    if (((reinterpret_cast<uintptr_t>(q_ptr) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(kv_ptr) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(out_ptr) & 3u) != 0u) ||
+        ((q_stride_t & 7) != 0) || ((q_stride_h & 7) != 0) || ((kv_stride_n & 7) != 0) ||
+        ((out_stride_t & 1) != 0) || ((out_stride_h & 1) != 0)) {
+        return false;
+    }
+    // The kernel forms KV row offsets as slot (u32) x row bytes (u32).
+    if (kv_stride_n < 0 || kv_stride_n > 0x3fffffff) return false;
+    return true;
+}
+
+// 16B-aligned output rows take the staged whole-row store path, anything else the 4 B fallback.
+static int mla_out_vec16(const void* out_ptr, int64_t out_stride_t, int64_t out_stride_h) {
+    return (((reinterpret_cast<uintptr_t>(out_ptr) & 15u) == 0u) &&
+            ((out_stride_t & 7) == 0) && ((out_stride_h & 7) == 0)) ? 1 : 0;
 }
 
 }  // namespace
@@ -423,27 +626,79 @@ extern "C" int hdlab_sparse_mla_prefill_h16_d512(
     float scale,
     int has_attn_sink,
     void* stream_ptr) {
-    if (num_queries <= 0 || num_heads <= 0 || num_heads > 16) return -1;
-    // cp.async requires 16B-aligned Q/KV row addresses and uint32_t stores require 4B-aligned output rows.
-    if (((reinterpret_cast<uintptr_t>(q_ptr) & 15u) != 0u) ||
-        ((reinterpret_cast<uintptr_t>(kv_ptr) & 15u) != 0u) ||
-        ((reinterpret_cast<uintptr_t>(out_ptr) & 3u) != 0u) ||
-        ((q_stride_t & 7) != 0) || ((q_stride_h & 7) != 0) || ((kv_stride_n & 7) != 0) ||
-        ((out_stride_t & 1) != 0) || ((out_stride_h & 1) != 0)) {
+    if (!mla_prefill_args_ok(q_ptr, kv_ptr, out_ptr, q_stride_t, q_stride_h, kv_stride_n,
+                             out_stride_t, out_stride_h, num_queries, num_heads)) {
         return -1;
     }
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    const int smem_bytes = MLA_SQ_BYTES + MLA_SKV_BYTES + MLA_SP_BYTES;  // 51,712 B (50.5 KiB -> 3 CTAs/SM!)
-    if (mla_ensure_dynamic_smem(smem_bytes) != 0) return -2;
-    sparse_mla_prefill_h16_d512_kernel<<<num_queries, 128, smem_bytes, stream>>>(
+    if (mla_ensure_dynamic_smem<false>(MLA_SMEM_BYTES) != 0) return -2;
+    sparse_mla_prefill_h16_d512_kernel<false><<<num_queries, 128, MLA_SMEM_BYTES, stream>>>(
         reinterpret_cast<const uint16_t*>(q_ptr),
         reinterpret_cast<const uint16_t*>(kv_ptr),
         reinterpret_cast<const int32_t*>(indices_ptr),
         reinterpret_cast<const int32_t*>(indptr_ptr),
         reinterpret_cast<const float*>(attn_sink_ptr),
+        nullptr, nullptr,
         reinterpret_cast<uint16_t*>(out_ptr),
-        q_stride_t, q_stride_h, kv_stride_n, out_stride_t, out_stride_h,
-        num_heads, num_kv, scale, has_attn_sink);
+        q_stride_t, q_stride_h, kv_stride_n, out_stride_t, out_stride_h, 0,
+        num_heads, num_kv > 0 ? num_kv : 0, 0, 0, scale, has_attn_sink,
+        mla_out_vec16(out_ptr, out_stride_t, out_stride_h));
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+// Same attention, with the inverse GPT-J RoPE of vLLM's _fused_inverse_rope_gptj folded into the epilogue:
+//   NoPE dims [0, 512 - rope_head_dim) are stored unchanged; for k in [0, rope_head_dim / 2), with
+//   (a, b) = out[.., NOPE + 2k], out[.., NOPE + 2k + 1] and cos|sin = cos_sin_cache[pos][k], [HALF + k]:
+//       out_even = a * cos + b * sin,   out_odd = b * cos - a * sin
+// The rotation runs on the FP32 accumulators (one BF16 rounding instead of two). positions[t] < 0 leaves
+// row t unrotated. Returns -1 for an unsupported rope_head_dim (must be even, 2..128) or bad pointers.
+extern "C" int hdlab_sparse_mla_prefill_h16_d512_inv_rope(
+    const void* q_ptr,
+    const void* kv_ptr,
+    const void* indices_ptr,
+    const void* indptr_ptr,
+    const void* attn_sink_ptr,
+    const void* positions_ptr,      // [num_queries] int64 (or int32 if pos_is_i32 = 1)
+    const void* cos_sin_cache_ptr,  // [max_pos, rope_head_dim] float32, row = [cos(HALF) | sin(HALF)]
+    void* out_ptr,
+    int64_t q_stride_t,
+    int64_t q_stride_h,
+    int64_t kv_stride_n,
+    int64_t out_stride_t,
+    int64_t out_stride_h,
+    int64_t cos_sin_stride,         // cos_sin_cache.stride(0) in floats (typically 64)
+    int num_queries,
+    int num_heads,
+    int num_kv,
+    int rope_head_dim,              // DeepSeek-V4.1: 64 (dims 448..511)
+    int pos_is_i32,                 // 0 -> int64_t positions, 1 -> int32_t positions
+    float scale,
+    int has_attn_sink,
+    void* stream_ptr) {
+    if (!mla_prefill_args_ok(q_ptr, kv_ptr, out_ptr, q_stride_t, q_stride_h, kv_stride_n,
+                             out_stride_t, out_stride_h, num_queries, num_heads)) {
+        return -1;
+    }
+    if (rope_head_dim < 2 || rope_head_dim > MLA_SCS_FLOATS || (rope_head_dim & 1) != 0 ||
+        positions_ptr == nullptr || cos_sin_cache_ptr == nullptr ||
+        ((reinterpret_cast<uintptr_t>(cos_sin_cache_ptr) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(positions_ptr) & (pos_is_i32 ? 3u : 7u)) != 0u)) {
+        return -1;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (mla_ensure_dynamic_smem<true>(MLA_SMEM_BYTES) != 0) return -2;
+    sparse_mla_prefill_h16_d512_kernel<true><<<num_queries, 128, MLA_SMEM_BYTES, stream>>>(
+        reinterpret_cast<const uint16_t*>(q_ptr),
+        reinterpret_cast<const uint16_t*>(kv_ptr),
+        reinterpret_cast<const int32_t*>(indices_ptr),
+        reinterpret_cast<const int32_t*>(indptr_ptr),
+        reinterpret_cast<const float*>(attn_sink_ptr),
+        positions_ptr,
+        reinterpret_cast<const float*>(cos_sin_cache_ptr),
+        reinterpret_cast<uint16_t*>(out_ptr),
+        q_stride_t, q_stride_h, kv_stride_n, out_stride_t, out_stride_h, cos_sin_stride,
+        num_heads, num_kv > 0 ? num_kv : 0, rope_head_dim, pos_is_i32 ? 1 : 0, scale, has_attn_sink,
+        mla_out_vec16(out_ptr, out_stride_t, out_stride_h));
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
