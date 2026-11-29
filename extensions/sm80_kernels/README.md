@@ -2,6 +2,8 @@
 
 Apache-2.0 CUDA kernels for SM80+ (Ampere / Ada) GPUs, compiled from source into `libsm80_kernels.so` as a multi-arch fatbin (`sm_80`, `sm_86`, `sm_89`, `compute_89`, built with `--use_fast_math`) across **8 functional `.cu` modules + `sm80_common.cuh`** (0 bytes local-memory spill on `sm_80`).
 
+With SM80 kernels enabled, `scripts/run-hdlab.sh` sets `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` and `HDLAB_MHC_SMALL_M=1` by default. The runtime patches use `0` for either variable when it is unset.
+
 ## Included Kernel Modules & Exported C Entry Points
 
 1. **`mxfp4_moe_sm80.cu`** (`sm80_mxfp4_moe_w13_swiglu`, `sm80_mxfp4_moe_gemm`, `sm80_mxfp4_moe_small_m`, `sm80_mxfp4_moe_decode_splitk`):
@@ -20,14 +22,17 @@ Apache-2.0 CUDA kernels for SM80+ (Ampere / Ada) GPUs, compiled from source into
 5. **`mla_sm80.cu`** (`hdlab_sparse_mla_prefill_h16_d512`, `hdlab_sparse_mla_prefill_h16_d512_inv_rope`, `sm80_sparse_mla_decode`):
    - **Prefill**: Q-in-registers, `BK=32` 2-stage `cp.async` double-buffered (`70.5 KiB` XOR-swizzled SMEM, 2 CTAs/SM, 0B spill) TensorCore Sparse MLA (`H=16, D=512`) with fused inverse GPT-J RoPE epilogue (`367 µs` at `Q=1536, K=512`, `1.35x` faster than 3-CTA/SM single-stage, `rel_l2 <= 2.06e-3`).
    - **Decode**: 8-warp split-K SM80 TensorCore Sparse MLA decode + FP32 reducer (`0.55 ms` at `c=1`, `1.41 ms` at `c=32`, 0B spill).
-   - `sm80_sparse_mla_decode_inv_rope` fuses inverse GPT-J RoPE into the final BF16 store for decode-only batches when `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1`.
+   - `sm80_sparse_mla_decode_inv_rope` fuses inverse GPT-J RoPE into the final BF16 store for decode-only batches when `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1`, `CompilationMode.NONE` is active, and the CUDA graph runtime mode is `FULL` or `NONE`. Piecewise CUDA graphs retain the separate rotation.
 6. **`mqa_sm80.cu`** (`hdlab_topk_per_row_sm80`, `hdlab_mqa_logits_tc_h32_d128`, `sm80_fp8_mqa_logits_tc`, `hdlab_fp8_e4m3_to_bf16`):
    - 2-pass SMEM-buffered vectorized `float4` 11-bit coarse+fine radix histogram + deterministic 32-bit tie-breaking + in-SMEM 512-element bitonic ascending sort (`-1`-padded, up to `1,546 GB/s` HBM2e) + SM80 TensorCore MQA logits with causal CTA early-exit.
    - `sm80_fp8_paged_mqa_logits` computes causal logits directly from the paged FP8 KV cache.
 7. **`mhc_sm80.cu`** (`hdlab_mhc_post_collapse_rmsnorm`, `hdlab_mhc_mix_gemm_cublas`, `hdlab_mhc_mix_gemm_splitk`, `hdlab_mhc_sinkhorn_24`):
    - Single-pass vectorized (`uint4`) mHC post-residual collapse + RMSNorm, cuBLAS FP32-output mix projection (+ per-device BF16 `fn` cache, `HDLAB_MHC_FN_BF16_CACHE=1`), and register-resident 20-iteration Sinkhorn projection (`4.02x` faster than TileLang at `M=3072`).
    - `hdlab_mhc_mix_gemm_sinkhorn_fused` combines the Split-K mix projection and Sinkhorn in one launch.
-   - `hdlab_mhc_fused_init` validates device support for the opt-in small-M path. `hdlab_mhc_fused_small_m` runs the fused boundary, and `hdlab_mhc_fused_small_m_sinkhorn` completes Sinkhorn when deferred.
+   - `hdlab_mhc_fused_small_m` runs the fused boundary. With `HDLAB_MHC_SMALL_M=1`, `hdlab_mhc_small_m_split_norm` handles post-mapped boundaries at `M ∈ {1, 4, 6, 8}`, `H=5120` and effective `DSV41_MHC_SIDE=ar` or `1`. It coalesces the mix weights into 128-byte warp reads and reduces RMSNorm independently for each token. `hdlab_mhc_fused_small_m_sinkhorn` then consumes columns 0–24 of the same workspace on an ordered stream. Column 25 is unused.
+   - Split-norm callers must supply disjoint residual input and output buffers. Align `x`, `res`, `fn`, `norm_w`, `layer_in` and `workspace` to 16 bytes, and `post`, `comb`, `pre_mix` and `res_out` to 4 bytes. Retain at least `hdlab_mhc_fused_small_m_workspace_bytes(M, H)` bytes through the matching Sinkhorn. Invalid data arguments return `-1`. A null stream selects the CUDA default stream.
+   - Initialize before capture with `hdlab_mhc_fused_init` or `hdlab_mhc_init`. Each device owns 16 zero-initialized 32-bit tickets outside the workspace. The last normalization CTA for each token resets its ticket. Callers must order split-norm boundaries across streams and graph replays on the same device. The deferred Sinkhorn can overlap later work because it reads only its own boundary’s workspace.
+   - Split-norm uses 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`. It changes the floating-point reduction order. Prior kernel comparisons found bitwise-equal residuals, up to one BF16 ULP in layer input, and mix differences below 3e-7.
 8. **`kv_dequant_sm80.cu`** (`hdlab_dequantize_gather_k_sm80`):
    - Pure-integer bit-level OCP FP8-E4M3FN × UE8M0 → BF16 paged KV-cache (`584` B/token) dequantize-and-gather (`0`-bit diff across all `255 × 256` pairs including `e==0`, `6.0x–13.1x` faster than Triton, 0B spill, 32 regs).
 

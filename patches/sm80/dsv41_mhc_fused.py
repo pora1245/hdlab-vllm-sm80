@@ -314,6 +314,11 @@ def _hdlab_small_lib():
                         + [ct.c_int, ct.c_int, ct.c_void_p]
                     )
                     lib.hdlab_mhc_fused_small_m.restype = ct.c_int
+                    if hasattr(lib, "hdlab_mhc_small_m_split_norm"):
+                        lib.hdlab_mhc_small_m_split_norm.argtypes = (
+                            [ct.c_void_p] * 10 + [ct.c_size_t, ct.c_int, ct.c_int, ct.c_float, ct.c_void_p]
+                        )
+                        lib.hdlab_mhc_small_m_split_norm.restype = ct.c_int
                     lib.hdlab_mhc_fused_small_m_sinkhorn.argtypes = (
                         [ct.c_void_p] * 7 + [ct.c_int, ct.c_int] + [ct.c_float] * 4 + [ct.c_int, ct.c_void_p]
                     )
@@ -380,15 +385,24 @@ def _hdlab_mhc_small_m(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc
     # Same side-stream policy as the Triton path: the Sinkhorn (only needed by
     # the next boundary) leaves the critical path unless DSV41_MHC_SIDE=0.
     mode = _side_mode()
-    rc = lib.hdlab_mhc_fused_small_m(
-        x_ptr, residual.data_ptr(), pm_ptr, cm_ptr, pre_mix.data_ptr(), fn.data_ptr(),
-        hc_scale.data_ptr(), hc_base.data_ptr(), norm_weight.data_ptr(),
-        ro_ptr, layer_input.data_ptr(), post.data_ptr(), comb.data_ptr(), pre_out.data_ptr(), 0,
-        ws.data_ptr(), ws_bytes, num_tokens, hidden, 1 if do_post else 0,
-        float(rms_eps), float(norm_eps), float(hc_pre_eps), float(hc_sinkhorn_eps),
-        float(hc_post_mult_value), int(sinkhorn_repeat), 0 if mode == "0" else 1,
-        torch.cuda.current_stream(dev).cuda_stream,
-    )
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    if (do_post and num_tokens in (1, 4, 6, 8) and hidden == 5120 and mode in ("ar", "1")
+            and hasattr(lib, "hdlab_mhc_small_m_split_norm")):
+        rc = lib.hdlab_mhc_small_m_split_norm(
+            x_ptr, residual.data_ptr(), pm_ptr, cm_ptr, pre_mix.data_ptr(), fn.data_ptr(),
+            norm_weight.data_ptr(), ro_ptr, layer_input.data_ptr(), ws.data_ptr(), ws_bytes,
+            num_tokens, hidden, float(norm_eps), stream,
+        )
+    else:
+        rc = lib.hdlab_mhc_fused_small_m(
+            x_ptr, residual.data_ptr(), pm_ptr, cm_ptr, pre_mix.data_ptr(), fn.data_ptr(),
+            hc_scale.data_ptr(), hc_base.data_ptr(), norm_weight.data_ptr(),
+            ro_ptr, layer_input.data_ptr(), post.data_ptr(), comb.data_ptr(), pre_out.data_ptr(), 0,
+            ws.data_ptr(), ws_bytes, num_tokens, hidden, 1 if do_post else 0,
+            float(rms_eps), float(norm_eps), float(hc_pre_eps), float(hc_sinkhorn_eps),
+            float(hc_post_mult_value), int(sinkhorn_repeat), 0 if mode == "0" else 1,
+            stream,
+        )
     if rc != 0:
         return None
     if mode != "0":
