@@ -165,6 +165,7 @@ RUN if [ "$ENABLE_PM_EXCLUSIVE" = "1" ]; then \
         /usr/local/lib/python3.12/dist-packages/vllm/entrypoints/anthropic/protocol.py \
         /usr/local/lib/python3.12/dist-packages/vllm/entrypoints/anthropic/serving.py \
         /opt/hdlab/tools/pm_proxy.py && \
+      python3 -c "from vllm.v1.core.sched.scheduler import Scheduler; from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest as R; assert hasattr(Scheduler, '_init_pm_exclusive') and 'priority' in R.model_fields" && \
       printf 'HDLAB_CAP_PM_EXCLUSIVE=1\n' >> /opt/hdlab-capabilities.env; \
     else \
       rm -f /opt/hdlab/tools/pm_proxy.py; \

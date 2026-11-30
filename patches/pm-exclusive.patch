@@ -19,7 +19,7 @@
  
          # The request IDs that are finished in between the previous and the
          # current steps. This is used to notify the workers about the finished
-@@ -758,6 +763,108 @@
+@@ -758,6 +763,128 @@
              num_new_tokens -= self.num_prefill_lookahead - remaining
          return max(num_new_tokens, 0)
  
@@ -112,10 +112,30 @@
 +            return False, True
 +        return True, False
 +
++    def _pm_kv_release_pending(self) -> bool:
++        """Whether already dispatched work can still return KV blocks."""
++        if any(r.num_in_flight_tokens for r in self.running):
++            return True
++        # Blocks freed while a dispatched step may still write them return to
++        # the pool once that step's output is processed (defer_block_free).
++        if any(fence <= self.sched_step_seq for fence, _ in self.deferred_frees):
++            return True
++        # Finished requests whose blocks wait for an in-flight KV load to land.
++        return any(r.is_finished() for r in self.requests.values())
++
++    def _pm_inflight_prefill_reserved_blocks(self) -> int:
++        # Paused worker prefills do not advance in the PM lane and the PM's blocks
++        # return when it finishes, so an async PM load reserves only for PMs.
++        return sum(
++            self._request_remaining_blocks(r)
++            for r in self._inflight_prefills
++            if self._is_pm(r)
++        )
++
 +    def _report_pm_kv_shortage(self, request: Request) -> None:
 +        # Already dispatched work can still finish and release KV. Do not drop
 +        # the PM or touch other requests while that work is outstanding.
-+        if any(r.num_in_flight_tokens for r in self.running):
++        if self._pm_kv_release_pending():
 +            return
 +        # v8 has no per-request RequestError payload: the request is finished
 +        # with FINISHED_ERROR in update_from_output.
@@ -128,7 +148,7 @@
      def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
          self.current_step += 1
          # NOTE(woosuk) on the scheduling algorithm:
-@@ -799,18 +906,45 @@
+@@ -799,18 +926,45 @@
          # For logging.
          scheduled_timestamp = time.monotonic()
  
@@ -175,7 +195,7 @@
              if input_budget <= draft_slots:
                  break
  
-@@ -936,6 +1070,11 @@
+@@ -936,6 +1090,11 @@
                          # The request can be scheduled.
                          break
  
@@ -187,7 +207,7 @@
                      # The request cannot be scheduled.
                      # Preempt the lowest-priority request.
                      if self.policy == SchedulingPolicy.PRIORITY:
-@@ -981,11 +1120,15 @@
+@@ -981,11 +1140,15 @@
                          drop_stale_output=self.requires_kv_delivery,
                      )
                      preempted_reqs.append(preempted_req)
@@ -203,7 +223,7 @@
                  # Cannot schedule this request.
                  break
  
-@@ -1047,6 +1190,8 @@
+@@ -1047,6 +1210,8 @@
              step_skipped_waiting = create_request_queue(self.policy)
  
              while (self.waiting or self.skipped_waiting) and token_budget > 0:
@@ -212,7 +232,7 @@
                  if input_budget <= draft_slots:
                      break
                  # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-@@ -1059,6 +1204,15 @@
+@@ -1059,6 +1224,15 @@
                  assert request_queue is not None
  
                  request = request_queue.peek_request()
@@ -228,7 +248,20 @@
                  request_id = request.request_id
  
                  # try to promote blocked statuses while traversing skipped queue.
-@@ -1369,9 +1523,13 @@
+@@ -1358,7 +1532,11 @@
+                     # no forward progress and isn't preemptible here. Admit it
+                     # only if it fits in (free - other in-flight reservations), to
+                     # avoid deadlock and predictable preemptions.
+-                    reserved_blocks = self._inflight_prefill_reserved_blocks()
++                    reserved_blocks = (
++                        self._pm_inflight_prefill_reserved_blocks()
++                        if pm_only
++                        else self._inflight_prefill_reserved_blocks()
++                    )
+ 
+                 new_blocks = self.kv_cache_manager.allocate_slots(
+                     request,
+@@ -1369,9 +1547,13 @@
                      num_external_computed_tokens=num_external_computed_tokens,
                      delay_cache_blocks=load_kv_async,
                      num_encoder_tokens=num_encoder_tokens,
@@ -244,7 +277,7 @@
                  )
  
                  if new_blocks is None:
-@@ -1381,6 +1539,8 @@
+@@ -1381,6 +1563,8 @@
                      # manager
                      if request.has_encoder_inputs:
                          self.encoder_cache_manager.free(request)
@@ -253,7 +286,7 @@
                      break
  
                  # KVTransfer: the connector uses this info to determine
-@@ -1443,6 +1603,7 @@
+@@ -1443,6 +1627,7 @@
                      continue
  
                  self.running.append(request)
@@ -261,7 +294,7 @@
                  if num_external_computed_tokens > 0:
                      # load_kv_async is False here
                      has_sync_kv_loads = True
-@@ -1507,6 +1668,8 @@
+@@ -1507,6 +1692,8 @@
          assert token_budget >= 0
          assert input_budget >= 0
          assert len(self.running) <= self.max_num_running_reqs
@@ -270,7 +303,7 @@
          # Since some requests in the RUNNING queue may not be scheduled in
          # this step, the total number of scheduled requests can be smaller than
          # len(self.running).
-@@ -1697,6 +1860,29 @@
+@@ -1697,6 +1884,29 @@
  
          with record_function_or_nullcontext("schedule: update_after_schedule"):
              self._update_after_schedule(scheduler_output)
@@ -300,7 +333,7 @@
          return scheduler_output
  
      def _build_kv_connector_meta(
-@@ -2446,6 +2632,9 @@
+@@ -2446,6 +2656,9 @@
  
          error_req_ids = set(self.grammar_compile_error_reqs)
          self.grammar_compile_error_reqs.clear()

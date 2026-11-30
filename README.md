@@ -7,11 +7,11 @@
 
 When a single server handles both background batch jobs (`c=16..32`) and interactive chat requests, normal continuous batching slows interactive tokens down to per-request batch speed (~30-50 tok/s).
 
-This branch adds scheduler preemption (`patches/pm-exclusive.patch`, `patches/patch_scheduler_pm_offload.py`) and an optional priority-injecting HTTP proxy (`tools/pm_proxy.py`):
+This branch adds a priority scheduler lane (`patches/pm-exclusive.patch`, `patches/patch_scheduler_pm_offload.py`), a `priority` field for the Anthropic `/v1/messages` route (`patches/anthropic-priority.patch`), and an optional priority-injecting HTTP proxy (`tools/pm_proxy.py`):
 
 - Requests arriving with `priority <= HDLAB_PRIORITY_MAX` (default `-10`) temporarily pause lower-priority batch decoding and run at near `c=1` speed (~210-400+ tok/s).
 - Once the interactive turn finishes (or reaches `HDLAB_PRIORITY_MAX_EXCLUSIVE_S`), paused batch requests resume automatically.
-- `HDLAB_PRIORITY_KV_RESERVE_TOKENS` defaults to `0`: when CPU RAM KV offloading is enabled, evicted KV blocks reload from host RAM in ~14-15 ms (for a 67K context), so reserving dedicated GPU VRAM is usually unnecessary. Set `65536` or `131072` only if running without CPU KV offloading.
+- `HDLAB_PRIORITY_KV_RESERVE_TOKENS` must stay `0`. This v8 port does not include the PM KV reserve and refuses any other value at startup. With CPU RAM KV offloading enabled, an evicted priority-request prefix reloads from host RAM in ~14-15 ms (67K context).
 
 ### Enabling on this branch
 
@@ -32,7 +32,7 @@ To expose both lanes from a single OpenAI-compatible URL (`deepseek-v4.1-flash` 
 PM_PROXY_PORT=8000 PM_UPSTREAM_PORT=18000 python3 tools/pm_proxy.py
 ```
 
-`GET /v1/models` returns both `deepseek-v4.1-flash` and `deepseek-v4.1-flash-priority`. Requests targeting `-priority` have the suffix stripped and `"priority": -10` injected automatically; requests targeting the base name pass through untouched. Set `PM_PROXY_MODE=port` for legacy dedicated-port routing.
+`GET /v1/models` returns both `deepseek-v4.1-flash` and `deepseek-v4.1-flash-priority`. Requests targeting `-priority` have the suffix stripped and priority `-10` set (JSON `priority` field and `X-Vllm-Priority` header); requests targeting the base name pass through untouched. Set `PM_PROXY_MODE=port` for legacy dedicated-port routing.
 
 See [docs/PM_EXCLUSIVE.md](docs/PM_EXCLUSIVE.md) for patch details, proxy environment variables, and test scripts (`tests/test_pm_proxy.py`, `tests/test_pm_exclusive.py`, `tests/test_pm_kv_pin.py`).
 

@@ -1,10 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fork scheduler unit tests. Uses synthetic runner output, without CUDA or HF."""
+"""CPU tests of the PM-exclusive lane on the v8 vLLM scheduler.
+
+Run in an image whose scheduler carries patches/pm-exclusive.patch (and the
+Anthropic tests need patches/anthropic-priority.patch); no GPU or checkpoint:
+
+    cd tests && python3 -m pytest -q test_pm_exclusive.py test_pm_kv_pin.py
+
+Synthetic runner output stands in for the model.
+"""
 
 import importlib.util
 import json
 import os
 import pickle
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,27 +33,44 @@ from vllm.config import (
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched import scheduler as scheduler_module
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    SlidingWindowManager,
+from vllm.v1.engine import FinishReason
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+if not hasattr(Scheduler, "_init_pm_exclusive"):
+    raise unittest.SkipTest("scheduler.py does not carry patches/pm-exclusive.patch")
+
+REPO = Path(__file__).resolve().parents[1]
 BLOCK_SIZE = 16
 WORKERS = 32
 
 
-def create_scheduler(model_dir, *, scheduler_class=Scheduler, blocks=8192,
-                     num_seqs=33, tokens=3072, async_spec=False, policy="priority",
-                     kv_layout=None, scheduler_block_size=BLOCK_SIZE,
-                     max_model_len=8192):
-    # Same pattern as tests/v1/core/utils.py:create_scheduler, with a local
-    # metadata-only model and two cache groups. No checkpoint is loaded.
+def kv_layout(blocks, *, hybrid=True):
+    full = FullAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    groups = [KVCacheGroupSpec(["full"], full)]
+    if hybrid:
+        swa = SlidingWindowSpec(block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1,
+                                dtype=torch.float32, sliding_window=32)
+        groups.append(KVCacheGroupSpec(["swa"], swa))
+    return KVCacheConfig(num_blocks=blocks, kv_cache_tensors=[], kv_cache_groups=groups)
+
+
+def create_scheduler(model_dir, *, scheduler_class=Scheduler, blocks=8192, num_seqs=33,
+                     tokens=3072, async_spec=False, policy="priority", max_model_len=8192,
+                     hybrid=True, reserve_full_isl=True):
+    # Same pattern as vLLM's tests/v1/core/utils.py:create_scheduler with a
+    # metadata-only model directory; no weights are loaded.
     model = ModelConfig(model=model_dir, dtype="float32", skip_tokenizer_init=True,
                         max_model_len=max_model_len, enforce_eager=True)
     cfg = VllmConfig(
@@ -54,55 +81,52 @@ def create_scheduler(model_dir, *, scheduler_class=Scheduler, blocks=8192,
             max_model_len=max_model_len, enable_chunked_prefill=True,
             is_encoder_decoder=model.is_encoder_decoder,
             async_scheduling=async_spec, policy=policy, watermark=0,
+            scheduler_reserve_full_isl=reserve_full_isl,
         ),
-        cache_config=CacheConfig(
-            block_size=BLOCK_SIZE, enable_prefix_caching=True,
-        ),
+        cache_config=CacheConfig(block_size=BLOCK_SIZE, enable_prefix_caching=True),
     )
     cfg.cache_config.num_gpu_blocks = blocks
     if async_spec:
-        # Substitute the unneeded model metadata/validation only. Use the fork's
-        # real DSpark speculator config and fixed-history scheduler policy.
+        # DSpark-shaped speculation (5 drafts, parallel drafting) without a
+        # draft checkpoint: only the scheduler-facing fields matter here.
         spec = SpeculativeConfig(model="ngram", num_speculative_tokens=5)
         spec.method = "dspark"
         spec.enable_adaptive_verification = True
+        spec.parallel_drafting = True
         spec.target_model_config = SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
         spec.draft_model_config = SimpleNamespace(hf_config=SimpleNamespace())
         cfg.speculative_config = spec
-    layout = AttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=1,
-                           head_size=1, dtype=torch.float32)
-    kv = kv_layout or KVCacheConfig(
-        num_blocks=blocks, kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroup({"full": layout}, FullAttentionManager.config(),
-                         BLOCK_SIZE, False),
-            KVCacheGroup({"swa": layout}, SlidingWindowManager.config(sliding_window=32),
-                         BLOCK_SIZE, False),
-        ],
-    )
     return scheduler_class(
-        cfg, kv, StructuredOutputManager(cfg), scheduler_block_size,
+        cfg, kv_layout(blocks, hybrid=hybrid), StructuredOutputManager(cfg), BLOCK_SIZE,
         log_stats=False, hash_block_size=BLOCK_SIZE,
+    )
+
+
+def make_request(rid, *, prompt=40, priority=0, max_tokens=128, first=None, arrival=0.0):
+    first = first if first is not None else (600 if priority <= -10 else 5)
+    return Request(
+        request_id=rid, prompt_token_ids=[first] + [19] * (prompt - 1),
+        sampling_params=SamplingParams(max_tokens=max_tokens, ignore_eos=True),
+        pooling_params=None, arrival_time=arrival, priority=priority,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
     )
 
 
 def add(scheduler, ids, *, prompt=40, priority=0, max_tokens=128):
     for i, rid in enumerate(ids):
-        scheduler.add_request(Request(
-            request_id=rid, prompt_token_ids=[i + (600 if priority <= -10 else 5)] + [19] * (prompt - 1),
-            sampling_params=SamplingParams(max_tokens=max_tokens, ignore_eos=True),
-            pooling_params=None, arrival_time=float(i), priority=priority,
-            block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
+        scheduler.add_request(make_request(
+            rid, prompt=prompt, priority=priority, max_tokens=max_tokens,
+            first=i + (600 if priority <= -10 else 5), arrival=float(i),
         ))
 
 
-def feedback(scheduler, output, *, prefill=False):
+def feedback(scheduler, output, *, prefill=False, kv_connector_output=None):
     ids = list(output.num_scheduled_tokens)
-    return scheduler.update_from_output(
-        output, ModelRunnerOutput(req_ids=ids, sampled_token_ids=[
-            [] if prefill else [123] for _ in ids
-        ]),
-    )
+    return scheduler.update_from_output(output, ModelRunnerOutput(
+        req_ids=ids, req_id_to_index={rid: i for i, rid in enumerate(ids)},
+        sampled_token_ids=[[] if prefill else [123] for _ in ids],
+        kv_connector_output=kv_connector_output,
+    ))
 
 
 def snapshot(scheduler, ids):
@@ -118,18 +142,37 @@ def snapshot(scheduler, ids):
     return result
 
 
-class PmExclusiveTest(unittest.TestCase):
+def write_model_dir(path, max_positions=8192):
+    Path(path, "config.json").write_text(json.dumps({
+        "model_type": "opt", "architectures": ["OPTForCausalLM"],
+        "hidden_size": 64, "ffn_dim": 128, "num_attention_heads": 4,
+        "num_hidden_layers": 2, "max_position_embeddings": max_positions,
+        "vocab_size": 1024,
+    }))
+
+
+def load_unpatched_scheduler_module():
+    """Rebuild the stock v8 scheduler by reversing patches/pm-exclusive.patch."""
+    if shutil.which("patch") is None:
+        raise unittest.SkipTest("patch(1) is not installed")
+    tmp = Path(tempfile.mkdtemp())
+    target = tmp / "scheduler.py"
+    shutil.copy(scheduler_module.__file__, target)
+    with open(REPO / "patches/pm-exclusive.patch", "rb") as diff:
+        subprocess.run(["patch", "-R", "-s", "--fuzz=0", str(target)], stdin=diff, check=True)
+    spec = importlib.util.spec_from_file_location("vllm.v1.core.sched._pm_baseline", target)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class PmTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.model_dir = temp.name
-        Path(temp.name, "config.json").write_text(json.dumps({
-            "model_type": "opt", "architectures": ["OPTForCausalLM"],
-            "hidden_size": 64, "ffn_dim": 128, "num_attention_heads": 4,
-            "num_hidden_layers": 2, "max_position_embeddings": 8192,
-            "vocab_size": 1024,
-        }))
+        write_model_dir(cls.model_dir)
         init_none_hash(sha256)
 
     def setUp(self):
@@ -137,6 +180,7 @@ class PmExclusiveTest(unittest.TestCase):
             "VLLM_PM_EXCLUSIVE": "1", "VLLM_PM_PRIORITY_MAX": "-10",
             "VLLM_PM_MAX_EXCLUSIVE_S": "0",
         }))
+        os.environ.pop("VLLM_PM_KV_RESERVE_TOKENS", None)
         self.workers = [f"worker-{i}" for i in range(WORKERS)]
 
     def make(self, **kwargs):
@@ -148,6 +192,8 @@ class PmExclusiveTest(unittest.TestCase):
         self.assertEqual(set(out.num_scheduled_tokens), set(self.workers))
         feedback(scheduler, out)
 
+
+class PmExclusiveTest(PmTestCase):
     def test_reserved_slot_and_worker_resume(self):
         scheduler = self.make()
         self.start_workers(scheduler)
@@ -186,24 +232,26 @@ class PmExclusiveTest(unittest.TestCase):
         feedback(scheduler, out)
         self.assertEqual(set(scheduler.schedule().num_scheduled_tokens), set(self.workers))
 
+    def _step_at(self, scheduler, at):
+        with patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=at):
+            out = scheduler.schedule()
+        feedback(scheduler, out)
+        self.assertFalse(out.preempted_req_ids)
+        return set(out.num_scheduled_tokens)
+
     def test_relief_boundary_and_reset(self):
         os.environ["VLLM_PM_MAX_EXCLUSIVE_S"] = "2"
         scheduler = self.make()
         self.start_workers(scheduler)
         add(scheduler, ["pm"], priority=-10)
-        def step(at):
-            with patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=at):
-                out = scheduler.schedule()
-            feedback(scheduler, out)
-            return set(out.num_scheduled_tokens)
-        self.assertEqual(step(100), {"pm"})
-        self.assertEqual(step(101.9), {"pm"})
+        self.assertEqual(self._step_at(scheduler, 100), {"pm"})
+        self.assertEqual(self._step_at(scheduler, 101.9), {"pm"})
         before = snapshot(scheduler, ["pm"])
-        self.assertEqual(step(102), set(self.workers))
+        self.assertEqual(self._step_at(scheduler, 102), set(self.workers))
         self.assertEqual(snapshot(scheduler, ["pm"]), before)
-        self.assertEqual(step(102.01), {"pm"})
-        self.assertEqual(step(103.99), {"pm"})
-        self.assertEqual(step(104.02), set(self.workers))
+        self.assertEqual(self._step_at(scheduler, 102.01), {"pm"})
+        self.assertEqual(self._step_at(scheduler, 103.99), {"pm"})
+        self.assertEqual(self._step_at(scheduler, 104.02), set(self.workers))
 
     def test_relief_with_waiting_workers(self):
         os.environ["VLLM_PM_MAX_EXCLUSIVE_S"] = "1"
@@ -217,35 +265,27 @@ class PmExclusiveTest(unittest.TestCase):
         with patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=101):
             out = scheduler.schedule()
         self.assertEqual(out.num_scheduled_tokens.keys(), {"waiting-worker"})
-        self.assertEqual(scheduler.requests["pm-next"].status, RequestStatus.WAITING)
-        self.assertNotIn(scheduler.requests["pm-next"], scheduler.deferred_waiting)
+        pm_next = scheduler.requests["pm-next"]
+        self.assertEqual(pm_next.status, RequestStatus.WAITING)
+        self.assertIn(pm_next, list(scheduler.skipped_waiting))  # stepped over, state kept
 
     def test_empty_relief_retries_after_one_pm_step(self):
         os.environ["VLLM_PM_MAX_EXCLUSIVE_S"] = "2"
         scheduler = self.make()
         self.start_workers(scheduler)
         add(scheduler, ["pm"], priority=-10)
-
-        def step(at):
-            with patch("vllm.v1.core.sched.scheduler.time.monotonic", return_value=at):
-                out = scheduler.schedule()
-            feedback(scheduler, out)
-            self.assertFalse(out.preempted_req_ids)
-            return set(out.num_scheduled_tokens)
-
-        self.assertEqual(step(100), {"pm"})
+        self.assertEqual(self._step_at(scheduler, 100), {"pm"})
         before = snapshot(scheduler, self.workers)
         with patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None):
-            self.assertEqual(step(102), set())
+            self.assertEqual(self._step_at(scheduler, 102), set())
         self.assertEqual(snapshot(scheduler, self.workers), before)
-        self.assertEqual(step(102.01), {"pm"})
-        self.assertEqual(step(102.02), set(self.workers))
-        self.assertEqual(step(102.03), {"pm"})
+        self.assertEqual(self._step_at(scheduler, 102.01), {"pm"})
+        self.assertEqual(self._step_at(scheduler, 102.02), set(self.workers))
+        self.assertEqual(self._step_at(scheduler, 102.03), {"pm"})
 
     def test_async_dspark_inflight_feedback_and_resume(self):
         scheduler = self.make(scheduler_class=AsyncScheduler, async_spec=True)
         self.assertEqual(scheduler.num_spec_tokens, 5)
-        self.assertIsNotNone(scheduler.dsv41_history_policy)
         self.start_workers(scheduler)
         in_flight = scheduler.schedule()
         self.assertEqual(len(in_flight.scheduled_spec_decode_tokens), WORKERS)
@@ -257,7 +297,7 @@ class PmExclusiveTest(unittest.TestCase):
         self.assertEqual(pm_prefill.num_scheduled_tokens.keys(), {"pm"})
         self.assertTrue(scheduler.requests["pm"].is_prefill_chunk)
         self.assertEqual(snapshot(scheduler, self.workers), before)
-        # Prior worker output still arrives and rejects all five drafts.
+        # The worker step dispatched before the PM still lands and rejects all drafts.
         feedback(scheduler, in_flight)
         self.assertEqual(worker.num_computed_tokens, before[worker.request_id][0] - 5)
         self.assertEqual(worker.num_output_placeholders, 0)
@@ -272,10 +312,7 @@ class PmExclusiveTest(unittest.TestCase):
         resumed = scheduler.schedule()
         self.assertEqual(resumed.scheduled_spec_decode_tokens.keys(), set(self.workers))
         self.assertEqual(resumed.finished_req_ids, {"pm"})
-        old_stamp = in_flight._dsv41_policy_stamps[worker.request_id]
-        new_stamp = resumed._dsv41_policy_stamps[worker.request_id]
-        self.assertEqual(old_stamp[0], new_stamp[0])
-        self.assertNotEqual(old_stamp[2], new_stamp[2])
+        self.assertFalse(resumed.preempted_req_ids)
 
     def test_kv_shortage_fails_pm_only_after_older_output_drains(self):
         scheduler = self.make(blocks=WORKERS * 6 + 1)
@@ -294,9 +331,10 @@ class PmExclusiveTest(unittest.TestCase):
         self.assertEqual(snapshot(scheduler, self.workers), before)
         (error,) = emitted[0].outputs
         self.assertEqual(error.request_id, "pm")
-        self.assertTrue(error.error.retryable)
-        self.assertEqual(error.error.code, "pm_kv_capacity")
+        self.assertEqual(error.finish_reason, FinishReason.ERROR)
         self.assertNotIn("pm", scheduler.requests)
+        resumed = scheduler.schedule()
+        self.assertEqual(resumed.num_scheduled_tokens.keys(), set(self.workers))
 
     def test_kv_shortage_stops_running_pm_and_releases_its_blocks(self):
         scheduler = self.make()
@@ -309,26 +347,83 @@ class PmExclusiveTest(unittest.TestCase):
         self.assertFalse(blocked.preempted_req_ids)
         self.assertEqual(snapshot(scheduler, self.workers), before)
         (error,) = feedback(scheduler, blocked)[0].outputs
-        self.assertEqual(error.error.code, "pm_kv_capacity")
+        self.assertEqual(error.finish_reason, FinishReason.ERROR)
         out = scheduler.schedule()
         self.assertEqual(out.finished_req_ids, {"pm"})
         self.assertEqual(out.num_scheduled_tokens.keys(), set(self.workers))
 
+    def test_pm_abort_mid_prefill_resumes_workers(self):
+        scheduler = self.make()
+        self.start_workers(scheduler)
+        before = snapshot(scheduler, self.workers)
+        add(scheduler, ["pm"], prompt=7010, priority=-10)
+        first = scheduler.schedule()
+        self.assertEqual(first.num_scheduled_tokens, {"pm": 3072})
+        scheduler.finish_requests("pm", RequestStatus.FINISHED_ABORTED)
+        feedback(scheduler, first, prefill=True)  # output of the aborted chunk is dropped
+        out = scheduler.schedule()
+        self.assertEqual(set(out.num_scheduled_tokens), set(self.workers))
+        self.assertEqual(out.finished_req_ids, {"pm"})
+        self.assertIsNone(scheduler._pm_since)
+        self.assertNotIn("pm", scheduler.requests)
+        self.assertEqual(scheduler.kv_cache_manager.get_block_ids("pm"), ([], []))
+        self.assertEqual({k: v[3] for k, v in snapshot(scheduler, self.workers).items()},
+                         {k: v[3] for k, v in before.items()})
+
+    def test_queued_pm_abort_keeps_the_lane_consistent(self):
+        scheduler = self.make()
+        self.start_workers(scheduler)
+        add(scheduler, ["first"], prompt=7010, priority=-30, max_tokens=1)
+        add(scheduler, ["second"], priority=-20, max_tokens=1)
+        out = scheduler.schedule()
+        self.assertEqual(out.num_scheduled_tokens.keys(), {"first"})
+        scheduler.finish_requests("second", RequestStatus.FINISHED_ABORTED)  # queued PM leaves
+        feedback(scheduler, out, prefill=True)
+        scheduler.finish_requests("first", RequestStatus.FINISHED_ABORTED)  # running PM leaves
+        out = scheduler.schedule()
+        self.assertEqual(set(out.num_scheduled_tokens), set(self.workers))
+        self.assertEqual(out.finished_req_ids, {"first", "second"})
+
+    def test_paused_new_keeps_running_workers_and_holds_pm(self):
+        scheduler = self.make()
+        self.start_workers(scheduler)
+        add(scheduler, ["pm"], priority=-10)
+        scheduler.set_pause_state(PauseState.PAUSED_NEW)
+        out = scheduler.schedule()
+        self.assertEqual(set(out.num_scheduled_tokens), set(self.workers))
+        self.assertIsNone(scheduler._pm_since)
+        feedback(scheduler, out)
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        self.assertFalse(scheduler.schedule().num_scheduled_tokens)
+        scheduler.set_pause_state(PauseState.UNPAUSED)
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens.keys(), {"pm"})
+
+    def test_grammar_blocked_pm_never_latches_the_lane(self):
+        scheduler = self.make()
+        self.start_workers(scheduler)
+        pm = make_request("pm", priority=-10)
+        pm.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+        pm.structured_output_request = SimpleNamespace(grammar=None)
+        scheduler.add_request(pm)
+        compiling = scheduler.schedule()
+        self.assertFalse(compiling.num_scheduled_tokens)  # workers wait for the PM
+        feedback(scheduler, compiling)
+        pm.structured_output_request.grammar = ValueError("grammar compile failed")
+        failing = scheduler.schedule()
+        (error,) = feedback(scheduler, failing)[0].outputs
+        self.assertEqual((error.request_id, error.finish_reason), ("pm", FinishReason.ERROR))
+        out = scheduler.schedule()
+        self.assertEqual(set(out.num_scheduled_tokens), set(self.workers))
+        self.assertIsNone(scheduler._pm_since)
+
     def test_disabled_output_bytes_match_original(self):
         del os.environ["VLLM_PM_EXCLUSIVE"]
         os.environ["VLLM_PM_PRIORITY_MAX"] = "ignored"
-        original_path = Path(__file__).with_name("scheduler.original.py")
-        spec = importlib.util.spec_from_file_location(
-            "vllm.v1.core.sched._pm_baseline", original_path,
-        )
-        self.assertIsNotNone(spec)
-        original = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(original)
-        # Compare baseline FCFS launcher configuration and explicit priority.
+        original = load_unpatched_scheduler_module()
+        self.assertFalse(hasattr(original.Scheduler, "_init_pm_exclusive"))
         for policy in ("fcfs", "priority"):
             with self.subTest(policy=policy):
-                baseline = self.make(scheduler_class=original.Scheduler, num_seqs=32,
-                                     policy=policy)
+                baseline = self.make(scheduler_class=original.Scheduler, num_seqs=32, policy=policy)
                 actual = self.make(num_seqs=32, policy=policy)
                 for scheduler in (baseline, actual):
                     self.start_workers(scheduler)
@@ -338,14 +433,76 @@ class PmExclusiveTest(unittest.TestCase):
                     self.assertEqual(pickle.dumps(left), pickle.dumps(right))
                     feedback(baseline, left)
                     feedback(actual, right)
-                self.assertEqual(snapshot(baseline, self.workers),
-                                 snapshot(actual, self.workers))
+                self.assertEqual(snapshot(baseline, self.workers), snapshot(actual, self.workers))
 
-    def test_requires_priority_and_reserved_capacity(self):
+    def test_requires_priority_policy_and_reserved_slot(self):
         with self.assertRaisesRegex(ValueError, "scheduling-policy priority"):
             self.make(policy="fcfs")
         with self.assertRaisesRegex(ValueError, "reserved PM slot"):
             self.make(num_seqs=1)
+
+    def test_only_the_local_offloading_connector_is_allowed(self):
+        scheduler = self.make()
+
+        def config(name):
+            return SimpleNamespace(
+                kv_transfer_config=None if name is False else SimpleNamespace(kv_connector=name),
+                ec_transfer_config=None,
+            )
+
+        for allowed in (False, "OffloadingConnector"):
+            with patch.object(scheduler, "vllm_config", config(allowed)):
+                scheduler._init_pm_exclusive()
+        for rejected in ("NixlConnector", "LMCacheMPConnector", "SimpleCPUOffloadConnector",
+                         "MultiConnector", None):
+            with self.subTest(connector=rejected), \
+                    patch.object(scheduler, "vllm_config", config(rejected)), \
+                    self.assertRaisesRegex(ValueError, "local KV"):
+                scheduler._init_pm_exclusive()
+
+
+class AnthropicPriorityTest(unittest.TestCase):
+    BASE = {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+
+    @classmethod
+    def setUpClass(cls):
+        from vllm.entrypoints.anthropic import protocol, serving
+        if "priority" not in protocol.AnthropicMessagesRequest.model_fields:
+            raise unittest.SkipTest("protocol.py does not carry patches/anthropic-priority.patch")
+        cls.protocol, cls.serving = protocol, serving
+
+    def to_chat(self, body):
+        request = self.protocol.AnthropicMessagesRequest.model_validate(body)
+        return self.serving.AnthropicServingMessages.to_chat_completion_request(
+            request, merge_inline_system=False)
+
+    def test_body_priority_reaches_the_chat_request_streaming_or_not(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                chat = self.to_chat({**self.BASE, "stream": stream, "priority": -10})
+                self.assertEqual((chat.priority, bool(chat.stream)), (-10, stream))
+        chat = self.to_chat(self.BASE)
+        self.assertEqual(chat.priority, 0)
+        self.assertNotIn("priority", chat.model_fields_set)
+
+    def test_header_priority_wins_like_the_openai_routes(self):
+        chat = self.to_chat({**self.BASE, "priority": -10})
+        get_priority = self.serving.AnthropicServingMessages._get_priority
+        self.assertEqual(get_priority(chat, None), -10)
+        self.assertEqual(get_priority(chat, SimpleNamespace(headers={"X-Vllm-Priority": "-20"})), -20)
+
+    def test_priority_is_bounded_to_int64(self):
+        from pydantic import ValidationError
+        model = self.protocol.AnthropicMessagesRequest
+        model.model_validate({**self.BASE, "priority": -(2**63)})
+        for bad in (2**63, -(2**63) - 1, "high"):
+            with self.subTest(priority=bad), self.assertRaises(ValidationError):
+                model.model_validate({**self.BASE, "priority": bad})
+
+    def test_count_tokens_ignores_an_injected_priority(self):
+        request = self.protocol.AnthropicCountTokensRequest.model_validate(
+            {"model": "m", "messages": self.BASE["messages"], "priority": -10})
+        self.assertFalse(hasattr(request, "priority"))
 
 
 if __name__ == "__main__":
