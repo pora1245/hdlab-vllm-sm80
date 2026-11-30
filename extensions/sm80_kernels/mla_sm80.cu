@@ -583,10 +583,17 @@ static int mla_ensure_dynamic_smem(int smem_bytes) {
 
 // Shared argument validation of both entry points.
 static bool mla_prefill_args_ok(
-    const void* q_ptr, const void* kv_ptr, const void* out_ptr,
+    const void* q_ptr, const void* kv_ptr, const void* indptr_ptr, const void* attn_sink_ptr,
+    int has_attn_sink, const void* out_ptr,
     int64_t q_stride_t, int64_t q_stride_h, int64_t kv_stride_n,
     int64_t out_stride_t, int64_t out_stride_h, int num_queries, int num_heads) {
     if (num_queries <= 0 || num_heads <= 0 || num_heads > 16) return false;
+    // Every query reads its Q row, two indptr entries and writes its output row. KV and indices may
+    // be empty (no query has a key), and empty tensors may report a null base pointer.
+    if (q_ptr == nullptr || indptr_ptr == nullptr || out_ptr == nullptr ||
+        (has_attn_sink && attn_sink_ptr == nullptr)) {
+        return false;
+    }
     // cp.async requires 16B-aligned Q/KV row addresses and uint32_t stores require 4B-aligned output rows.
     if (((reinterpret_cast<uintptr_t>(q_ptr) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(kv_ptr) & 15u) != 0u) ||
@@ -626,7 +633,8 @@ extern "C" int hdlab_sparse_mla_prefill_h16_d512(
     float scale,
     int has_attn_sink,
     void* stream_ptr) {
-    if (!mla_prefill_args_ok(q_ptr, kv_ptr, out_ptr, q_stride_t, q_stride_h, kv_stride_n,
+    if (!mla_prefill_args_ok(q_ptr, kv_ptr, indptr_ptr, attn_sink_ptr, has_attn_sink, out_ptr,
+                             q_stride_t, q_stride_h, kv_stride_n,
                              out_stride_t, out_stride_h, num_queries, num_heads)) {
         return -1;
     }
@@ -675,7 +683,8 @@ extern "C" int hdlab_sparse_mla_prefill_h16_d512_inv_rope(
     float scale,
     int has_attn_sink,
     void* stream_ptr) {
-    if (!mla_prefill_args_ok(q_ptr, kv_ptr, out_ptr, q_stride_t, q_stride_h, kv_stride_n,
+    if (!mla_prefill_args_ok(q_ptr, kv_ptr, indptr_ptr, attn_sink_ptr, has_attn_sink, out_ptr,
+                             q_stride_t, q_stride_h, kv_stride_n,
                              out_stride_t, out_stride_h, num_queries, num_heads)) {
         return -1;
     }
@@ -1826,10 +1835,19 @@ static int mladec_run(
     int num_splits,
     const MladecInvRope* rope,
     void* stream_ptr) {
-    if (num_queries <= 0 || num_heads <= 0 || num_heads > 16 || main_block_size <= 0) return -1;
+    // The gather computes block_size * 576 (scale-byte offset) in 32-bit integers.
+    constexpr int kMaxBlockSize = 1 << 20;
+    if (num_queries <= 0 || num_heads <= 0 || num_heads > 16 ||
+        main_block_size <= 0 || main_block_size > kMaxBlockSize) return -1;
     if (num_splits < 0 || num_splits > 64) return -1;
+    // Every query reads its Q row and two main indptr entries and writes its output row. Index
+    // arrays may be empty (all key lists empty), and empty tensors may report a null base pointer.
+    if (q_ptr == nullptr || main_cache_ptr == nullptr || main_indptr_ptr == nullptr || out_ptr == nullptr) {
+        return -1;
+    }
     if (has_extra && (extra_cache_ptr == nullptr || extra_indices_ptr == nullptr ||
-                      extra_indptr_ptr == nullptr || extra_block_size <= 0)) {
+                      extra_indptr_ptr == nullptr || extra_block_size <= 0 ||
+                      extra_block_size > kMaxBlockSize)) {
         return -1;
     }
     if (has_attn_sink && attn_sink_ptr == nullptr) return -1;
@@ -1940,7 +1958,8 @@ int64_t sm80_sparse_mla_decode_workspace_bytes(
 //                  out_stride0/1 (in BF16 elements, multiples of 8), base pointers 16 B aligned.
 //   *_cache      : uint8 fp8_ds_mla pages [num_blocks, block_size * 584]; per block:
 //                  block_size x (448 FP8-E4M3FN + 64 BF16) followed by block_size x 8 UE8M0
-//                  scale bytes.  *_cache_stride0 = bytes per block, base pointer 8 B aligned.
+//                  scale bytes.  *_cache_stride0 = bytes per block, base pointer 8 B aligned,
+//                  1 <= *_block_size <= 2^20.
 //   *_indices    : int32 global slot ids (block * block_size + pos); ids < 0 or >= *_num_rows
 //                  are masked out.  *_indptr: int32 [num_queries + 1].
 //   attn_sink    : FP32 [num_heads] sink logits (used when has_attn_sink != 0).

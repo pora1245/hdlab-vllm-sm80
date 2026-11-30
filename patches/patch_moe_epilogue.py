@@ -13,8 +13,39 @@ Wires the existing pcie_ar.py `moe_epilogue_stash` / `moe_epilogue_add_shared` /
      reduce) needs the materialized dense sum.
 """
 from pathlib import Path
+import tempfile
 
 VLLM = Path("/usr/local/lib/python3.12/dist-packages/vllm")
+
+
+_STAGED = {}
+
+
+def _require(ok, message):
+    # An assert would vanish under `python -O` and turn a missing anchor into a silent no-op.
+    if not ok:
+        raise RuntimeError(message)
+
+
+def _stage(path, text):
+    _STAGED[path] = text
+
+
+def _commit():
+    # Compile every edited module before the first write, then replace each file atomically.
+    for path, text in _STAGED.items():
+        compile(text, str(path), "exec")
+    for path, text in _STAGED.items():
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+            staged = Path(tmp.name)
+            try:
+                tmp.write(text)
+                tmp.flush()
+                staged.chmod(path.stat().st_mode)
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+
 
 # ---------------------------------------------------------------------------
 # 1. marlin_moe.py: stash moe_sum when HDLAB_MOE_Q8_EPILOGUE_FUSE=1
@@ -58,7 +89,7 @@ def _hdlab_try_stash_moe_sum(moe_output, output, topk_ids, expert_map, moe_sum):
     )
 '''
     anchor_top = "def fused_marlin_moe("
-    assert s_mm.count(anchor_top) == 1, "marlin_moe.py fused_marlin_moe anchor not found"
+    _require(s_mm.count(anchor_top) == 1, "marlin_moe.py fused_marlin_moe anchor not found")
     s_mm = s_mm.replace(anchor_top, helper + "\n\n" + anchor_top, 1)
 
     # 1a. Stock Marlin return path
@@ -78,7 +109,7 @@ def _hdlab_try_stash_moe_sum(moe_output, output, topk_ids, expert_map, moe_sum):
         return torch.sum(moe_output.view(-1, topk, K), dim=1, out=output)
     else:
         return moe_sum(moe_output, output, topk_ids, expert_map)"""
-    assert s_mm.count(old_stock) == 1, "marlin_moe.py stock moe_sum anchor not found"
+    _require(s_mm.count(old_stock) == 1, "marlin_moe.py stock moe_sum anchor not found")
     s_mm = s_mm.replace(old_stock, new_stock, 1)
 
     # 1b. HDLAB SM80 MXFP4 MoE path (if present)
@@ -99,7 +130,7 @@ def _hdlab_try_stash_moe_sum(moe_output, output, topk_ids, expert_map, moe_sum):
     if s_mm.count(old_hdlab) == 1:
         s_mm = s_mm.replace(old_hdlab, new_hdlab, 1)
 
-    mm_p.write_text(s_mm)
+    _stage(mm_p, s_mm)
     print("Patched marlin_moe.py with HDLAB_MOE_Q8_EPILOGUE_HOOK")
 else:
     print("marlin_moe.py already has HDLAB_MOE_Q8_EPILOGUE_HOOK")
@@ -224,8 +255,10 @@ if "HDLAB_MOE_Q8_EPILOGUE_HOOK" not in s_mr:
     elif s_mr.count(old_comb) == 1:
         s_mr = s_mr.replace(old_comb, new_comb, 1)
     else:
-        raise AssertionError("moe_runner.py combine anchor not found")
-    mr_p.write_text(s_mr)
+        raise RuntimeError("moe_runner.py combine anchor not found")
+    _stage(mr_p, s_mr)
     print("Patched moe_runner.py with HDLAB_MOE_Q8_EPILOGUE_HOOK")
 else:
     print("moe_runner.py already has HDLAB_MOE_Q8_EPILOGUE_HOOK")
+
+_commit()

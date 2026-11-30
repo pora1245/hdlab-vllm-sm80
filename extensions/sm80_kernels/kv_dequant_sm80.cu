@@ -191,6 +191,12 @@ extern "C" int hdlab_dequantize_gather_k_sm80(
     const uintptr_t kc_u = reinterpret_cast<uintptr_t>(k_cache);
     // Minimum contract (4 B stores into `out`, 8 B loads from `k_cache`); anything else returns -1
     // so the caller keeps its reference path. Strides of `out` are in BF16 elements (2 B).
+    // gather_lens may be null; one CTA row per request (grid.y <= 65535); block-table rows are
+    // addressed with a non-negative stride.
+    if (out == nullptr || k_cache == nullptr || seq_lens == nullptr || block_table == nullptr ||
+        num_reqs > 65535 || bt_stride0 < 0) {
+        return -1;
+    }
     if (offset < 0 ||
         (out_u & 3u) != 0u ||
         (kc_u & 7u) != 0u ||

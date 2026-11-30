@@ -139,15 +139,42 @@ __device__ __forceinline__ float lds_f32(uint32_t smem_addr) {
 
 
 inline int sm_count() {
-    static int cache[64];  // per device ordinal; 0 = not queried yet
+    static std::atomic<int> cache[64];  // per device ordinal; 0 = not queried yet
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
-    int n = cache[dev];
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    int n = cache[dev].load(std::memory_order_relaxed);
     if (n == 0) {
-        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) return 0;
-        cache[dev] = n;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        cache[dev].store(n, std::memory_order_relaxed);
     }
     return n;
+}
+
+// One-time (per device ordinal, per kernel instantiation) opt-in to > 48 KiB dynamic SMEM.
+// cudaFuncSetAttribute acts on the CURRENT device's context only, so the "done" bit is kept per device;
+// a failed call is retried on the next launch and its error is cleared, so it cannot be reported by the
+// cudaGetLastError() of a later, successful launch. Ordinals >= 64 re-apply the idempotent attribute.
+template <typename KernelT>
+int ensure_smem(KernelT kernel, int smem, std::atomic<uint64_t>& mask) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    const uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << dev) : 0ULL;
+    if (bit != 0ULL && (mask.load(std::memory_order_acquire) & bit) != 0ULL) return 0;
+    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    if (bit != 0ULL) mask.fetch_or(bit, std::memory_order_release);
+    return 0;
 }
 
 template <int MT, int NT, int WN, int WK, int S, int XP, int HM>
@@ -400,23 +427,8 @@ int launch(const void* x, const void* w, const void* s, void* out, int M, int G,
     if (ncg > R) ncg = R;
     if (C::SMEM > 160 * 1024) return -4;
     if constexpr (C::SMEM > 48 * 1024) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        static int attr_init[64] = {};
-        if (dev >= 0 && dev < 64) {
-            if (!attr_init[dev]) {
-                int rc = (int)cudaFuncSetAttribute(
-                    woa_kernel<MT, NT, WN, WK, S, XP, HM>,
-                    cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-                if (rc != 0) return -3;
-                attr_init[dev] = 1;
-            }
-        } else {
-            int rc = (int)cudaFuncSetAttribute(
-                woa_kernel<MT, NT, WN, WK, S, XP, HM>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-            if (rc != 0) return -3;
-        }
+        static std::atomic<uint64_t> mask{0};
+        if (ensure_smem(woa_kernel<MT, NT, WN, WK, S, XP, HM>, C::SMEM, mask) != 0) return -3;
     }
     dim3 grid((unsigned)(G * ncg), (unsigned)gm);
     woa_kernel<MT, NT, WN, WK, S, XP, HM><<<grid, 32 * WN * WK, C::SMEM, st>>>(
@@ -467,26 +479,6 @@ int launch_small(const void* x, const void* w, const void* s, void* out, int M, 
 //   * KS > 1: each CTA writes its FP32 tile to part[z][M][G * R]; woa_splitk_reduce adds the KS partials in
 //     the fixed order z = 0, 1, ..., KS - 1 and rounds once to bf16 (deterministic, no atomics).
 //     KS == 1: the CTA writes bf16 directly (no workspace, no second kernel).
-
-// One-time (per device ordinal, per kernel instantiation) opt-in to > 48 KiB dynamic SMEM.
-// cudaFuncSetAttribute acts on the CURRENT device's context only, so the "done" bit is kept per device;
-// a failed call is retried on the next launch. Ordinals >= 64 re-apply the idempotent attribute every time.
-template <typename KernelT>
-int ensure_smem(KernelT kernel, int smem, std::atomic<uint64_t>& mask) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -3;
-    }
-    const uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << dev) : 0ULL;
-    if (bit != 0ULL && (mask.load(std::memory_order_acquire) & bit) != 0ULL) return 0;
-    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -3;
-    }
-    if (bit != 0ULL) mask.fetch_or(bit, std::memory_order_release);
-    return 0;
-}
 
 // TT: n8 token tiles per CTA (BM = 8 * TT tokens), CW: m16 column tiles per warp, WN: warps (along the
 // columns, BN = 16 * CW * WN), S: cp.async pipeline depth in 64-wide K chunks.
@@ -856,6 +848,7 @@ inline int run_bigm(const void* x, const void* w_u8, const void* scale, void* ou
 
 inline bool args_ok(const void* x, const void* w_u8, const void* scale, const void* out, int G, int R, int D) {
     if (G <= 0 || R <= 0 || D <= 0 || D % 64 != 0 || R % 32 != 0) return false;
+    if (x == nullptr || w_u8 == nullptr || scale == nullptr || out == nullptr) return false;
     if ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w_u8)) & 15u) return false;
     if (reinterpret_cast<uintptr_t>(scale) & 3u) return false;
     if (reinterpret_cast<uintptr_t>(out) & 1u) return false;

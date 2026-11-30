@@ -1,9 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
 """Idempotently wire HDLAB Clean-Room 2-Microbatch Compute<->CE-DMA Prefill Overlap
 (HDLAB_PREFILL_TBO=1) for DeepSeek-V4.1-Flash on TP4 PCIe multi-GPU hosts.
 
 Architecture (zero attn_metadata slicing, zero decode overhead, zero extra weight VRAM):
   For eager pure-prefill chunks with M >= HDLAB_PREFILL_TBO_MIN_M (default 1024),
-  split M into two balanced slices A = [0:m0] and B = [m0:M] (m0 = (M//2) & ~31) and
+  split M into two balanced slices A = [0:m0] and B = [m0:M] (m0 = (M//2) & ~3) and
   pipeline all 4 AllReduce edges per decoder layer onto the PCIe Copy Engine comm stream:
     Edge 1: AR_attn(A)  [CE DMA, 0 SMs] || qkv/wq_b/MLA/o_proj(B)        (100% hidden on causal layers)
     Edge 2: AR_attn(B)  [CE DMA, 0 SMs] || MoE_local(A)                  (100% hidden)
@@ -26,8 +27,39 @@ Architecture (zero attn_metadata slicing, zero decode overhead, zero extra weigh
   batches (M < 1024 or capturing or num_decodes > 0) never enter this path.
 """
 from pathlib import Path
+import tempfile
 
 VLLM = Path("/usr/local/lib/python3.12/dist-packages/vllm")
+
+
+_STAGED = {}
+
+
+def _require(ok, message):
+    # An assert would vanish under `python -O` and turn a missing anchor into a silent no-op.
+    if not ok:
+        raise RuntimeError(message)
+
+
+def _stage(path, text):
+    _STAGED[path] = text
+
+
+def _commit():
+    # Compile every edited module before the first write, then replace each file atomically.
+    for path, text in _STAGED.items():
+        compile(text, str(path), "exec")
+    for path, text in _STAGED.items():
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+            staged = Path(tmp.name)
+            try:
+                tmp.write(text)
+                tmp.flush()
+                staged.chmod(path.stat().st_mode)
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+
 
 # ---------------------------------------------------------------------------
 # 1. ampere_sparse.py: allow skipping duplicate wo_a FP8->BF16 dequant on slice B
@@ -37,8 +69,8 @@ s1 = amp_p.read_text()
 if "HDLAB_PREFILL_TBO_WOA" not in s1:
     old1 = '        if getattr(self, "_dsv41_wo_a_freed", False):'
     new1 = '        # HDLAB_PREFILL_TBO_WOA: reuse already-dequantized wo_a BF16 on slice B\n        if getattr(self, "_dsv41_wo_a_freed", False) and not getattr(self, "_hdlab_skip_wo_a_dequant", False):'
-    assert s1.count(old1) == 1, "ampere_sparse.py wo_a anchor not found"
-    amp_p.write_text(s1.replace(old1, new1, 1))
+    _require(s1.count(old1) == 1, "ampere_sparse.py wo_a anchor not found")
+    _stage(amp_p, s1.replace(old1, new1, 1))
     print("Patched ampere_sparse.py for wo_a slice-B reuse")
 else:
     print("ampere_sparse.py already patched for TBO")
@@ -169,8 +201,8 @@ if "HDLAB_PREFILL_TBO_EDGE1" not in s2:
                     ragged_indices=ragged_indices,
                     ragged_indptr=ragged_indptr,
                 )"""
-    assert s2.count(old2) == 1, "rocm.py rocm_sparse_attn_prefill anchor not found"
-    rocm_p.write_text(s2.replace(old2, new2, 1))
+    _require(s2.count(old2) == 1, "rocm.py rocm_sparse_attn_prefill anchor not found")
+    _stage(rocm_p, s2.replace(old2, new2, 1))
     print("Patched rocm.py for HDLAB TBO Edge 1 (with fused q8 support)")
 else:
     print("rocm.py already patched for TBO")
@@ -263,7 +295,7 @@ if "HDLAB_PREFILL_TBO_ATTN" not in s3:
 
         # Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
         return self._o_proj(o, positions)"""
-    assert s3.count(old3a) == 1, "attention.py forward anchor not found"
+    _require(s3.count(old3a) == 1, "attention.py forward anchor not found")
     s3 = s3.replace(old3a, new3a, 1)
 
     old3b = """        def project_query_and_cache_kv() -> torch.Tensor:
@@ -281,9 +313,9 @@ if "HDLAB_PREFILL_TBO_ATTN" not in s3:
                     -1, self.n_local_heads, self.head_dim
                 )
             return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)"""
-    assert s3.count(old3b) == 1, "attention.py project_query_and_cache_kv anchor not found"
+    _require(s3.count(old3b) == 1, "attention.py project_query_and_cache_kv anchor not found")
     s3 = s3.replace(old3b, new3b, 1)
-    attn_p.write_text(s3)
+    _stage(attn_p, s3)
     print("Patched attention.py for HDLAB TBO")
 else:
     print("attention.py already patched for TBO")
@@ -1111,7 +1143,7 @@ def _hdlab_run_layers_tbo(
 '''
 if "HDLAB_PREFILL_TBO_MODEL" not in s4:
     anchor_cls = "class DeepseekV4Model(nn.Module, EagleModelMixin):"
-    assert s4.count(anchor_cls) == 1, "nvidia/model.py DeepseekV4Model anchor not found"
+    _require(s4.count(anchor_cls) == 1, "nvidia/model.py DeepseekV4Model anchor not found")
     s4 = s4.replace(anchor_cls, helper_code + "\n\n" + anchor_cls, 1)
 
     old_loop = """        aux_hidden_states: list[torch.Tensor] = []
@@ -1157,25 +1189,27 @@ if "HDLAB_PREFILL_TBO_MODEL" not in s4:
             if _tbo_env is None
             else ()
         ):"""
-    assert s4.count(old_loop) == 1, "nvidia/model.py layer loop anchor not found"
+    _require(s4.count(old_loop) == 1, "nvidia/model.py layer loop anchor not found")
     s4 = s4.replace(old_loop, new_loop, 1)
-    mdl_p.write_text(s4)
+    _stage(mdl_p, s4)
     print("Patched nvidia/model.py for HDLAB 4-edge prefill TBO + Causal Edge-4 + Fused q8+mHC")
 elif "def _hdlab_swa_prefix_rows(" not in s4:
     # The previous release already inserted the model entry point. Replace
     # just its generated causal helper and the two caller lines that changed.
     start = "def _hdlab_run_causal_edge4_attn("
     end = "def _hdlab_run_layers_tbo("
-    assert s4.count(start) == s4.count(end) == 1, "TBO causal helper anchors not found"
+    _require(s4.count(start) == s4.count(end) == 1, "TBO causal helper anchors not found")
     i, j = s4.index(start), s4.index(end)
     s4 = s4[:i] + helper_code[helper_code.index("def _hdlab_swa_prefix_rows("):helper_code.index(end)] + s4[j:]
     for old, new in (
         ("    last_layer = None\n\n    for idx", "    last_layer = None\n    swa_splits = {}\n\n    for idx"),
         ("                causal_info,\n            )", "                causal_info, swa_splits,\n            )"),
     ):
-        assert s4.count(old) == 1, "TBO split-plan caller anchor not found"
+        _require(s4.count(old) == 1, "TBO split-plan caller anchor not found")
         s4 = s4.replace(old, new, 1)
-    mdl_p.write_text(s4)
+    _stage(mdl_p, s4)
     print("Upgraded nvidia/model.py causal TBO SWA gathers")
 else:
     print("nvidia/model.py already patched for TBO")
+
+_commit()

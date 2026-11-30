@@ -70,8 +70,9 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* smem_warp)
 // One block (256 threads) per token. Each thread processes H/256 elements in
 // uint4 (8x bf16) vectors. For H=5120: 5120/8 = 640 uint4s -> 2.5 uint4/thread.
 // Dynamic shared memory holds collapsed[H] as bf16 (10 KiB for H=5120).
+// The vector stride and block_reduce_sum_256 require exactly 256 threads.
 template <bool DO_POST, bool HAS_PRE_MIX, bool HAS_NORM>
-__global__ void mhc_post_collapse_rmsnorm_kernel(
+__global__ void __launch_bounds__(256) mhc_post_collapse_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,          // [M, H] (nullable if !DO_POST)
     const __nv_bfloat16* __restrict__ res_ptr,        // [M, 4, H]
     const float* __restrict__ post_ptr,               // [M, 4] (nullable if !DO_POST)
@@ -339,8 +340,9 @@ __device__ __forceinline__ void mhc_mix_splitk_tile(
     }
 }
 
+// 8 warps x 3 output channels: requires exactly 256 threads.
 template <int BM>
-__global__ void mhc_mix_gemm_splitk_kernel(
+__global__ void __launch_bounds__(256) mhc_mix_gemm_splitk_kernel(
     const __nv_bfloat16* __restrict__ res_flat,  // [M, K_flat]
     const float* __restrict__ fn_ptr,            // [24, K_flat]
     float* __restrict__ partial_ptr,             // [num_splits, M, 24]
@@ -451,7 +453,7 @@ __device__ __forceinline__ void mhc_sinkhorn_token(
 __global__ void mhc_sinkhorn_24_kernel(
     const float* __restrict__ mixes_or_partial,  // [num_splits, M, 24] or [M, 24]
     const float* __restrict__ inv_rms_ptr,       // [M]
-    const float* __restrict__ hc_scale,          // workspace-owned arrival count
+    const float* __restrict__ hc_scale,          // [3]
     const float* __restrict__ hc_base,           // [24]
     float* __restrict__ pre_out,                 // [M, 4]
     float* __restrict__ post_out,                // [M, 4] (viewable as [M, 4, 1])
@@ -643,7 +645,7 @@ __global__ void __launch_bounds__(256) mhc_small_m_fused_kernel(
     const float* __restrict__ comb_ptr,          // [M, 16] (unused if !DO_POST)
     const float* __restrict__ pre_ptr,           // [M, 4]  delayed pre mix
     const float* __restrict__ fn_ptr,            // [24, 4H]
-    const float* __restrict__ hc_scale,          // workspace-owned arrival count
+    const float* __restrict__ hc_scale,          // [3]
     const float* __restrict__ hc_base,           // [24]
     const __nv_bfloat16* __restrict__ norm_w,    // [H]
     __nv_bfloat16* __restrict__ res_out_ptr,     // [M, 4, H] (unused if !DO_POST)
@@ -1090,6 +1092,11 @@ int hdlab_mhc_mix_gemm_cublas(
     int K_flat,
     void* stream_ptr) {
     if (M <= 0 || K_flat <= 0 || (K_flat & 3) != 0) return -1;
+    // The fp32 -> bf16 conversion of fn reads float4 and writes 8-byte groups (scratch may be null).
+    if (!res_flat || !fn_fp32 || !mixes_fp32_out ||
+        (reinterpret_cast<uintptr_t>(fn_fp32) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(fn_bf16_scratch) & 7) != 0)
+        return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int dev = 0;
     cudaStreamCaptureStatus status;
@@ -1141,6 +1148,21 @@ int hdlab_mhc_post_collapse_rmsnorm(
     float norm_eps,
     void* stream_ptr) {
     if (M <= 0 || H <= 0 || (H & 7) != 0) return -1;
+    // uint4 (16 B) rows: res, layer_in, plus x / res_out (do_post) and norm_w (has_norm).
+    // fp32 scalars: inv_rms, plus post / comb (do_post) and pre (has_pre_mix). Unused inputs may be null.
+    if (!res_ptr || !layer_in_ptr || !inv_rms_ptr ||
+        (do_post && (!x_ptr || !post_ptr || !comb_ptr || !res_out_ptr)) ||
+        (has_pre_mix && !pre_ptr) || (has_norm && !norm_w_ptr))
+        return -1;
+    const uintptr_t a16 = reinterpret_cast<uintptr_t>(res_ptr) | reinterpret_cast<uintptr_t>(layer_in_ptr) |
+                          (do_post ? (reinterpret_cast<uintptr_t>(x_ptr) |
+                                      reinterpret_cast<uintptr_t>(res_out_ptr)) : 0u) |
+                          (has_norm ? reinterpret_cast<uintptr_t>(norm_w_ptr) : 0u);
+    const uintptr_t a4 = reinterpret_cast<uintptr_t>(inv_rms_ptr) |
+                         (do_post ? (reinterpret_cast<uintptr_t>(post_ptr) |
+                                     reinterpret_cast<uintptr_t>(comb_ptr)) : 0u) |
+                         (has_pre_mix ? reinterpret_cast<uintptr_t>(pre_ptr) : 0u);
+    if ((a16 & 15) != 0 || (a4 & 3) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t smem = has_norm ? ((size_t)H * sizeof(__nv_bfloat16)) : 0;
 
@@ -1190,6 +1212,12 @@ int hdlab_mhc_mix_gemm_splitk(
     int num_splits,
     void* stream_ptr) {
     if (M <= 0 || K_flat <= 0 || (K_flat & 3) != 0 || num_splits <= 0) return -1;
+    // res_flat is read as uint2 (4 x bf16), fn as float4; one CTA row per 8 tokens (grid.y <= 65535).
+    if (!res_flat || !fn_ptr || !partial_ptr || M > 8 * 65535 ||
+        (reinterpret_cast<uintptr_t>(res_flat) & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(fn_ptr) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(partial_ptr) & 3) != 0)
+        return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (M <= 8) {
         dim3 grid(num_splits, (M + 7) / 8);
@@ -1225,6 +1253,12 @@ int hdlab_mhc_sinkhorn_24(
     int sinkhorn_iters,
     void* stream_ptr) {
     if (M <= 0 || num_splits <= 0) return -1;
+    if (!mixes_or_partial || !inv_rms_ptr || !hc_scale || !hc_base || !pre_out || !post_out || !comb_out ||
+        ((reinterpret_cast<uintptr_t>(mixes_or_partial) | reinterpret_cast<uintptr_t>(inv_rms_ptr) |
+          reinterpret_cast<uintptr_t>(hc_scale) | reinterpret_cast<uintptr_t>(hc_base) |
+          reinterpret_cast<uintptr_t>(pre_out) | reinterpret_cast<uintptr_t>(post_out) |
+          reinterpret_cast<uintptr_t>(comb_out)) & 3) != 0)
+        return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int threads = 128;
     int blocks = (M + threads - 1) / threads;
@@ -1268,6 +1302,11 @@ int hdlab_mhc_mix_gemm_sinkhorn_fused(
         !hc_scale || !hc_base || !pre_out || !post_out || !comb_out)
         return -1;
     if (((reinterpret_cast<uintptr_t>(fn_ptr) & 15) | (reinterpret_cast<uintptr_t>(res_flat) & 7)) != 0)
+        return -1;
+    if (((reinterpret_cast<uintptr_t>(partial_ws) | reinterpret_cast<uintptr_t>(inv_rms_ptr) |
+          reinterpret_cast<uintptr_t>(hc_scale) | reinterpret_cast<uintptr_t>(hc_base) |
+          reinterpret_cast<uintptr_t>(pre_out) | reinterpret_cast<uintptr_t>(post_out) |
+          reinterpret_cast<uintptr_t>(comb_out)) & 3) != 0)
         return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int dev = -1;
@@ -1356,7 +1395,14 @@ int hdlab_mhc_fused_small_m(
                           reinterpret_cast<uintptr_t>(do_post ? x_ptr : nullptr) |
                           reinterpret_cast<uintptr_t>(layer_in_ptr) |
                           reinterpret_cast<uintptr_t>(norm_w_ptr) | reinterpret_cast<uintptr_t>(workspace);
-    const uintptr_t a4 = reinterpret_cast<uintptr_t>(do_post ? res_out_ptr : nullptr);
+    // 4-byte accesses: bf16x2 res_out stores and every fp32 array (unused or deferred outputs may be null).
+    const uintptr_t a4 = reinterpret_cast<uintptr_t>(do_post ? res_out_ptr : nullptr) |
+                         reinterpret_cast<uintptr_t>(do_post ? post_ptr : nullptr) |
+                         reinterpret_cast<uintptr_t>(do_post ? comb_ptr : nullptr) |
+                         reinterpret_cast<uintptr_t>(pre_ptr) | reinterpret_cast<uintptr_t>(hc_scale) |
+                         reinterpret_cast<uintptr_t>(hc_base) | reinterpret_cast<uintptr_t>(post_out) |
+                         reinterpret_cast<uintptr_t>(comb_out) | reinterpret_cast<uintptr_t>(pre_out) |
+                         reinterpret_cast<uintptr_t>(inv_rms_out);
     if ((a4 & 3) || (a16 & 15)) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     const int grid = H / kSmallHC;
@@ -1417,6 +1463,11 @@ int hdlab_mhc_fused_small_m_sinkhorn(
     void* stream_ptr) {
     if (hdlab_mhc_fused_small_m_workspace_bytes(M, H) == 0 || sinkhorn_iters < 1 || !workspace ||
         !hc_scale || !hc_base || !post_out || !comb_out || !pre_out)
+        return -1;
+    if (((reinterpret_cast<uintptr_t>(workspace) | reinterpret_cast<uintptr_t>(hc_scale) |
+          reinterpret_cast<uintptr_t>(hc_base) | reinterpret_cast<uintptr_t>(post_out) |
+          reinterpret_cast<uintptr_t>(comb_out) | reinterpret_cast<uintptr_t>(pre_out) |
+          reinterpret_cast<uintptr_t>(inv_rms_out)) & 3) != 0)
         return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     mhc_small_m_sinkhorn_kernel<<<M, 256, 0, stream>>>(
