@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <type_traits>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include "sm80_common.cuh"
 
 // ===========================================================================
@@ -2450,24 +2453,127 @@ __global__ __launch_bounds__(AdaptiveTile<bm>::threads, AdaptiveTile<bm>::min_ct
     }
 }
 
+// HDLAB_SM80_MID_M_BM32=1 widens the dense tile of a hot expert to 32 rows, so
+// two 16-row MMA tiles share each packed weight copy and each dequantized
+// fragment. A row keeps the arithmetic of grouped(): one FP32 chain per K32
+// stripe, the two stripes added, then the same BF16 epilogue.
+using WideTile = AdaptiveTile<32>;
+constexpr int wide_bm = 32;
+constexpr int narrow_smem = std::max(AdaptiveTile<bm>::shared_bytes, sparse_bytes);
+constexpr int wide_smem = std::max(WideTile::shared_bytes, narrow_smem);
+static_assert(WideTile::threads == AdaptiveTile<bm>::threads && WideTile::min_ctas == AdaptiveTile<bm>::min_ctas);
+
+// Reconstruct the shipped tile at this router block before looking for a peer.
+template <bool Prealigned>
+__device__ __forceinline__ int grouped_rows(const int* experts, const int* sorted,
+                                            int block, int stride, int live, int expert, int pairs) {
+    if (stride == 8) {
+        if (block & 1) return experts[block - 1] == expert ? 0 : 8;
+        return (block + 1) * 8 < live && experts[block + 1] == expert ? 16 : 8;
+    }
+    const int ninth = sorted[block * 16 + 8];
+    return (Prealigned ? unsigned(ninth) < unsigned(pairs) : ninth >= 0) ? 16 : 8;
+}
+
+// In each aligned 32-row window the first dense16 leader may absorb the
+// second. Both leaders read the same routing data on every graph replay.
+template <bool Gate, bool Prealigned>
+__global__ __launch_bounds__(WideTile::threads, WideTile::min_ctas) void grouped_wide(
+    const __nv_bfloat16* x, const uint4* w, const uint8_t* scales, __nv_bfloat16* out,
+    const int* padded, const int* experts, const int* sorted, const float* weights,
+    int m, int n, int k, int topk, float limit, int alignment, int local_experts) {
+    const int block = blockIdx.y, col = blockIdx.x, stride = Prealigned ? alignment : bm;
+    const int live = Prealigned ? min(*padded, int(gridDim.y) * stride) : *padded;
+    if (block * stride >= live) return;
+    const int expert = experts[block], pairs = m * topk;
+    if constexpr (Prealigned) {
+        if (unsigned(expert) >= unsigned(local_experts)) return;
+    }
+    const int tile_rows = grouped_rows<Prealigned>(experts, sorted, block, stride, live, expert, pairs);
+    if (!tile_rows) return;
+    const int offset = block * stride;
+    const int* rows = sorted + offset;
+    if (tile_rows == bm) {
+        const int peer = block ^ (stride == 8 ? 2 : 1);
+        if (peer * stride + bm <= live && experts[peer] == expert &&
+            grouped_rows<Prealigned>(experts, sorted, peer, stride, live, expert, pairs) == bm) {
+            if (peer < block) return;
+            adaptive16_tile<wide_bm, Gate>(x, w, scales, out, rows, 0, col, expert,
+                                           weights, m, n, k, topk, !Gate, limit);
+            return;
+        }
+    }
+    if (tile_rows < bm) {
+        sparse_tile<Gate, Prealigned>(x, w, scales, out, rows, expert, col, n, k,
+                                      topk, weights, limit, pairs);
+    } else {
+        adaptive16_tile<bm, Gate>(x, w, scales, out, rows, 0, col, expert,
+                                  weights, m, n, k, topk, !Gate, limit);
+    }
+}
+
+// The environment is read once per process. A test can force either choice.
+std::atomic<int> wide_override{-1};  // negative follows the environment
+
+bool wide_requested() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HDLAB_SM80_MID_M_BM32");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const int forced = wide_override.load(std::memory_order_relaxed);
+    return forced < 0 ? enabled : forced != 0;
+}
+
+// The shipped kernels sustain four resident CTAs on the supported devices.
+// Propagate CUDA query errors to the caller before submitting either projection.
+template <bool Prealigned>
+cudaError_t wide_tiles(bool& wide) {
+    wide = false;
+    if (!wide_requested()) return cudaSuccess;
+    static std::atomic<int> verdict[16]{};  // 0 unknown, 1 wide, 2 narrow
+    int dev;
+    cudaError_t rc = cudaGetDevice(&dev);
+    if (rc != cudaSuccess) return rc;
+    const bool cached = unsigned(dev) < 16;
+    int state = cached ? verdict[dev].load(std::memory_order_relaxed) : 0;
+    if (!state) {
+        int gate, down;
+        rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &gate, grouped_wide<true, Prealigned>, WideTile::threads, wide_smem);
+        if (rc != cudaSuccess) return rc;
+        rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &down, grouped_wide<false, Prealigned>, WideTile::threads, wide_smem);
+        if (rc != cudaSuccess) return rc;
+        state = std::min(gate, down) >= WideTile::min_ctas ? 1 : 2;
+        if (cached) verdict[dev].store(state, std::memory_order_relaxed);
+    }
+    wide = state == 1;
+    return cudaSuccess;
+}
+
 template <bool Prealigned>
 int project(const void* x, const void* w13, const void* s13, const void* w2, const void* s2,
             const float* weights, void* out, __nv_bfloat16* mid, const int* padded,
             const int* tile_experts, const int* sorted, int tiles, int alignment, int experts,
             int m, int topk, int hidden, int inter, float limit, int clear_nonlocal, cudaStream_t stream) {
     const int pairs = m * topk;
-    constexpr int smem = std::max(AdaptiveTile<16>::shared_bytes, mid_m::sparse_bytes);
-    grouped<true, Prealigned><<<dim3(inter / 64, tiles), 128, smem, stream>>>(
+    bool wide;
+    cudaError_t rc = wide_tiles<Prealigned>(wide);
+    if (rc != cudaSuccess) return int(rc);
+    const int smem = wide ? wide_smem : narrow_smem;
+    const auto gate = wide ? grouped_wide<true, Prealigned> : grouped<true, Prealigned>;
+    const auto down = wide ? grouped_wide<false, Prealigned> : grouped<false, Prealigned>;
+    gate<<<dim3(inter / 64, tiles), 128, smem, stream>>>(
         static_cast<const __nv_bfloat16*>(x), static_cast<const uint4*>(w13),
         static_cast<const uint8_t*>(s13), mid, padded, tile_experts, sorted, nullptr,
         m, 2 * inter, hidden, topk, limit, alignment, experts);
-    cudaError_t rc = cudaGetLastError();
+    rc = cudaGetLastError();
     if (rc != cudaSuccess) return int(rc);
     if (clear_nonlocal) {
         rc = cudaMemsetAsync(out, 0, size_t(pairs) * hidden * sizeof(__nv_bfloat16), stream);
         if (rc != cudaSuccess) return int(rc);
     }
-    grouped<false, Prealigned><<<dim3(hidden / 128, tiles), 128, smem, stream>>>(
+    down<<<dim3(hidden / 128, tiles), 128, smem, stream>>>(
         mid, static_cast<const uint4*>(w2), static_cast<const uint8_t*>(s2),
         static_cast<__nv_bfloat16*>(out), padded, tile_experts, sorted, weights,
         pairs, hidden, inter, 1, 0.0f, alignment, experts);
@@ -2554,6 +2660,23 @@ int sm80_mxfp4_moe_mid_m(
     return sm80_mxfp4_moe_mid_m_v2(x, w13, s13, w2, s2, ids, map, weights, out, workspace,
                                    workspace_bytes, m, topk, experts, map_size, hidden, inter,
                                    limit, 1, stream);
+}
+
+// Test and benchmark control for HDLAB_SM80_MID_M_BM32. 0 or 1 forces the tile
+// choice of later launches in this process, a negative value restores the
+// environment setting and any other value only queries. Captured graphs keep
+// the kernels they captured. Returns a mask of the entry points whose launches
+// on the current device now use 32-row tiles: 1 for the aligned entry point,
+// 2 for sm80_mxfp4_moe_mid_m_v2 and sm80_mxfp4_moe_mid_m. A failed query
+// returns the negated CUDA status.
+int sm80_mxfp4_moe_mid_m_bm32(int mode) {
+    if (mode <= 1) mid_m::wide_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
+    bool aligned, v2;
+    cudaError_t rc = mid_m::wide_tiles<true>(aligned);
+    if (rc != cudaSuccess) return -int(rc);
+    rc = mid_m::wide_tiles<false>(v2);
+    if (rc != cudaSuccess) return -int(rc);
+    return int(aligned) | (int(v2) << 1);
 }
 
 }  // extern "C"
