@@ -79,7 +79,7 @@ With SM80 kernels enabled, `scripts/run-hdlab.sh` sets `HDLAB_MLA_DECODE_FUSE_IN
 - **Split-token small-M mHC chain** uses `hdlab_mhc_small_m_split_norm` for eligible post-mapped boundaries at `T ∈ {1, 4, 6, 8}`, followed by deferred Sinkhorn. The split-norm kernel has 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 - **Fused mHC Split-K mix with register-resident Sinkhorn-24** (`HDLAB_MHC_MIX_SK_FUSED=1` by default) saves 84 launches per step. The **top-K-only small-M router** (`HDLAB_ROUTER_TOPK_ONLY=1` by default) saves 40 launches per step.
 - **Adaptive verification at `M=6`** uses a dedicated CUDA Graph capture bucket. `scripts/run-hdlab.sh` includes `6` in `cudagraph_capture_sizes` under `--compilation-config`, reducing decode latency by `1.71 ms/step` at `c=1`, `K=5` compared with padding to `M=8`.
-- **Bounded DeepSeek-V4.1 EPLB** is opt-in via `--enable-eplb` (`HDLAB_SM_EPLB=on` in the launcher). It uses at most `8 MiB` of pinned host memory for cycle swaps, zero GPU staging, and a per-step move budget. `mxfp8_sm80.cu` also caches SM counts atomically per device. [`patch_eplb_dsv41.py`](patches/patch_eplb_dsv41.py)
+- **Bounded DeepSeek-V4.1 EPLB** is opt-in via `--enable-eplb` (`HDLAB_SM_EPLB=on` in the launcher). It uses at most `8 MiB` of pinned host memory for cycle swaps, zero GPU staging, and a per-step move budget. Router outputs stay logical, so the fused SM80 router remains active: each layer's persistent `expert_map` holds the placement and is updated in place after every swap, and a graph-safe Triton kernel records the loads (`HDLAB_EPLB_KEEP_FUSED_ROUTER=0` restores the physical-id router path). `mxfp8_sm80.cu` also caches SM counts atomically per device. [`patch_eplb_dsv41.py`](patches/patch_eplb_dsv41.py)
 
 ## Build
 
@@ -197,6 +197,7 @@ MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 GPU_DEVICES=0,1,2,3 \
 | `HDLAB_MXFP8_SMALL_SM_M128` | `1` | Enable the `M=97..128` bucket and DSpark `5120×15360` schedule on 108/110-SM ranks |
 | `HDLAB_MXFP8_SMALL_SM_TUNE` | `1` | Six additional plans for 108/110 SMs at `M ≤ 16` and `M=145..192` (needs `HDLAB_MXFP8_SMALL_SM_M128=1`) |
 | `HDLAB_SM_EPLB` | `auto` | Apply SM weights without forcing EPLB on |
+| `HDLAB_EPLB_KEEP_FUSED_ROUTER` | `1` | Keep the fused router under bounded EPLB (placement folded into `expert_map`) |
 | `MAX_NUM_BATCHED_TOKENS` | `3072` | Batched token limit |
 | `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` | `128` | Sparse indexer logits cap |
 | `KV_CACHE_MEMORY` | `1200000000` | GPU KV cache bytes per device |
@@ -304,7 +305,7 @@ GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed
 | Mid-M `BM32` dense tile (`HDLAB_SM80_MID_M_BM32`) | Default `0` (pending live 4-GPU A/B) | Within each aligned 32-row window, two dense 16-row tiles of the same expert share their packed weights and dequantized fragments. Sparse tiles and unpaired dense tiles keep their original arithmetic. `126` gate / `128` down registers, 0 B spill on `sm_80`/`sm_86`/`sm_89`, 4 CTAs/SM on `sm_80`. Devices that cannot keep 4 CTAs/SM with `34,304 B` of shared memory per CTA (`sm_86`, `sm_89`) keep the 16-row kernels. With the switch at `0` every launch is unchanged. |
 | 2-Microbatch Decode TBO | Not adopted (cross-reviewed) | `+3.13 to +4.84 ms/step` at `M=192` and `+6.75 to +9.08 ms/step` at `M=96`. The weight-bandwidth penalty from splitting compute (`+11.8–14.2 ms`) exceeded the `9.36 ms` of hidden AR. |
 | DSpark `K=4` / fixed verification | Not adopted (`K=5` adaptive kept) | `K=4` reduced throughput by `10.4%` at `c=1` and `1.8%` at `c=32`. `adaptive=false` cost `95.9 tok/s` (`6.3%`) at `c=32`. The checkpoint's `dspark_block_size=5` rejects `K=6..8`. |
-| Bounded EPLB (`HDLAB_SM_EPLB=on`) | Default `auto` (bounded EPLB off). Deferred (On Hold, pending independent cross-review) | A 454-pair ceiling swap across 40 layers reduced `sm_peak` from `1.2049` to `1.0001` (GSM8K `12/12`, `Xid=0`). The corrected `c=32` delta was `+0.21 ms`, and bypassing the router guard cost `27.2 tok/s`. |
+| Bounded EPLB (`HDLAB_SM_EPLB=on`) | Default `auto` (bounded EPLB off). Deferred (On Hold, pending independent cross-review) | A 454-pair ceiling swap across 40 layers reduced `sm_peak` from `1.2049` to `1.0001` (GSM8K `12/12`, `Xid=0`). The corrected `c=32` delta was `+0.21 ms`, and bypassing the router guard cost `27.2 tok/s`. The bypass is now removed: bounded EPLB keeps the fused router and folds the placement into `expert_map` (CPU-verified; serving re-measurement pending). |
 | V2 adaptive offset / uniform indexer patch | Implemented, default on (`HDLAB_ADAPTIVE_FASTPATH=1`). GPU A/B pending | The `M=6` graph bucket recovered `1.71 ms` of the `1.91 ms` adaptive overhead at `c=1`. The remaining offset uploads, device offset arithmetic, ranker and lost uniform indexer preparation are removed only where the CPU knows every admitted draft count. CPU checks against the stock v8 sources found identical offsets and indexer metadata buffers in every tested configuration. Throughput has not been measured. |
 
 ### Known Limitations
