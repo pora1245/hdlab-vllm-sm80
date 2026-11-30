@@ -291,8 +291,7 @@ __device__ __forceinline__ void adaptive16_tile(
     int size_k,
     int top_k,
     int mul_topk_weights,
-    float swiglu_limit,
-    int live_rows = BM) {
+    float swiglu_limit) {
     constexpr int M_TILES = BM / 16;
     using Tile = AdaptiveTile<BM>;
     constexpr int STAGES = Tile::stages;
@@ -323,8 +322,7 @@ __device__ __forceinline__ void adaptive16_tile(
     const int num_valid_slots = size_m * top_k;
 
     if (tid < BM) {
-        // Slots at and beyond live_rows belong to another tile and are never read.
-        const int tok_slot = tid < live_rows ? sorted_token_ids[physical_m * BM + tid] : -1;
+        const int tok_slot = sorted_token_ids[physical_m * BM + tid];
         const bool ok = (tok_slot >= 0 && tok_slot < num_valid_slots);
         if (ok) {
             s_a_row[tid] = (top_k == 1) ? tok_slot : (tok_slot / top_k);
@@ -2465,36 +2463,20 @@ constexpr int narrow_smem = std::max(AdaptiveTile<bm>::shared_bytes, sparse_byte
 constexpr int wide_smem = std::max(WideTile::shared_bytes, narrow_smem);
 static_assert(WideTile::threads == AdaptiveTile<bm>::threads && WideTile::min_ctas == AdaptiveTile<bm>::min_ctas);
 
-// Blocks of one expert are adjacent. The number of earlier blocks in that run
-// places a block within a wide tile. Lane i inspects the block i + 1 places
-// back, so every warp of every CTA derives the same count without shared state.
-__device__ __forceinline__ int run_rank(const int* experts, int block, int expert) {
-    const int lane = threadIdx.x % 32;
-    int rank = 0;
-    for (int probe = block - 1 - lane;; probe -= 32) {
-        const bool same = probe >= 0 && experts[probe] == expert;
-        const unsigned differs = ~__ballot_sync(0xffffffffu, same);
-        if (differs) return rank + __ffs(differs) - 1;
-        rank += 32;
+// Reconstruct the shipped tile at this router block before looking for a peer.
+template <bool Prealigned>
+__device__ __forceinline__ int grouped_rows(const int* experts, const int* sorted,
+                                            int block, int stride, int live, int expert, int pairs) {
+    if (stride == 8) {
+        if (block & 1) return experts[block - 1] == expert ? 0 : 8;
+        return (block + 1) * 8 < live && experts[block + 1] == expert ? 16 : 8;
     }
+    const int ninth = sorted[block * 16 + 8];
+    return (Prealigned ? unsigned(ninth) < unsigned(pairs) : ninth >= 0) ? 16 : 8;
 }
 
-// The wide schedule cuts each run of same-expert blocks into consecutive tiles
-// of up to 32 rows, counted from the start of the run. Returns the rows of the
-// tile that `block` leads, or 0 when an earlier block of the run covers it. A
-// tile ends with its run or with the live prefix, so no later block is read.
-__device__ __forceinline__ int wide_rows(const int* experts, int block, int expert, int stride, int live) {
-    const int span = wide_bm / stride;
-    if (run_rank(experts, block, expert) % span) return 0;
-    int blocks = 1;
-    while (blocks < span && (block + blocks) * stride < live && experts[block + blocks] == expert)
-        ++blocks;
-    return blocks * stride;
-}
-
-// The first block of a wide tile computes all of its rows and the blocks it
-// absorbs exit at once. Tiles of at most 16 rows keep the sparse and 16-row
-// paths of grouped().
+// In each aligned 32-row window the first dense16 leader may absorb the
+// second. Both leaders read the same routing data on every graph replay.
 template <bool Gate, bool Prealigned>
 __global__ __launch_bounds__(WideTile::threads, WideTile::min_ctas) void grouped_wide(
     const __nv_bfloat16* x, const uint4* w, const uint8_t* scales, __nv_bfloat16* out,
@@ -2507,20 +2489,21 @@ __global__ __launch_bounds__(WideTile::threads, WideTile::min_ctas) void grouped
     if constexpr (Prealigned) {
         if (unsigned(expert) >= unsigned(local_experts)) return;
     }
-    const int tile_rows = wide_rows(experts, block, expert, stride, live);
+    const int tile_rows = grouped_rows<Prealigned>(experts, sorted, block, stride, live, expert, pairs);
     if (!tile_rows) return;
-    const int* rows = sorted + block * stride;
-    if (tile_rows > bm) {
-        adaptive16_tile<wide_bm, Gate>(x, w, scales, out, rows, 0, col, expert,
-                                       weights, m, n, k, topk, !Gate, limit, tile_rows);
-        return;
+    const int offset = block * stride;
+    const int* rows = sorted + offset;
+    if (tile_rows == bm) {
+        const int peer = block ^ (stride == 8 ? 2 : 1);
+        if (peer * stride + bm <= live && experts[peer] == expert &&
+            grouped_rows<Prealigned>(experts, sorted, peer, stride, live, expert, pairs) == bm) {
+            if (peer < block) return;
+            adaptive16_tile<wide_bm, Gate>(x, w, scales, out, rows, 0, col, expert,
+                                           weights, m, n, k, topk, !Gate, limit);
+            return;
+        }
     }
-    bool sparse = tile_rows < bm;
-    if (stride == bm) {
-        if constexpr (Prealigned) sparse = unsigned(rows[8]) >= unsigned(pairs);
-        else sparse = rows[8] < 0;
-    }
-    if (sparse) {
+    if (tile_rows < bm) {
         sparse_tile<Gate, Prealigned>(x, w, scales, out, rows, expert, col, n, k,
                                       topk, weights, limit, pairs);
     } else {
@@ -2541,40 +2524,31 @@ bool wide_requested() {
     return forced < 0 ? enabled : forced != 0;
 }
 
-template <typename Kernel>
-int resident_ctas(Kernel kernel, int smem) {
-    int ctas = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kernel, WideTile::threads, smem) != cudaSuccess) {
-        cudaGetLastError();
-        return 0;
-    }
-    return ctas;
-}
-
-// Registers limit grouped() to four CTAs per SM. Four wide CTAs fit the
-// 164 KiB of shared memory of an SM80 SM but not the 100 KiB of SM86 or SM89.
-// A device that would lose occupancy keeps grouped().
+// The shipped kernels sustain four resident CTAs on the supported devices.
+// Propagate CUDA query errors to the caller before submitting either projection.
 template <bool Prealigned>
-bool wide_tiles() {
-    if (!wide_requested()) return false;
+cudaError_t wide_tiles(bool& wide) {
+    wide = false;
+    if (!wide_requested()) return cudaSuccess;
     static std::atomic<int> verdict[16]{};  // 0 unknown, 1 wide, 2 narrow
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        cudaGetLastError();  // grouped() needs no device query.
-        return false;
-    }
+    int dev;
+    cudaError_t rc = cudaGetDevice(&dev);
+    if (rc != cudaSuccess) return rc;
     const bool cached = unsigned(dev) < 16;
     int state = cached ? verdict[dev].load(std::memory_order_relaxed) : 0;
     if (!state) {
-        const int narrow = std::min(resident_ctas(grouped<true, Prealigned>, narrow_smem),
-                                    resident_ctas(grouped<false, Prealigned>, narrow_smem));
-        const int wide = std::min(resident_ctas(grouped_wide<true, Prealigned>, wide_smem),
-                                  resident_ctas(grouped_wide<false, Prealigned>, wide_smem));
-        if (!narrow || !wide) return false;  // A failed query is retried next time.
-        state = wide >= narrow ? 1 : 2;
+        int gate, down;
+        rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &gate, grouped_wide<true, Prealigned>, WideTile::threads, wide_smem);
+        if (rc != cudaSuccess) return rc;
+        rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &down, grouped_wide<false, Prealigned>, WideTile::threads, wide_smem);
+        if (rc != cudaSuccess) return rc;
+        state = std::min(gate, down) >= WideTile::min_ctas ? 1 : 2;
         if (cached) verdict[dev].store(state, std::memory_order_relaxed);
     }
-    return state == 1;
+    wide = state == 1;
+    return cudaSuccess;
 }
 
 template <bool Prealigned>
@@ -2583,7 +2557,9 @@ int project(const void* x, const void* w13, const void* s13, const void* w2, con
             const int* tile_experts, const int* sorted, int tiles, int alignment, int experts,
             int m, int topk, int hidden, int inter, float limit, int clear_nonlocal, cudaStream_t stream) {
     const int pairs = m * topk;
-    const bool wide = wide_tiles<Prealigned>();
+    bool wide;
+    cudaError_t rc = wide_tiles<Prealigned>(wide);
+    if (rc != cudaSuccess) return int(rc);
     const int smem = wide ? wide_smem : narrow_smem;
     const auto gate = wide ? grouped_wide<true, Prealigned> : grouped<true, Prealigned>;
     const auto down = wide ? grouped_wide<false, Prealigned> : grouped<false, Prealigned>;
@@ -2591,7 +2567,7 @@ int project(const void* x, const void* w13, const void* s13, const void* w2, con
         static_cast<const __nv_bfloat16*>(x), static_cast<const uint4*>(w13),
         static_cast<const uint8_t*>(s13), mid, padded, tile_experts, sorted, nullptr,
         m, 2 * inter, hidden, topk, limit, alignment, experts);
-    cudaError_t rc = cudaGetLastError();
+    rc = cudaGetLastError();
     if (rc != cudaSuccess) return int(rc);
     if (clear_nonlocal) {
         rc = cudaMemsetAsync(out, 0, size_t(pairs) * hidden * sizeof(__nv_bfloat16), stream);
@@ -2691,10 +2667,16 @@ int sm80_mxfp4_moe_mid_m(
 // environment setting and any other value only queries. Captured graphs keep
 // the kernels they captured. Returns a mask of the entry points whose launches
 // on the current device now use 32-row tiles: 1 for the aligned entry point,
-// 2 for sm80_mxfp4_moe_mid_m_v2 and sm80_mxfp4_moe_mid_m.
+// 2 for sm80_mxfp4_moe_mid_m_v2 and sm80_mxfp4_moe_mid_m. A failed query
+// returns the negated CUDA status.
 int sm80_mxfp4_moe_mid_m_bm32(int mode) {
     if (mode <= 1) mid_m::wide_override.store(mode < 0 ? -1 : mode, std::memory_order_relaxed);
-    return int(mid_m::wide_tiles<true>()) | int(mid_m::wide_tiles<false>()) << 1;
+    bool aligned, v2;
+    cudaError_t rc = mid_m::wide_tiles<true>(aligned);
+    if (rc != cudaSuccess) return -int(rc);
+    rc = mid_m::wide_tiles<false>(v2);
+    if (rc != cudaSuccess) return -int(rc);
+    return int(aligned) | (int(v2) << 1);
 }
 
 }  // extern "C"
