@@ -1,9 +1,12 @@
 """Single-node TP4 CUDA IPC collectives. A workspace has one collective order."""
 import ctypes as C
 from functools import lru_cache
+import logging
+import mmap
 import os
 from pathlib import Path
 import socket
+import tempfile
 
 import torch
 import torch.distributed as dist
@@ -22,6 +25,12 @@ MOE_IDS_I64 = 1
 MOE_MAP_I64 = 2
 MOE_ACC_BF16 = 4
 MOE_MAX_TOPK = 32
+# 2-hop sentinel butterfly (butterfly.cuh): rows compiled into libpcie_ar.so (bfly::max_rows)
+# and HDLAB_PCIE_AR_BUTTERFLY_GRID -> threads per CTA. Every geometry launches 1024 threads.
+BUTTERFLY_MAX_ROWS = 8
+BUTTERFLY_GRIDS = {"16x64": 64, "8x128": 128, "4x256": 256}
+BUTTERFLY_SYMBOLS = ("pcie_ar_butterfly", "pcie_ar_butterfly_prepare", "pcie_ar_butterfly_bind")
+logger = logging.getLogger("vllm.hdlab.pcie_ar")
 # Symbols added after the first libpcie_ar.so ABI. A library built before them still loads;
 # the features that need them simply report themselves as unavailable.
 OPTIONAL_SYMBOLS = frozenset({
@@ -30,6 +39,11 @@ OPTIONAL_SYMBOLS = frozenset({
     "pcie_ar_q8_from_moe_start",
     "pcie_ar_q8_from_moe",
     "pcie_ar_q8_from_moe_split",
+    "pcie_ar_butterfly",
+    "pcie_ar_butterfly_prepare",
+    "pcie_ar_butterfly_bind",
+    "pcie_ar_butterfly_layout",
+    "pcie_stream_capture_id",
 })
 
 
@@ -102,6 +116,11 @@ def library():
         "pcie_gap": (Int, Pointer, Int, Pointer),
         "pcie_small_f32_ar": (Int, C.POINTER(Pointer), Int, Int, Pointer, Pointer, Pointer),
         "pcie_small_ag_lastdim": (Int, C.POINTER(Pointer), Int, Int, Int, Pointer, Pointer, Pointer),
+        "pcie_ar_butterfly": (Int, C.POINTER(Pointer), Int, Int, Pointer, Pointer, Int, Pointer),
+        "pcie_ar_butterfly_prepare": (Int, Int, C.POINTER(Int), Int),
+        "pcie_ar_butterfly_bind": (Int, Pointer, Int, Pointer, C.c_size_t),
+        "pcie_ar_butterfly_layout": (Int, C.POINTER(C.c_longlong), Int),
+        "pcie_stream_capture_id": (Int, Pointer, C.POINTER(Int), C.POINTER(C.c_ulonglong)),
     }
     for name, (result, *arguments) in signatures.items():
         function = getattr(lib, name, None)
@@ -129,6 +148,30 @@ def call(name, *args):
 def ce_fanout_enabled():
     """HDLAB_PCIE_CE_FANOUT=1: run the 3 CE copies of each q8 phase on 3 parallel streams."""
     return os.environ.get("HDLAB_PCIE_CE_FANOUT", "0").strip() == "1"
+
+
+def butterfly_settings():
+    """Parse the opt-in 2-hop butterfly AllReduce settings.
+
+    HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS: largest M sent through the butterfly (0 = off, default;
+    at most BUTTERFLY_MAX_ROWS). HDLAB_PCIE_AR_BUTTERFLY_GRID: 16x64 (default), 8x128 or 4x256.
+    Returns (max_rows, threads_per_cta, problem). Never raises: a bad value only turns the
+    butterfly off and is reported, so it cannot disable the CE AllReduce with it.
+    """
+    raw_rows = os.environ.get("HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS", "0").strip()
+    raw_grid = os.environ.get("HDLAB_PCIE_AR_BUTTERFLY_GRID", "").strip().lower() or "16x64"
+    try:
+        rows = int(raw_rows) if raw_rows else 0
+    except ValueError:
+        rows = -1
+    if not 0 <= rows <= BUTTERFLY_MAX_ROWS:
+        return 0, 64, (f"HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS={raw_rows!r} must be an integer "
+                       f"in 0..{BUTTERFLY_MAX_ROWS}")
+    threads = BUTTERFLY_GRIDS.get(raw_grid)
+    if threads is None:
+        return 0, 64, (f"HDLAB_PCIE_AR_BUTTERFLY_GRID={raw_grid!r} must be one of "
+                       f"{', '.join(BUTTERFLY_GRIDS)}")
+    return rows, threads, None
 
 
 def moe_epilogue_enabled():
@@ -311,6 +354,108 @@ class Collective:
         if failures:
             raise RuntimeError(f"PCIe extension initialization failed: {failures}")
         self.arena = IpcArena(group, device, size)
+
+        # Opt-in 2-hop sentinel butterfly for tiny BF16 AllReduces (all_reduce_butterfly).
+        self._bfly_rows = 0
+        self._bfly_threads = 64
+        self._bfly_page = None
+        self.butterfly_status = self._init_butterfly(group)
+
+    def _init_butterfly(self, group):
+        """Agree on the butterfly configuration on all ranks. Disables it instead of raising."""
+        rows, threads, problem = butterfly_settings()
+        if rows and not has(*BUTTERFLY_SYMBOLS):
+            problem = "libpcie_ar.so lacks the guarded butterfly protocol"
+        votes = gather(group, (rows, threads, problem))
+        problems = list(dict.fromkeys(message for _, _, message in votes if message))
+        if not problems and len({vote[:2] for vote in votes}) != 1:
+            problems = ["ranks disagree on HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS/_GRID"]
+        if problems:
+            status = "off (" + "; ".join(problems) + ")"
+            logger.warning("PCIe butterfly AllReduce disabled: %s", status)
+            return status
+        if not rows:
+            return "off"
+        problem = self._bind_butterfly_page(group, threads)
+        if problem:
+            logger.warning("PCIe butterfly AllReduce disabled: %s", problem)
+            return f"off ({problem})"
+        self._bfly_rows, self._bfly_threads = rows, threads
+        status = f"on: 1 <= M <= {rows}, grid {1024 // threads}x{threads}"
+        logger.info("PCIe butterfly AllReduce %s", status)
+        return status
+
+    def _bind_butterfly_page(self, group, threads):
+        """Register the same tmpfs page on all four GPUs before any capture."""
+        owner = None
+        descriptor = problem = None
+        try:
+            if self.arena.rank == 0:
+                try:
+                    owner = tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="pcie-bfly-")
+                    owner.truncate(mmap.PAGESIZE)
+                    stat = os.fstat(owner.fileno())
+                    descriptor = (owner.name, stat.st_dev, stat.st_ino)
+                except OSError as error:
+                    problem = str(error)
+            descriptor, problem = gather(group, (descriptor, problem))[0]
+            if problem:
+                return problem
+            try:
+                path, device, inode = descriptor
+                with open(path, "r+b") as file:
+                    stat = os.fstat(file.fileno())
+                    if (stat.st_dev, stat.st_ino) != (device, inode):
+                        raise RuntimeError("ranks do not share the same tmpfs page")
+                    self._bfly_page = mmap.mmap(file.fileno(), mmap.PAGESIZE, access=mmap.ACCESS_WRITE)
+                address = C.addressof(C.c_char.from_buffer(self._bfly_page))
+                with torch.cuda.device(self.device):
+                    call("pcie_ar_butterfly_bind", self.arena.local, threads, address, mmap.PAGESIZE)
+            except Exception as error:
+                problem = f"rank {self.arena.rank}: {error}"
+            # A successful partial binding stays alive until arena.close unregisters it.
+            return "; ".join(message for message in gather(group, problem) if message)
+        finally:
+            if owner is not None:
+                owner.close()
+
+    def supports_butterfly(self, value):
+        """Whether `all_reduce_butterfly` takes `value`: [M, 5120] BF16, 1 <= M <= the gate.
+
+        Depends only on shape and dtype, so every rank makes the same choice. Alignment and
+        contiguity are fixed up locally by the call and never change the answer.
+        """
+        rows = self._bfly_rows
+        return (rows > 0 and not self.arena.closed and isinstance(value, torch.Tensor)
+                and value.dtype == torch.bfloat16 and value.ndim == 2
+                and value.shape[1] == HIDDEN and 1 <= value.shape[0] <= rows)
+
+    def all_reduce_butterfly(self, value, out=None):
+        """2-hop sentinel butterfly AllReduce of a small [M, 5120] BF16 tensor (opt-in).
+
+        Every rank must issue matching collectives and replay graphs in matching order.
+        Native submissions chain eager streams and bind one stream per capture. Overlapping
+        graph executions on the workspace and mismatched call tickets fail on the device.
+        The two BF16 pair sums are rounded separately before the final BF16 sum.
+        """
+        if not self.supports_butterfly(value):
+            raise ValueError("unsupported tensor for the butterfly AllReduce")
+        if value.device != self.device:
+            raise ValueError(f"input is on {value.device} but the workspace on {self.device}")
+        source = value.contiguous()
+        if source.data_ptr() % 16:
+            source = source.clone()
+        if out is None:
+            out = torch.empty(source.shape, device=self.device, dtype=source.dtype)
+        elif (out.device != self.device or out.shape != source.shape or out.dtype != source.dtype
+              or not out.is_contiguous() or out.data_ptr() % 16
+              or out.untyped_storage().data_ptr() == value.untyped_storage().data_ptr()):
+            raise ValueError("output must be contiguous, aligned and independent of the input")
+        with torch.cuda.device(self.device):
+            stream = torch.cuda.current_stream(self.device)
+            call("pcie_ar_butterfly", self.arena.pointers, self.arena.rank, source.shape[0],
+                 source.data_ptr(), out.data_ptr(), self._bfly_threads, stream.cuda_stream)
+        return out
 
     def supports(self, value):
         max_rows = 4096 if self.impl in ("ce-int8", "ce-fp8") else MAX_ROWS
@@ -883,6 +1028,9 @@ class Collective:
 
     def close(self):
         self.arena.close()
+        if self._bfly_page is not None:
+            self._bfly_page.close()
+            self._bfly_page = None
 
 
 def ce_row_bounds():

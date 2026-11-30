@@ -8,7 +8,7 @@ TARGET ?= libpcie_ar.so
 
 all: $(TARGET)
 
-$(TARGET): pcie.cu layout.h ce_gap.cuh
+$(TARGET): pcie.cu layout.h ce_gap.cuh bfly_codec.h butterfly.cuh
 	$(NVCC) $(NVCCFLAGS) pcie.cu -o $@
 
 clean:

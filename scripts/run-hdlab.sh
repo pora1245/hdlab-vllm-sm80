@@ -5,6 +5,7 @@
 # Pick only the modules matching your hardware:
 #   Module 1 (Engram):    HDLAB_ENGRAM_MODE=ram|hybrid|balanced|nvme-cache|nvme
 #   Module 2 (PCIe AR):   HDLAB_PCIE_AR_IMPL=auto|off|ce-int8|ce-int8-hier
+#                         HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS=0..8 (opt-in 2-hop butterfly for M <= N; 0 = off)
 #   Module 3 (CPU KV):    HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>
 #   Module 4 (Adaptive):  HDLAB_ADAPTIVE_VERIFICATION=true|false, HDLAB_ADAPTIVE_FASTPATH=1|0
 #   Module 5 (Prefill):   HDLAB_PREFILL_CED_MODE=exact|fast|off (default: exact)
@@ -303,6 +304,8 @@ if [[ $PCIE_AR_IMPL != off && $PCIE_AR_IMPL != none && -n $PCIE_AR_IMPL ]]; then
     -e VLLM_PCIE_AR_CE="$PCIE_AR_IMPL"
     -e VLLM_PCIE_AR_CE_MIN_ROWS="$PCIE_AR_MIN_ROWS"
     -e VLLM_PCIE_AR_CE_MAX_ROWS="$PCIE_AR_MAX_ROWS"
+    -e HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS="${HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS:-0}"
+    -e HDLAB_PCIE_AR_BUTTERFLY_GRID="${HDLAB_PCIE_AR_BUTTERFLY_GRID:-16x64}"
   )
 fi
 

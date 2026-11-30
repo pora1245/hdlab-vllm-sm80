@@ -14,6 +14,18 @@ Skip or disable this module (`HDLAB_PCIE_AR_IMPL=off`) on NVLink SXM nodes.
 
 Small FP32 AllReduce (`<= 512` elements) and small dim-1 AllGather (`<= 16 KiB`) are dispatched through dedicated low-latency IPC paths.
 
+## Opt-in 2-hop butterfly for tiny BF16 AllReduces
+
+`HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS=N` defaults to `0` (off) and accepts values through `8`. For BF16 `[M, 5120]` inside this cap, the communicator can substitute the butterfly when FlashInfer has already selected `TRUE_RING`. A configuration disagreement, old library, failed shared-page registration or failed residency check disables the substitution on all ranks. The earlier CE and fused hooks retain precedence.
+
+- Hop 1 writes to `rank ^ 1` and hop 2 writes the rounded pair sum to `rank ^ 2`. A system fence and a four-rank rendezvous finish each set of writes. All receivers read stable packets. The dedicated 320 KiB IPC payload banks carry eight encoded BF16 lanes per packet. Only the NaN bit pattern `0xFFFF` is remapped to `0x7FFF`.
+- One shared tmpfs page in `/dev/shm` carries aligned 64-bit phase and call tickets. Initialization maps and registers the page in every process, then unlinks it. The wait kernel uses one CTA per GPU with a five-second watchdog. The packet kernels launch `16x64`, `8x128` or `4x256` via `HDLAB_PCIE_AR_BUTTERFLY_GRID`. Kernel boundaries join the CTAs.
+- The result on all four ranks is `RN(RN(x0 + x1) + RN(x2 + x3))`. Each addition uses FP32 followed by BF16 round-to-nearest-even. NaN sums yield `0x7FFF`. A different reduction order can give a different BF16 result.
+- All ranks must submit the same logical calls and replay order. Eager submissions are event-ordered, and a capture uses one collective stream. The native entry point rejects a second capture stream before launch. At replay, a device guard traps on overlapping use and the ranks check the captured call and row count. An in-flight protocol failure is terminal for the workspace.
+- The revised protocol needs four-GPU accuracy, capture and latency measurements. The earlier single-kernel prototype timings do not measure this implementation.
+
+`tests/pcie_butterfly_codec_test.cpp` checks the encoding, arithmetic and four-rank phase interleavings on CPU. `tests/bench_t3_butterfly.py` provides the four-rank harness and a CPU-only `--selfcheck`.
+
 ## Build & test
 
 ```bash
