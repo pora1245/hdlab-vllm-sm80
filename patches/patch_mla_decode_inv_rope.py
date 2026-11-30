@@ -225,6 +225,33 @@ def patch_attention(s):
     return s
 
 
+_GATE_HEAD = "self._hdlab_decode_inv_rope = ("
+_GATE_REQUIRED = (
+    'os.environ.get("HDLAB_MLA_DECODE_FUSE_INV_ROPE", "0") == "1"',
+    'getattr(self, "_hdlab_uncompiled", False)',
+    'getattr(forward_context, "cudagraph_runtime_mode", None) in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)',
+)
+# Direct reads raise AttributeError mid-decode on a subclass or forward context
+# that lacks the attribute; the gate must fail closed (no fusion) instead.
+_GATE_FORBIDDEN = ("self._hdlab_uncompiled", "forward_context.cudagraph_runtime_mode")
+
+
+def _check_gate(source):
+    if source.count(_GATE_HEAD) != 1:
+        raise RuntimeError("Decode inverse RoPE: expected one decode fusion gate")
+    start = source.index(_GATE_HEAD)
+    end = source.find("else None", start)
+    if end < 0:
+        raise RuntimeError("Decode inverse RoPE: unterminated decode fusion gate")
+    gate = source[start:end]
+    missing = [term for term in _GATE_REQUIRED if term not in gate]
+    unsafe = [term for term in _GATE_FORBIDDEN if term in gate]
+    if missing or unsafe:
+        raise RuntimeError(
+            f"Decode inverse RoPE: unsafe decode fusion gate (missing={missing}, direct={unsafe})"
+        )
+
+
 def _check_signatures(source):
     tree = ast.parse(source)
     for name in ("rocm_sparse_attn_decode", "_rocm_sparse_attn_decode_triton",
@@ -240,15 +267,20 @@ def _check_signatures(source):
                 raise RuntimeError(f"{name} requires optional keyword {kw}")
 
 
+def _read(path):
+    return path.read_text(encoding="utf-8")
+
+
 def install(root):
     ops = root / "v1/attention/ops/rocm_aiter_mla_sparse.py"
     model = root / "models/deepseek_v4_1"
     attention = model / "attention.py"
     rocm = model / "amd/rocm.py"
-    source = ops.read_text() if ops.exists() else ""
+    source = _read(ops) if ops.exists() else ""
     if "HDLAB_MLA_DECODE_CUDA" not in source:
-        if any(p.exists() and "HDLAB_MLA_DECODE_INV_ROPE" in p.read_text() for p in (ops, attention, rocm)):
+        if any(p.exists() and "HDLAB_MLA_DECODE_INV_ROPE" in _read(p) for p in (ops, attention, rocm)):
             raise RuntimeError("Installed decode inverse RoPE wiring is missing its CUDA ops prerequisite")
+        print("Decode inverse RoPE: HDLAB_MLA_DECODE_CUDA is not installed; nothing to do")
         return
 
     patched_ops = patch_ops(source)
@@ -258,20 +290,24 @@ def install(root):
         (rocm, 'skip_inv_rope=bool(getattr(self, "_hdlab_skip_inv_rope", False))'),
         (model / "ampere/ampere_sparse.py", 'o_ref = o if getattr(self, "_hdlab_skip_inv_rope", False) else'),
     ):
-        if not path.is_file() or path.read_text().count(anchor) != 1:
+        if not path.is_file() or _read(path).count(anchor) != 1:
             raise RuntimeError(f"Missing projection skip hook in {path.name}")
     if not attention.is_file():
         raise RuntimeError("Missing attention.py")
 
     # Preflight all three files before the first write. Publish complete files,
     # callee and projection cleanup first, caller last (safe across interruption).
-    edits = {ops: patched_ops, attention: patch_attention(attention.read_text()), rocm: patch_rocm(rocm.read_text())}
+    patched_rocm = patch_rocm(_read(rocm))
+    _check_gate(patched_rocm)
+    edits = {ops: patched_ops, attention: patch_attention(_read(attention)), rocm: patched_rocm}
     for path, updated in edits.items():
         compile(updated, str(path), "exec")
+    changed = []
     for path, updated in edits.items():
-        if updated == path.read_text():
+        if updated == _read(path):
             continue
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        changed.append(path.name)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
             staged = Path(tmp.name)
             try:
                 tmp.write(updated)
@@ -280,6 +316,7 @@ def install(root):
                 staged.replace(path)
             finally:
                 staged.unlink(missing_ok=True)
+    print(f"Decode inverse RoPE: {'updated ' + ', '.join(changed) if changed else 'already installed'}")
 
 
 if __name__ == "__main__":

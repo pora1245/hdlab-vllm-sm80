@@ -34,6 +34,7 @@ kernels have 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 | `patches/patch_clean_base.py` | Original HDLAB | **Apache-2.0** | Strips unused third-party hooks & AGPL artifacts from base images |
 | `patches/sm80/*` (`ampere_sparse.py`, `dsv41_mhc_fused.py`, `dsv41_router_mm.py`, `dsv41_wo_a.py`, `deepinfer_sm80_*.patch`, etc.) | Upstream vLLM + `HalfVulpes/Deepinfer-SM80` + `haosdent/vllm` + HDLAB | **Apache-2.0** | Plain-text SM80 Sparse MLA Split-K, fused mHC, router/WoA, and long-context memory patches |
 | `tools/drop-model-pagecache.c` | Original HDLAB C | **Apache-2.0** | `posix_fadvise(POSIX_FADV_DONTNEED)` page-cache evictor |
+| `tools/import_smoke.py` | Original HDLAB Python | **Apache-2.0** | Build-time CPU-only import check of the patched vLLM modules (per `/opt/hdlab-capabilities.env`); catches names a patch relies on that the base image lacks |
 | MXFP8 Linear (`MarlinMxfp8LinearKernel`) | Upstream vLLM | **Apache-2.0** | Native SM80+ W8A16 Marlin GEMM fallback |
 | MXFP4 MoE (`MarlinExperts`) | Upstream vLLM | **Apache-2.0** | Native SM80+ W4A16 Marlin MoE (fallback for decode shapes outside the enabled HDLAB paths) |
 | PCIe IPC Small AllReduce | FlashInfer | **Apache-2.0** | Handles 1..23 rows below `ce-int8` crossover |

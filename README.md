@@ -106,6 +106,8 @@ docker build \
 
 Each extension under `extensions/` also provides a standalone `Makefile` and patch script for integrating into an existing vLLM environment without rebuilding the full image.
 
+The build ends with `tools/import_smoke.py`, which imports every vLLM module that the enabled build options patch. It needs no GPU. A base image that lacks a name a patch relies on fails the build instead of the first request.
+
 ## Usage
 
 Set and export `MODEL_DIR` to the checkpoint directory before running the launcher.
@@ -189,7 +191,7 @@ MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 GPU_DEVICES=0,1,2,3 \
 | `HDLAB_SM80_MID_M_MIN` / `HDLAB_SM80_MID_M_MAX` | `48` / `192` | Mid-M MoE row bounds |
 | `HDLAB_SM80_MID_M_BM32` | `0` | 32-row dense tiles for hot experts in mid-M MoE |
 | `HDLAB_PAGED_MQA_CUDA` | `1` | Native paged MQA logits |
-| `HDLAB_MLA_DECODE_FUSE_INV_ROPE` | `1` | Fused decode inverse RoPE |
+| `HDLAB_MLA_DECODE_FUSE_INV_ROPE` | `1` | Fused decode inverse RoPE. Takes effect only on decode-only steps run eagerly or in FULL CUDA graphs under `CompilationMode.NONE`; PIECEWISE graphs keep the separate rotation, so the flag gives no speedup there |
 | `HDLAB_MHC_MIX_SK_FUSED` | `1` | Fused split-K mHC mix and Sinkhorn |
 | `HDLAB_MHC_SMALL_M` | `1` | Small-M mHC kernels |
 | `HDLAB_ROUTER_TOPK_ONLY` | `1` | Top-K-only small-M router |

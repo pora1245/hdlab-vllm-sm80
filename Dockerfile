@@ -146,4 +146,10 @@ COPY tools/drop-model-pagecache.c /tmp/drop-model-pagecache.c
 RUN gcc -O2 /tmp/drop-model-pagecache.c -o /usr/local/bin/drop-model-pagecache && \
     rm -f /tmp/drop-model-pagecache.c
 
+# Post-patch import smoke check. py_compile only proves the patched files parse;
+# this imports them (per /opt/hdlab-capabilities.env), so a base image missing a
+# name a patch relies on fails here. docker build has no GPU: imports only.
+COPY tools/import_smoke.py /tmp/import_smoke.py
+RUN python3 /tmp/import_smoke.py && rm -f /tmp/import_smoke.py
+
 WORKDIR /workspace
