@@ -1,0 +1,32 @@
+--- a/vllm/entrypoints/anthropic/protocol.py	2026-11-30 13:01:25.000000000 +0000
++++ b/vllm/entrypoints/anthropic/protocol.py	2026-11-30 13:01:26.000000000 +0000
+@@ -161,6 +161,14 @@
+             "ECTransfer parameters used for encoder-cache disaggregated serving."
+         ),
+     )
++    priority: int = Field(
++        default=0,
++        description=(
++            "vLLM extension: scheduling priority of the request (lower means "
++            "earlier handling; default: 0). Forwarded to the chat request only "
++            "when non-zero; used by the HDLAB priority-exclusive lane."
++        ),
++    )
+     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
+         default=None,
+         description=(
+--- a/vllm/entrypoints/anthropic/serving.py	2026-11-30 13:01:25.000000000 +0000
++++ b/vllm/entrypoints/anthropic/serving.py	2026-11-30 13:01:26.000000000 +0000
+@@ -490,6 +490,12 @@
+             ec_transfer_params=anthropic_request.ec_transfer_params,
+             vllm_xargs=anthropic_request.vllm_xargs,
+             chat_template_kwargs=anthropic_request.chat_template_kwargs,
++            # HDLAB: priority lane for the Anthropic route (unset => unchanged).
++            **(
++                {"priority": anthropic_request.priority}
++                if anthropic_request.priority
++                else {}
++            ),
+         )
+ 
+     @classmethod

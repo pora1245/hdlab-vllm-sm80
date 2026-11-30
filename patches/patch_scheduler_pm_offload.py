@@ -1,6 +1,10 @@
 p = "/usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py"
 txt = open(p).read()
 
+if 'non_local_kv = kv_tc is not None and kv_tc.kv_connector != "OffloadingConnector"' in txt:
+    print("scheduler.py already allows local OffloadingConnector with PM_EXCLUSIVE!")
+    raise SystemExit(0)
+
 old = """        if (
             self.parallel_config.pipeline_parallel_size != 1
             or self.parallel_config.data_parallel_size != 1

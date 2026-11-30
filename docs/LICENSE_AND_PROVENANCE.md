@@ -32,6 +32,10 @@ kernels have 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 | `patches/patch_v2_greedy_argmax.py` | Original HDLAB | **Apache-2.0** | TP-local greedy argmax for V2 `GPUModelRunner` + DSpark speculator (16B/row `small_ag_lastdim` + TP-sliced `markov_w2`, eliminating full-vocab AllGather) |
 | `patches/patch_moe_epilogue.py` | Original HDLAB | **Apache-2.0** | Fused MoE weighted sum + shared expert add + INT8 block-64 pack (`q8_moe_sum_pack`, `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`) |
 | `patches/patch_clean_base.py` | Original HDLAB | **Apache-2.0** | Strips unused third-party hooks & AGPL artifacts from base images |
+| `patches/pm-exclusive.patch` | Original HDLAB | **Apache-2.0** | Interactive priority-exclusive preemption scheduler lane for `--scheduling-policy priority` (`VLLM_PM_EXCLUSIVE=1`) |
+| `patches/anthropic-priority.patch` | Original HDLAB | **Apache-2.0** | Propagates request `priority` through vLLM's Anthropic `/v1/messages` entrypoint (`feat/priority-exclusive`) |
+| `patches/patch_scheduler_pm_offload.py` | Original HDLAB | **Apache-2.0** | Legacy idempotent helper permitting `OffloadingConnector` under `VLLM_PM_EXCLUSIVE=1` |
+| `tools/pm_proxy.py` | Original HDLAB Python | **Apache-2.0** | Single-endpoint OpenAI/Anthropic priority-injecting HTTP proxy (`model` / `port` modes, fresh-connection retry) |
 | `patches/sm80/*` (`ampere_sparse.py`, `dsv41_mhc_fused.py`, `dsv41_router_mm.py`, `dsv41_wo_a.py`, `deepinfer_sm80_*.patch`, etc.) | Upstream vLLM + `HalfVulpes/Deepinfer-SM80` + `haosdent/vllm` + HDLAB | **Apache-2.0** | Plain-text SM80 Sparse MLA Split-K, fused mHC, router/WoA, and long-context memory patches |
 | `tools/drop-model-pagecache.c` | Original HDLAB C | **Apache-2.0** | `posix_fadvise(POSIX_FADV_DONTNEED)` page-cache evictor |
 | MXFP8 Linear (`MarlinMxfp8LinearKernel`) | Upstream vLLM | **Apache-2.0** | Native SM80+ W8A16 Marlin GEMM fallback |

@@ -201,7 +201,15 @@ class Handler(BaseHTTPRequestHandler):
         conn = None
         resp = None
         for attempt in range(2):
-            conn = srv.acquire_conn()
+            # A pooled keep-alive connection can have been closed by the upstream while
+            # idle (uvicorn keep-alive timeout). Retrying on a second pooled connection
+            # can hit another stale one and surface as a spurious 502, so the retry
+            # always uses a brand-new connection.
+            conn = (
+                srv.acquire_conn()
+                if attempt == 0
+                else http.client.HTTPConnection(*srv.upstream, timeout=srv.timeout)
+            )
             try:
                 conn.request(
                     self.command,

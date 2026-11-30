@@ -140,18 +140,23 @@ RUN printf 'HDLAB_CAP_SM80_PATCHES=%s\nHDLAB_CAP_ENGRAM=%s\nHDLAB_CAP_PCIE_AR=%s
 
 # Priority-Exclusive scheduler lane & dual-model proxy (feat/priority-exclusive branch)
 COPY patches/pm-exclusive.patch /tmp/pm-exclusive.patch
+COPY patches/anthropic-priority.patch /tmp/anthropic-priority.patch
 COPY patches/patch_scheduler_pm_offload.py /tmp/patch_scheduler_pm_offload.py
 COPY tools/pm_proxy.py /opt/hdlab/tools/pm_proxy.py
 RUN if [ "$ENABLE_PM_EXCLUSIVE" = "1" ]; then \
       command -v patch >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends patch && rm -rf /var/lib/apt/lists/*) && \
-      (cd /usr/local/lib/python3.12/dist-packages && patch -p1 -N < /tmp/pm-exclusive.patch) && \
+      (cd /usr/local/lib/python3.12/dist-packages && patch -p1 -N --fuzz=0 < /tmp/pm-exclusive.patch) && \
+      (cd /usr/local/lib/python3.12/dist-packages && patch -p1 -N --fuzz=0 < /tmp/anthropic-priority.patch) && \
       python3 /tmp/patch_scheduler_pm_offload.py && \
       python3 -m py_compile \
         /usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py \
-        /opt/hdlab/tools/pm_proxy.py; \
+        /usr/local/lib/python3.12/dist-packages/vllm/entrypoints/anthropic/protocol.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/entrypoints/anthropic/serving.py \
+        /opt/hdlab/tools/pm_proxy.py && \
+      printf 'HDLAB_CAP_PM_EXCLUSIVE=1\n' >> /opt/hdlab-capabilities.env; \
     else \
       rm -f /opt/hdlab/tools/pm_proxy.py; \
-    fi && rm -f /tmp/pm-exclusive.patch /tmp/patch_scheduler_pm_offload.py
+    fi && rm -f /tmp/pm-exclusive.patch /tmp/anthropic-priority.patch /tmp/patch_scheduler_pm_offload.py
 
 # Page-cache eviction helper
 COPY tools/drop-model-pagecache.c /tmp/drop-model-pagecache.c
