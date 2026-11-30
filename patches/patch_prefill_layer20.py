@@ -8,11 +8,13 @@ Controlled via ``HDLAB_PREFILL_CED_MODE``:
       on prefix tokens ``[0 .. split_pos)`` and runs ALL 40 layers on the trailing
       exact SWA receptive-field tail ``[split_pos .. N)`` of length
       ``>= (num_layers - cut) * (sliding_window - 1) + 1`` block-aligned (2,560 tokens
-      for DeepSeek-V4.1-Flash). Mathematically 0% difference vs full 40-layer prefill
-      on final prompt logits, DSpark lookahead, and all decoded tokens.
+      for DeepSeek-V4.1-Flash, or 2,688 tokens when speculative decoding / EAGLE
+      drops a trailing block on lookup). Mathematically 0% difference vs full 40-layer
+      prefill on final prompt logits, DSpark lookahead, and all decoded tokens.
   - ``fast`` (opt-in maximum speed):
-      Uses a 1x sliding-window full-40L tail (128 tokens, block-aligned) for maximum
-      prefill throughput while still preventing any unpopulated SWA reads.
+      Uses a 1x sliding-window full-40L tail (128 tokens, or 256 with speculative block
+      drop, block-aligned) for maximum prefill throughput while still preventing any
+      unpopulated SWA reads.
   - ``off`` (opt-in bypass):
       Runs all 40 layers on every prefill token (upstream behavior).
 
@@ -22,14 +24,15 @@ Backwards compatibility:
   at that cut layer, and ``HDLAB_PREFILL_LAYER20_PRUNE=1`` selects ``fast`` at layer 20.
 
 Zero Cache Pollution (GPU Prefix Caching + CPU RAM KV Offloading):
-  - The scheduler tracks local page generations whose trailing SWA window was computed through
-    all 40 layers (after exact SWA warmup in ``exact`` mode, or full 40L in ``fast`` mode).
-  - A verified local full-SWA boundary can resume without replay. External hits use capped replay.
-  - Mid-prefix branches landing in a CED-pruned region either keep the full hit when
-    remaining prompt tokens >= tail_tokens, or roll back via capped lookup to
-    ``split_pos`` (re-fetching real SWA blocks for layers 0..cut-1 on both GPU prefix
-    cache and OffloadingConnector) and clamp layers [cut..end) SWA to ``>= swa_valid_from``
-    per request so unpopulated SWA slots are never read.
+  - The scheduler tracks local page generations and external OffloadingConnector content
+    hashes whose trailing SWA window completed all 40 layers (after exact SWA warmup in
+    ``exact`` mode, or full 40L in ``fast`` mode).
+  - Verified full-SWA local GPU hits and verified external OffloadingConnector reloads
+    resume without replay; loaded external blocks are stamped into the local ledger once
+    the async transfer completes.
+  - Mid-prefix branches landing in a CED-pruned region roll back via capped lookup (both
+    GPU prefix cache and ``OffloadingConnector``) to ``split_pos`` and clamp per-request
+    upper-layer SWA to ``>= swa_valid_from`` so unpopulated SWA slots are never read.
 """
 from pathlib import Path
 import tempfile
@@ -510,80 +513,7 @@ else:
 # ---------------------------------------------------------------------------
 sch_p = VLLM / "v1/core/sched/scheduler.py"
 s_sch = sch_p.read_text()
-_PAGE_METHODS = """    def _hdlab_ced_has_valid_swa_at(self, blocks: KVCacheBlocks, hit_len: int) -> bool:
-        # Only trust the exact local page generations written by a full forward.
-        managers = self.kv_cache_manager.coordinator.single_type_managers
-        if not blocks.blocks or len(blocks.blocks) != len(managers):
-            return False
-        start = max(0, hit_len - self._hdlab_ced_window)
-        for manager, group in zip(managers, blocks.blocks):
-            # Per-request scratch groups (compressor rings) never join prefix hits.
-            if not manager.kv_cache_spec.prefix_cacheable:
-                continue
-            bs = manager.block_size
-            stop = (hit_len + bs - 1) // bs
-            if stop > len(group):
-                return False
-            for block in group[start // bs : stop]:
-                stamp = block.block_hash
-                if stamp is None or self._hdlab_ced_valid_swa_hashes.get(block.block_id) is not stamp:
-                    return False
-        return True
-
-    def _hdlab_ced_record_valid_swa(self, request, start_pos, end_pos, svf, full):
-        if not self.cache_config.enable_prefix_caching or start_pos >= request.num_prompt_tokens:
-            return
-        blocks = self.kv_cache_manager.get_blocks(request.request_id)
-        valid_from = svf + self._hdlab_ced_swa_warmup if svf else 0
-        valid = self._hdlab_ced_valid_swa_hashes
-        for manager, group in zip(self.kv_cache_manager.coordinator.single_type_managers, blocks.blocks):
-            if not manager.kv_cache_spec.prefix_cacheable:
-                continue
-            bs = manager.block_size
-            stop = min((end_pos + bs - 1) // bs, len(group))
-            for i in range(start_pos // bs, stop):
-                block = group[i]
-                valid.pop(block.block_id, None)
-                if (full and i * bs >= max(start_pos, valid_from)
-                        and (i + 1) * bs <= min(end_pos, request.num_prompt_tokens)
-                        and not block.is_null and block.block_hash is not None):
-                    valid[block.block_id] = block.block_hash
-        while len(valid) > self._hdlab_ced_max_hashes:
-            valid.popitem(last=False)
-
-"""
-
-if "HDLAB_PREFILL_CED" not in s_sch:
-    # 6a. Initialize CED state right after self._skip_zero_block_ids
-    old_sch_init = "        self._skip_zero_block_ids: set[int] = set()\n"
-    new_sch_init = """        self._skip_zero_block_ids: set[int] = set()
-        self._hdlab_ced_init()
-"""
-    _require(s_sch.count(old_sch_init) == 1, "scheduler.py __init__ anchor not found")
-    s_sch = s_sch.replace(old_sch_init, new_sch_init, 1)
-
-    # 6b. Add CED helper methods + tail-boundary alignment in _reserve_prefill_lookahead
-    old_rpl = """    def _reserve_prefill_lookahead(
-        self,
-        request: Request,
-        num_computed_tokens: int,
-        num_new_tokens: int,
-    ) -> int:
-        \"\"\"Never end a prefill chunk within num_prefill_lookahead of the
-        prefill end.
-
-        At a chunked-prefill boundary, the multi-module MTP drafter consumes
-        the next num_prefill_lookahead known prefill tokens as draft inputs. A
-        boundary closer to the end than that would make it fall back to
-        sampled drafts, permanently polluting the trailing modules' KV caches.
-        Either finish the prefill or leave at least num_prefill_lookahead for
-        the next chunk. No-op for eagle-family drafters (lookahead 1).
-        \"\"\"
-        remaining = request.num_tokens - num_computed_tokens - num_new_tokens
-        if 0 < remaining < self.num_prefill_lookahead:
-            num_new_tokens -= self.num_prefill_lookahead - remaining
-        return max(num_new_tokens, 0)"""
-    new_rpl = """    def _hdlab_ced_init(self) -> None:
+_CED_INIT_METHOD = """    def _hdlab_ced_init(self) -> None:
         # HDLAB_PREFILL_CED: exact (default, 0% math diff) | fast (max speed) | off
         import os as _os
         from collections import OrderedDict as _OD
@@ -594,9 +524,11 @@ if "HDLAB_PREFILL_CED" not in s_sch:
         self._hdlab_ced_tail_tokens: int = 0
         self._hdlab_ced_swa_warmup: int = 0
         self._hdlab_ced_valid_swa_hashes: _OD = _OD()
+        self._hdlab_ced_valid_ext_hashes: _OD = _OD()
+        self._hdlab_ced_pending_steps: _OD = _OD()
         self._hdlab_ced_max_hashes: int = 131072
 
-        if self.use_pp:
+        if self.use_pp or self.vllm_config.parallel_config.data_parallel_size > 1:
             return
         hf_cfg = getattr(self.vllm_config.model_config, "hf_text_config", None)
         kv_srcs = tuple(getattr(hf_cfg, "kv_source_layer_ids", None) or ())
@@ -634,16 +566,25 @@ if "HDLAB_PREFILL_CED" not in s_sch:
 
         bs = max(1, int(self.block_size))
         n_skipped_layers = n_layers - eff_cut
+        # Speculative draft groups (EAGLE/DSpark) drop up to one trailing block on lookup.
+        eagle_pad = (
+            bs
+            if getattr(self.vllm_config, "speculative_config", None) is not None
+            else 0
+        )
         if mode == "exact":
             # Exact receptive field across [eff_cut .. n_layers-1]:
             # layer L's SWA is exact for pos >= split + (L - eff_cut) * (window - 1),
             # so final layer output h_{n_layers-1} is exact for
             # pos >= split + n_skipped_layers * (window - 1).
-            exact_need = n_skipped_layers * (window - 1) + 1
-            tail_tokens = ((exact_need + bs - 1) // bs) * bs
             swa_warmup = (n_skipped_layers - 1) * (window - 1)
+            exact_need = max(
+                n_skipped_layers * (window - 1) + 1,
+                swa_warmup + window + eagle_pad,
+            )
+            tail_tokens = ((exact_need + bs - 1) // bs) * bs
         else:
-            tail_tokens = ((window + bs - 1) // bs) * bs
+            tail_tokens = ((window + eagle_pad + bs - 1) // bs) * bs
             swa_warmup = 0
 
         self._hdlab_ced_mode = mode
@@ -662,7 +603,9 @@ if "HDLAB_PREFILL_CED" not in s_sch:
             bs,
         )
 
-    def _hdlab_ced_split_pos(self, request: Request) -> int:
+"""
+
+_CED_SPLIT_METHOD = """    def _hdlab_ced_split_pos(self, request: Request) -> int:
         if self._hdlab_ced_cut_layer < 0:
             return 0
         sp = getattr(request, "sampling_params", None)
@@ -672,11 +615,109 @@ if "HDLAB_PREFILL_CED" not in s_sch:
             return 0
         bs = self.block_size
         n_prompt = int(getattr(request, "num_prompt_tokens", request.num_tokens))
-        aligned_end = (n_prompt // bs) * bs
+        # Prefix lookups cap at num_tokens - 1 (plus optional EAGLE drop), so align the
+        # full-40L tail relative to the last reachable cache boundary at n_prompt - 1.
+        aligned_end = (max(0, n_prompt - 1) // bs) * bs
         split_pos = aligned_end - self._hdlab_ced_tail_tokens
         return split_pos if split_pos > 0 else 0
 
-""" + _PAGE_METHODS + """    def _hdlab_ced_validate_prefix_hit(
+"""
+
+_PAGE_METHODS = """    def _hdlab_ced_has_valid_swa_at(
+        self, blocks: KVCacheBlocks, hit_len: int, start_pos: int | None = None
+    ) -> bool:
+        # Only trust the exact local page generations written by a full forward.
+        if hit_len <= 0:
+            return False
+        start = max(0, hit_len - self._hdlab_ced_window) if start_pos is None else start_pos
+        if start >= hit_len:
+            return True
+        managers = self.kv_cache_manager.coordinator.single_type_managers
+        if not blocks.blocks or len(blocks.blocks) != len(managers):
+            return False
+        for manager, group in zip(managers, blocks.blocks):
+            # Per-request scratch groups (compressor rings) never join prefix hits.
+            if not manager.kv_cache_spec.prefix_cacheable:
+                continue
+            bs = manager.block_size
+            stop = (hit_len + bs - 1) // bs
+            if stop > len(group):
+                return False
+            for block in group[start // bs : stop]:
+                stamp = block.block_hash
+                if stamp is None or self._hdlab_ced_valid_swa_hashes.get(block.block_id) is not stamp:
+                    return False
+        return True
+
+    def _hdlab_ced_has_valid_ext_swa_at(
+        self, request: Request, blocks: KVCacheBlocks, num_local: int, total_hit: int
+    ) -> bool:
+        if total_hit <= 0:
+            return False
+        start = max(0, total_hit - self._hdlab_ced_window)
+        local_end = min(num_local, total_hit)
+        if start < local_end and not self._hdlab_ced_has_valid_swa_at(
+            blocks, local_end, start_pos=start
+        ):
+            return False
+        ext_start = max(start, num_local)
+        if ext_start >= total_hit:
+            return True
+        ext_valid = getattr(self, "_hdlab_ced_valid_ext_hashes", None)
+        req_hashes = getattr(request, "block_hashes", None)
+        if ext_valid is None or not req_hashes:
+            return False
+        bp = getattr(self.kv_cache_manager, "block_pool", None)
+        hbs = getattr(bp, "hash_block_size", None) or self.block_size
+        first_h = ext_start // hbs
+        stop_h = (total_hit + hbs - 1) // hbs
+        if stop_h > len(req_hashes) or first_h >= stop_h:
+            return False
+        return all(req_hashes[i] in ext_valid for i in range(first_h, stop_h))
+
+    def _hdlab_ced_record_valid_swa(
+        self, request, start_pos, end_pos, svf, full, prune_ext=False
+    ):
+        if not self.cache_config.enable_prefix_caching or start_pos >= request.num_prompt_tokens:
+            return
+        blocks = self.kv_cache_manager.get_blocks(request.request_id)
+        valid_from = svf + self._hdlab_ced_swa_warmup if svf else 0
+        valid = self._hdlab_ced_valid_swa_hashes
+        prompt_end = min(end_pos, request.num_prompt_tokens)
+        for manager, group in zip(self.kv_cache_manager.coordinator.single_type_managers, blocks.blocks):
+            if not manager.kv_cache_spec.prefix_cacheable:
+                continue
+            bs = manager.block_size
+            stop = min((end_pos + bs - 1) // bs, len(group))
+            for i in range(start_pos // bs, stop):
+                block = group[i]
+                valid.pop(block.block_id, None)
+                if (full and i * bs >= valid_from
+                        and (i + 1) * bs <= prompt_end
+                        and not block.is_null and block.block_hash is not None):
+                    valid[block.block_id] = block.block_hash
+        while len(valid) > self._hdlab_ced_max_hashes:
+            valid.popitem(last=False)
+
+        ext_valid = getattr(self, "_hdlab_ced_valid_ext_hashes", None)
+        req_hashes = getattr(request, "block_hashes", None)
+        if ext_valid is not None and req_hashes:
+            bp = getattr(self.kv_cache_manager, "block_pool", None)
+            hbs = getattr(bp, "hash_block_size", None) or getattr(self, "block_size", 1)
+            stop_h = min((end_pos + hbs - 1) // hbs, len(req_hashes))
+            for i in range(start_pos // hbs, stop_h):
+                h = req_hashes[i]
+                if prune_ext:
+                    ext_valid.pop(h, None)
+                elif full and i * hbs >= valid_from and (i + 1) * hbs <= prompt_end:
+                    ext_valid.pop(h, None)
+                    ext_valid[h] = None
+            while len(ext_valid) > self._hdlab_ced_max_hashes:
+                ext_valid.popitem(last=False)
+
+"""
+
+_VALIDATE_HIT_METHOD = """    def _hdlab_ced_validate_prefix_hit(
         self,
         request: Request,
         new_computed_blocks: KVCacheBlocks,
@@ -686,13 +727,23 @@ if "HDLAB_PREFILL_CED" not in s_sch:
     ) -> tuple[KVCacheBlocks, int, int, bool, int]:
         total_hit = num_local + num_external
         request._hdlab_ced_last_marked_blk = 0
+        request._hdlab_ced_verified_ext_end = 0
         if total_hit <= 0:
             request._hdlab_swa_valid_from = 0
             return new_computed_blocks, num_local, num_external, load_kv_async, 0
 
-        if self._hdlab_ced_has_valid_swa_at(request, total_hit):
+        _valid_hit = (
+            self._hdlab_ced_has_valid_ext_swa_at(
+                request, new_computed_blocks, num_local, total_hit
+            )
+            if num_external
+            else self._hdlab_ced_has_valid_swa_at(new_computed_blocks, total_hit)
+        )
+        if _valid_hit:
             request._hdlab_swa_valid_from = 0
             request._hdlab_ced_last_marked_blk = total_hit // self.block_size
+            if num_external:
+                request._hdlab_ced_verified_ext_end = total_hit
             return (
                 new_computed_blocks,
                 num_local,
@@ -773,8 +824,17 @@ if "HDLAB_PREFILL_CED" not in s_sch:
                     num_external = ext_tokens
 
         new_total = num_local + num_external
-        if new_total <= 0 or self._hdlab_ced_has_valid_swa_at(request, new_total):
+        _valid_new = new_total > 0 and (
+            self._hdlab_ced_has_valid_ext_swa_at(
+                request, new_computed_blocks, num_local, new_total
+            )
+            if num_external
+            else self._hdlab_ced_has_valid_swa_at(new_computed_blocks, new_total)
+        )
+        if new_total <= 0 or _valid_new:
             request._hdlab_swa_valid_from = 0
+            if num_external and _valid_new:
+                request._hdlab_ced_verified_ext_end = new_total
         else:
             request._hdlab_swa_valid_from = new_total
         return (
@@ -785,7 +845,39 @@ if "HDLAB_PREFILL_CED" not in s_sch:
             new_total,
         )
 
-    def _reserve_prefill_lookahead(
+"""
+
+if "HDLAB_PREFILL_CED" not in s_sch:
+    # 6a. Initialize CED state right after self._skip_zero_block_ids
+    old_sch_init = "        self._skip_zero_block_ids: set[int] = set()\n"
+    new_sch_init = """        self._skip_zero_block_ids: set[int] = set()
+        self._hdlab_ced_init()
+"""
+    _require(s_sch.count(old_sch_init) == 1, "scheduler.py __init__ anchor not found")
+    s_sch = s_sch.replace(old_sch_init, new_sch_init, 1)
+
+    # 6b. Add CED helper methods + tail-boundary alignment in _reserve_prefill_lookahead
+    old_rpl = """    def _reserve_prefill_lookahead(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+    ) -> int:
+        \"\"\"Never end a prefill chunk within num_prefill_lookahead of the
+        prefill end.
+
+        At a chunked-prefill boundary, the multi-module MTP drafter consumes
+        the next num_prefill_lookahead known prefill tokens as draft inputs. A
+        boundary closer to the end than that would make it fall back to
+        sampled drafts, permanently polluting the trailing modules' KV caches.
+        Either finish the prefill or leave at least num_prefill_lookahead for
+        the next chunk. No-op for eagle-family drafters (lookahead 1).
+        \"\"\"
+        remaining = request.num_tokens - num_computed_tokens - num_new_tokens
+        if 0 < remaining < self.num_prefill_lookahead:
+            num_new_tokens -= self.num_prefill_lookahead - remaining
+        return max(num_new_tokens, 0)"""
+    new_rpl = _CED_INIT_METHOD + _CED_SPLIT_METHOD + _PAGE_METHODS + _VALIDATE_HIT_METHOD + """    def _reserve_prefill_lookahead(
         self,
         request: Request,
         num_computed_tokens: int,
@@ -843,11 +935,12 @@ if "HDLAB_PREFILL_CED" not in s_sch:
     _require(s_sch.count(old_hit_anchor) == 1, "scheduler.py prefix hit anchor not found")
     s_sch = s_sch.replace(old_hit_anchor, new_hit_anchor, 1)
 
-    # 6d. Compute step CED mode & record valid SWA hashes right before SchedulerOutput
+    # 6d. Compute step CED mode & invalidate local/ext stamps right before SchedulerOutput
     old_so_build = """        scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,"""
     new_so_build = """        _ced_write_kv_only = False
         _ced_swa_min_pos: dict[str, int] | None = None
+        _ced_step_stamps: dict[str, tuple[int, int, int]] = {}
         if self._hdlab_ced_cut_layer >= 0 and total_num_scheduled_tokens > 0:
             if (
                 len(num_scheduled_tokens) == 1
@@ -861,6 +954,9 @@ if "HDLAB_PREFILL_CED" not in s_sch:
                 if _only_end <= self._hdlab_ced_split_pos(_only_req):
                     _ced_write_kv_only = True
                     _only_req._hdlab_swa_valid_from = _only_end
+                    self._hdlab_ced_record_valid_swa(
+                        _only_req, _only_req.num_computed_tokens, _only_end, 0, False, True
+                    )
             if not _ced_write_kv_only:
                 _min_map: dict[str, int] = {}
                 for _rid, _ntok in num_scheduled_tokens.items():
@@ -870,7 +966,19 @@ if "HDLAB_PREFILL_CED" not in s_sch:
                     _svf = min(getattr(_req, "_hdlab_swa_valid_from", 0), _start)
                     if _svf > 0 and _start < _svf + self._hdlab_ced_window:
                         _min_map[_rid] = _svf
-                    self._hdlab_ced_record_valid_swa(_req, _start, _end, _svf)
+                    if _start < _req.num_prompt_tokens:
+                        self._hdlab_ced_record_valid_swa(_req, _start, _end, _svf, False)
+                        if not scheduled_spec_decode_tokens.get(_rid):
+                            _ext_end = getattr(_req, "_hdlab_ced_verified_ext_end", 0)
+                            _stamp_start = _start
+                            if _ext_end > 0 and _svf == 0:
+                                _req._hdlab_ced_verified_ext_end = 0
+                                _stamp_start = min(
+                                    _start, max(0, _ext_end - self._hdlab_ced_window)
+                                )
+                            _ced_step_stamps[_rid] = (
+                                _stamp_start, min(_end, _req.num_prompt_tokens), _svf
+                            )
                 if _min_map:
                     _ced_swa_min_pos = _min_map
 
@@ -887,7 +995,8 @@ if "HDLAB_PREFILL_CED" not in s_sch:
     new_preempt = """        request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         request._hdlab_swa_valid_from = 0
-        request._hdlab_ced_last_marked_blk = 0"""
+        request._hdlab_ced_last_marked_blk = 0
+        request._hdlab_ced_verified_ext_end = 0"""
     _require(s_sch.count(old_preempt) == 1, "scheduler.py _preempt_request anchor not found")
     s_sch = s_sch.replace(old_preempt, new_preempt, 1)
 
@@ -897,28 +1006,111 @@ else:
     print("v1/core/sched/scheduler.py already patched for HDLAB_PREFILL_CED")
 
 # Upgrade previously installed schedulers as well as a fresh installation.
-if "    def _hdlab_ced_has_valid_swa_at(" in s_sch:
-    first = s_sch.index("    def _hdlab_ced_has_valid_swa_at(")
-    last = s_sch.index("    def _hdlab_ced_validate_prefix_hit(", first)
-    if s_sch[first:last] != _PAGE_METHODS:
-        s_sch = s_sch[:first] + _PAGE_METHODS + s_sch[last:]
+def _replace_method_block(src: str, start_sig: str, end_sig: str, replacement: str) -> str:
+    first = src.index(start_sig)
+    last = src.index(end_sig, first)
+    if src[first:last] != replacement:
+        return src[:first] + replacement + src[last:]
+    return src
 
-for old, new in (
-    ("self._hdlab_ced_has_valid_swa_at(request, total_hit)",
-     "not num_external and self._hdlab_ced_has_valid_swa_at(new_computed_blocks, total_hit)"),
-    ("self._hdlab_ced_has_valid_swa_at(request, new_total)",
-     "(not num_external and self._hdlab_ced_has_valid_swa_at(new_computed_blocks, new_total))"),
-    ("_only_req._hdlab_swa_valid_from = _only_end",
-     "_only_req._hdlab_swa_valid_from = _only_end\n"
-     "                    self._hdlab_ced_record_valid_swa(_only_req, _only_req.num_computed_tokens, _only_end, 0, False)"),
-    ("self._hdlab_ced_record_valid_swa(_req, _start, _end, _svf)",
-     "self._hdlab_ced_record_valid_swa(_req, _start, _end, _svf, False)"),
-):
-    if new not in s_sch:
-        _require(s_sch.count(old) == 1, "scheduler.py page validity anchor missing")
-        s_sch = s_sch.replace(old, new)
-completion_anchor = "            req_index = model_runner_output.req_id_to_index[req_id]"
-completion = """            # Publish CED page stamps only after the worker completed this prompt range.
+s_sch = _replace_method_block(
+    s_sch, "    def _hdlab_ced_init(", "    def _hdlab_ced_split_pos(", _CED_INIT_METHOD
+)
+s_sch = _replace_method_block(
+    s_sch, "    def _hdlab_ced_split_pos(", "    def _hdlab_ced_has_valid_swa_at(", _CED_SPLIT_METHOD
+)
+s_sch = _replace_method_block(
+    s_sch, "    def _hdlab_ced_has_valid_swa_at(", "    def _hdlab_ced_validate_prefix_hit(", _PAGE_METHODS
+)
+s_sch = _replace_method_block(
+    s_sch, "    def _hdlab_ced_validate_prefix_hit(", "    def _reserve_prefill_lookahead(", _VALIDATE_HIT_METHOD
+)
+
+_SCHED_BLOCK_NEW = """        _ced_write_kv_only = False
+        _ced_swa_min_pos: dict[str, int] | None = None
+        _ced_step_stamps: dict[str, tuple[int, int, int]] = {}
+        if self._hdlab_ced_cut_layer >= 0 and total_num_scheduled_tokens > 0:
+            if (
+                len(num_scheduled_tokens) == 1
+                and not scheduled_spec_decode_tokens
+                and not scheduled_encoder_inputs
+                and self.lora_config is None
+            ):
+                _only_rid, _only_ntok = next(iter(num_scheduled_tokens.items()))
+                _only_req = self.requests[_only_rid]
+                _only_end = _only_req.num_computed_tokens + _only_ntok
+                if _only_end <= self._hdlab_ced_split_pos(_only_req):
+                    _ced_write_kv_only = True
+                    _only_req._hdlab_swa_valid_from = _only_end
+                    self._hdlab_ced_record_valid_swa(
+                        _only_req, _only_req.num_computed_tokens, _only_end, 0, False, True
+                    )
+            if not _ced_write_kv_only:
+                _min_map: dict[str, int] = {}
+                for _rid, _ntok in num_scheduled_tokens.items():
+                    _req = self.requests[_rid]
+                    _start = _req.num_computed_tokens
+                    _end = _start + _ntok
+                    _svf = min(getattr(_req, "_hdlab_swa_valid_from", 0), _start)
+                    if _svf > 0 and _start < _svf + self._hdlab_ced_window:
+                        _min_map[_rid] = _svf
+                    if _start < _req.num_prompt_tokens:
+                        self._hdlab_ced_record_valid_swa(_req, _start, _end, _svf, False)
+                        if not scheduled_spec_decode_tokens.get(_rid):
+                            _ext_end = getattr(_req, "_hdlab_ced_verified_ext_end", 0)
+                            _stamp_start = _start
+                            if _ext_end > 0 and _svf == 0:
+                                _req._hdlab_ced_verified_ext_end = 0
+                                _stamp_start = min(
+                                    _start, max(0, _ext_end - self._hdlab_ced_window)
+                                )
+                            _ced_step_stamps[_rid] = (
+                                _stamp_start, min(_end, _req.num_prompt_tokens), _svf
+                            )
+                if _min_map:
+                    _ced_swa_min_pos = _min_map
+
+        scheduler_output = SchedulerOutput("""
+if _SCHED_BLOCK_NEW not in s_sch:
+    _sched_start = s_sch.index("        _ced_write_kv_only = False\n")
+    _sched_end = s_sch.index("        scheduler_output = SchedulerOutput(\n", _sched_start) + len("        scheduler_output = SchedulerOutput(\n")
+    s_sch = s_sch[:_sched_start] + _SCHED_BLOCK_NEW + "\n" + s_sch[_sched_end:]
+
+_PENDING_RECORD = """        if self._hdlab_ced_cut_layer >= 0:
+            if _ced_step_stamps:
+                self._hdlab_ced_pending_steps[id(scheduler_output)] = _ced_step_stamps
+                while len(self._hdlab_ced_pending_steps) > 1024:
+                    self._hdlab_ced_pending_steps.popitem(last=False)
+            else:
+                self._hdlab_ced_pending_steps.pop(id(scheduler_output), None)
+
+"""
+if _PENDING_RECORD not in s_sch:
+    _pending_anchor = "        # NOTE(Kuntai): this function is designed for multiple purposes:\n"
+    _require(s_sch.count(_pending_anchor) == 1, "scheduler.py pending steps anchor missing")
+    s_sch = s_sch.replace(_pending_anchor, _PENDING_RECORD + _pending_anchor, 1)
+
+_POP_STAMPS = """        cudagraph_stats = model_runner_output.cudagraph_stats
+        _ced_step_stamps = (
+            self._hdlab_ced_pending_steps.pop(id(scheduler_output), None)
+            if self._hdlab_ced_cut_layer >= 0
+            else None
+        )
+"""
+if _POP_STAMPS not in s_sch:
+    _pop_anchor = "        cudagraph_stats = model_runner_output.cudagraph_stats\n"
+    _require(s_sch.count(_pop_anchor) == 1, "scheduler.py update_from_output pop anchor missing")
+    s_sch = s_sch.replace(_pop_anchor, _POP_STAMPS, 1)
+
+_COMPLETION_NEW = """            # Publish CED page stamps only after the worker completed this prompt range.
+            if _ced_step_stamps is not None and not output_is_stale:
+                _ced_rng = _ced_step_stamps.get(req_id)
+                if _ced_rng is not None:
+                    self._hdlab_ced_record_valid_swa(
+                        request, _ced_rng[0], _ced_rng[1], _ced_rng[2], True,
+                    )
+"""
+_COMPLETION_OLD = """            # Publish CED page stamps only after the worker completed this prompt range.
             if (self._hdlab_ced_cut_layer >= 0 and not output_is_stale
                     and not request.num_in_flight_tokens
                     and not scheduler_output.hdlab_ced_write_kv_only
@@ -930,15 +1122,48 @@ completion = """            # Publish CED page stamps only after the worker comp
                     getattr(request, "_hdlab_swa_valid_from", 0), True,
                 )
 """
-if completion not in s_sch:
-    _require(s_sch.count(completion_anchor) == 1, "scheduler.py completed output anchor missing")
-    s_sch = s_sch.replace(completion_anchor, completion + completion_anchor)
-# Independent DP schedulers cannot agree to skip the same layers of a collective.
-dp_guard = "        if self.use_pp or self.vllm_config.parallel_config.data_parallel_size > 1:"
-if dp_guard not in s_sch:
-    before = "        if self.use_pp:\n            return\n        hf_cfg ="
-    _require(s_sch.count(before) == 1, "scheduler.py CED topology anchor missing")
-    s_sch = s_sch.replace(before, dp_guard + "\n            return\n        hf_cfg =")
+_COMPLETION_ANCHOR = "            req_index = model_runner_output.req_id_to_index[req_id]"
+if _COMPLETION_NEW not in s_sch:
+    if _COMPLETION_OLD in s_sch:
+        s_sch = s_sch.replace(_COMPLETION_OLD, _COMPLETION_NEW, 1)
+    else:
+        _require(s_sch.count(_COMPLETION_ANCHOR) == 1, "scheduler.py completed output anchor missing")
+        s_sch = s_sch.replace(_COMPLETION_ANCHOR, _COMPLETION_NEW + _COMPLETION_ANCHOR, 1)
+
+_PREEMPT_RESET_EXT = "        request._hdlab_ced_last_marked_blk = 0\n        request._hdlab_ced_verified_ext_end = 0\n"
+if _PREEMPT_RESET_EXT not in s_sch:
+    _preempt_blk_anchor = "        request._hdlab_ced_last_marked_blk = 0\n"
+    _require(s_sch.count(_preempt_blk_anchor) == 1, "scheduler.py _preempt_request ext reset anchor missing")
+    s_sch = s_sch.replace(_preempt_blk_anchor, _PREEMPT_RESET_EXT, 1)
+
+_REMOTE_FAIL_OLD = """        if request.request_id in self.failed_recving_kv_req_ids:
+            # Request had KV load failures; num_computed_tokens was already"""
+_REMOTE_FAIL_NEW = """        if request.request_id in self.failed_recving_kv_req_ids:
+            request._hdlab_ced_verified_ext_end = 0
+            # Request had KV load failures; num_computed_tokens was already"""
+if _REMOTE_FAIL_NEW not in s_sch:
+    _require(s_sch.count(_REMOTE_FAIL_OLD) == 1, "scheduler.py remote kv fail anchor missing")
+    s_sch = s_sch.replace(_REMOTE_FAIL_OLD, _REMOTE_FAIL_NEW, 1)
+
+_REMOTE_OK_OLD = """            # Now that the blocks are ready, actually cache them.
+            # This will cache the blocks iff caching is enabled.
+            self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
+"""
+_REMOTE_OK_NEW = """            # Now that the blocks are ready, actually cache them.
+            # This will cache the blocks iff caching is enabled.
+            self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
+            if self._hdlab_ced_cut_layer >= 0:
+                _ext_end = getattr(request, "_hdlab_ced_verified_ext_end", 0)
+                if _ext_end > 0:
+                    request._hdlab_ced_verified_ext_end = 0
+                    self._hdlab_ced_record_valid_swa(
+                        request, max(0, _ext_end - self._hdlab_ced_window), _ext_end, 0, True,
+                    )
+"""
+if _REMOTE_OK_NEW not in s_sch:
+    _require(s_sch.count(_REMOTE_OK_OLD) == 1, "scheduler.py remote kv ok anchor missing")
+    s_sch = s_sch.replace(_REMOTE_OK_OLD, _REMOTE_OK_NEW, 1)
+
 if s_sch != sch_p.read_text():
     _stage(sch_p, s_sch)
 
