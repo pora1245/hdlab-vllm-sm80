@@ -1024,7 +1024,11 @@ int hdlab_fp8_e4m3_to_bf16(
     int64_t n_elems,
     void* stream_ptr) {
     if (n_elems <= 0) return 0;
+    // Each thread reads 8 source bytes as one uint2 and writes 16 destination bytes as one uint4.
+    if (!src_u8 || !dst_bf16 || (reinterpret_cast<uintptr_t>(src_u8) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(dst_bf16) & 15u) != 0u) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (n_elems > int64_t(0x7fffffff) * 256 * 8) return -1;
     int64_t n_vec = (n_elems + 7) / 8;
     int threads = 256;
     int blocks = (int)((n_vec + threads - 1) / threads);
@@ -1048,6 +1052,14 @@ int hdlab_mqa_logits_tc_h32_d128(
     int logits_stride_m,
     void* stream_ptr) {
     if (M <= 0 || N <= 0) return 0;
+    // cp.async copies Q and K in 16-byte chunks; the other arrays use 4-byte accesses.
+    // Rows of `logits` must not overlap: the kernel writes all N columns of every row.
+    if (!q_bf16 || !k_bf16 || !k_scale || !weights || !cu_ks || !cu_ke || !logits ||
+        ((reinterpret_cast<uintptr_t>(q_bf16) | reinterpret_cast<uintptr_t>(k_bf16)) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(k_scale) | reinterpret_cast<uintptr_t>(weights) |
+          reinterpret_cast<uintptr_t>(cu_ks) | reinterpret_cast<uintptr_t>(cu_ke) |
+          reinterpret_cast<uintptr_t>(logits)) & 3u) != 0u ||
+        logits_stride_m < N) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     const size_t smem_bytes =
         (2 * MQA_BN * MQA_D + MQA_BM * 32 * MQA_D) * sizeof(uint16_t) +
@@ -1083,6 +1095,11 @@ int hdlab_topk_per_row_sm80(
     int K,
     void* stream_ptr) {
     if (M <= 0 || K <= 0) return 0;
+    // 4-byte element accesses (the float4 row scan peels to 16 B itself); row offsets are unsigned.
+    if (!logits || !cu_ks || !cu_ke || !out_indices || logits_stride_m < 0 ||
+        ((reinterpret_cast<uintptr_t>(logits) | reinterpret_cast<uintptr_t>(cu_ks) |
+          reinterpret_cast<uintptr_t>(cu_ke) | reinterpret_cast<uintptr_t>(out_indices)) & 3u) != 0u)
+        return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (M <= 512) {
         topk_per_row_radix11_kernel<512><<<M, 512, 0, stream>>>(
@@ -1127,8 +1144,16 @@ __device__ __forceinline__ void mma(float* c, unsigned a0,unsigned a1,unsigned a
       : "+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3]) : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
 }
 __device__ __forceinline__ int off16(int row,int col){return row*256+(col^((row&7)*16));}
+// sm_86 and sm_89 keep more values live in this kernel than sm_80. At four CTAs per SM
+// (128 registers) ptxas spilled five loop-invariant ldmatrix addresses (20 B) there.
+// Three CTAs per SM leave room for them; sm_80 keeps four and its machine code is unchanged.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+#define HDLAB_MQA_KS_MIN_CTAS 3
+#else
+#define HDLAB_MQA_KS_MIN_CTAS 4
+#endif
 template<bool CLEAN>
-__global__ __launch_bounds__(128,4) void mqa_tc_key_stationary(const uint8_t* q,const uint8_t* k,const float* sc,const float* w,
+__global__ __launch_bounds__(128,HDLAB_MQA_KS_MIN_CTAS) void mqa_tc_key_stationary(const uint8_t* q,const uint8_t* k,const float* sc,const float* w,
  const int* ks,const int* ke,float* out,int M,int N,int64_t qs,int64_t kst,int64_t ws,int64_t os){
     __shared__ __align__(16) uint8_t sq[8192];
     __shared__ float sw[32];
@@ -1222,6 +1247,7 @@ __global__ __launch_bounds__(128,4) void mqa_tc_key_stationary(const uint8_t* q,
         cur0=nxt0;cur1=nxt1;
     }
 }
+#undef HDLAB_MQA_KS_MIN_CTAS
 
 }
 extern "C" int sm80_fp8_mqa_logits_tc_h32_d128(const void* q,const void* k,const void* k_scale,const void* weights,
@@ -1232,6 +1258,11 @@ extern "C" int sm80_fp8_mqa_logits_tc_h32_d128(const void* q,const void* k,const
     if(q_stride_m<=0)q_stride_m=4096;if(k_stride_n<=0)k_stride_n=128;
     if(w_stride_m<=0)w_stride_m=32;if(logits_stride_m<=0)logits_stride_m=N;
     if(((uintptr_t)q&15)||((uintptr_t)k&15)||(q_stride_m&15)||(k_stride_n&15))return -1;
+    if (logits_stride_m < N || M > 0x7fffffff - 128 ||
+        ((reinterpret_cast<uintptr_t>(k_scale) | reinterpret_cast<uintptr_t>(weights) |
+          reinterpret_cast<uintptr_t>(cu_ks) | reinterpret_cast<uintptr_t>(cu_ke) |
+          reinterpret_cast<uintptr_t>(logits)) & 3u)) return -1;
+    if(N>65535*128)return -1;  // grid.y holds one 128-key slab per CTA row
     dim3 grid((M+31)/32,(N+127)/128);cudaStream_t stream=(cudaStream_t)stream_ptr;
     if(clean_logits)mqa_tc_key_stationary<true><<<grid,128,0,stream>>>((const uint8_t*)q,(const uint8_t*)k,(const float*)k_scale,(const float*)weights,(const int*)cu_ks,(const int*)cu_ke,(float*)logits,M,N,q_stride_m,k_stride_n,w_stride_m,logits_stride_m);
     else mqa_tc_key_stationary<false><<<grid,128,0,stream>>>((const uint8_t*)q,(const uint8_t*)k,(const float*)k_scale,(const float*)weights,(const int*)cu_ks,(const int*)cu_ke,(float*)logits,M,N,q_stride_m,k_stride_n,w_stride_m,logits_stride_m);

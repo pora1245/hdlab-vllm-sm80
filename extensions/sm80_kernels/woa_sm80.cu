@@ -139,15 +139,42 @@ __device__ __forceinline__ float lds_f32(uint32_t smem_addr) {
 
 
 inline int sm_count() {
-    static int cache[64];  // per device ordinal; 0 = not queried yet
+    static std::atomic<int> cache[64];  // per device ordinal; 0 = not queried yet
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
-    int n = cache[dev];
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    int n = cache[dev].load(std::memory_order_relaxed);
     if (n == 0) {
-        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) return 0;
-        cache[dev] = n;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        cache[dev].store(n, std::memory_order_relaxed);
     }
     return n;
+}
+
+// One-time (per device ordinal, per kernel instantiation) opt-in to > 48 KiB dynamic SMEM.
+// cudaFuncSetAttribute acts on the CURRENT device's context only, so the "done" bit is kept per device;
+// a failed call is retried on the next launch and its error is cleared, so it cannot be reported by the
+// cudaGetLastError() of a later, successful launch. Ordinals >= 64 re-apply the idempotent attribute.
+template <typename KernelT>
+int ensure_smem(KernelT kernel, int smem, std::atomic<uint64_t>& mask) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    const uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << dev) : 0ULL;
+    if (bit != 0ULL && (mask.load(std::memory_order_acquire) & bit) != 0ULL) return 0;
+    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -3;
+    }
+    if (bit != 0ULL) mask.fetch_or(bit, std::memory_order_release);
+    return 0;
 }
 
 template <int MT, int NT, int WN, int WK, int S, int XP, int HM>
@@ -392,31 +419,17 @@ int launch(const void* x, const void* w, const void* s, void* out, int M, int G,
     if (D % (64 * WK) != 0 || (HM && M > 8) || WK * 32 > 1024) return -1;
     const int nsm = sm_count();
     if (nsm <= 0) return -1;
-    const int gm = (M + BM - 1) / BM;
-    int ncg = (nsm * rp4) / (4 * G * gm);       // column slabs per group that fill the SMs exactly
-    const int need = (R + 8 * NT * WN - 1) / (8 * NT * WN);  // ... but a slab must fit WN * NT tiles
+    const int gm = 1 + (M - 1) / BM;
+    if (gm > 65535) return -1;
+    int ncg = (nsm * rp4) / (4LL * G * gm);       // column slabs per group that fill the SMs exactly
+    const int need = 1 + (R - 1) / (8 * NT * WN);  // ... but a slab must fit WN * NT tiles
     if (ncg < need) ncg = need;
     if (ncg < 1) ncg = 1;
     if (ncg > R) ncg = R;
     if (C::SMEM > 160 * 1024) return -4;
     if constexpr (C::SMEM > 48 * 1024) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        static int attr_init[64] = {};
-        if (dev >= 0 && dev < 64) {
-            if (!attr_init[dev]) {
-                int rc = (int)cudaFuncSetAttribute(
-                    woa_kernel<MT, NT, WN, WK, S, XP, HM>,
-                    cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-                if (rc != 0) return -3;
-                attr_init[dev] = 1;
-            }
-        } else {
-            int rc = (int)cudaFuncSetAttribute(
-                woa_kernel<MT, NT, WN, WK, S, XP, HM>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-            if (rc != 0) return -3;
-        }
+        static std::atomic<uint64_t> mask{0};
+        if (ensure_smem(woa_kernel<MT, NT, WN, WK, S, XP, HM>, C::SMEM, mask) != 0) return -3;
     }
     dim3 grid((unsigned)(G * ncg), (unsigned)gm);
     woa_kernel<MT, NT, WN, WK, S, XP, HM><<<grid, 32 * WN * WK, C::SMEM, st>>>(
@@ -434,7 +447,7 @@ int launch_small(const void* x, const void* w, const void* s, void* out, int M, 
     int ncg = nsm / G;
     if (ncg < 1) ncg = 1;
     if (ncg > R) ncg = R;
-    const int cols = (R + ncg - 1) / ncg;
+    const int cols = 1 + (R - 1) / ncg;
     if (cols <= 8) return launch<1, 1, 1, WK, S, XP, HM>(x, w, s, out, M, G, R, D, 4, st);
     if (cols <= 16) return launch<1, 2, 1, WK, S, XP, HM>(x, w, s, out, M, G, R, D, 4, st);
     if (cols <= 24) return launch<1, 3, 1, WK, S, XP, HM>(x, w, s, out, M, G, R, D, 4, st);
@@ -467,26 +480,6 @@ int launch_small(const void* x, const void* w, const void* s, void* out, int M, 
 //   * KS > 1: each CTA writes its FP32 tile to part[z][M][G * R]; woa_splitk_reduce adds the KS partials in
 //     the fixed order z = 0, 1, ..., KS - 1 and rounds once to bf16 (deterministic, no atomics).
 //     KS == 1: the CTA writes bf16 directly (no workspace, no second kernel).
-
-// One-time (per device ordinal, per kernel instantiation) opt-in to > 48 KiB dynamic SMEM.
-// cudaFuncSetAttribute acts on the CURRENT device's context only, so the "done" bit is kept per device;
-// a failed call is retried on the next launch. Ordinals >= 64 re-apply the idempotent attribute every time.
-template <typename KernelT>
-int ensure_smem(KernelT kernel, int smem, std::atomic<uint64_t>& mask) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -3;
-    }
-    const uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << dev) : 0ULL;
-    if (bit != 0ULL && (mask.load(std::memory_order_acquire) & bit) != 0ULL) return 0;
-    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -3;
-    }
-    if (bit != 0ULL) mask.fetch_or(bit, std::memory_order_release);
-    return 0;
-}
 
 // TT: n8 token tiles per CTA (BM = 8 * TT tokens), CW: m16 column tiles per warp, WN: warps (along the
 // columns, BN = 16 * CW * WN), S: cp.async pipeline depth in 64-wide K chunks.
@@ -746,9 +739,9 @@ struct BigPlan {
 // KS fills one wave: floor(nsm * cps / tiles), clamped to [1, min(16, D / 64)]; a requested KS (> 0) wins.
 inline BigPlan big_plan(int BM, int BN, int cps, int M, int G, int R, int D, int nsm, int requested) {
     BigPlan p;
-    p.gm = (M + BM - 1) / BM;
-    p.ncg = (R + BN - 1) / BN;
-    const int tiles = G * p.ncg * p.gm;
+    p.gm = 1 + (M - 1) / BM;
+    p.ncg = 1 + (R - 1) / BN;
+    const int64_t tiles = int64_t(G) * p.ncg * p.gm;
     int ks = requested > 0 ? requested : env_splitk();
     if (ks <= 0) ks = (nsm * cps) / (tiles > 0 ? tiles : 1);
     const int kmax = (D >> 6) < kMaxSplitK ? (D >> 6) : kMaxSplitK;
@@ -772,7 +765,7 @@ int launch_bigm(const void* x, const void* w, const void* s, void* out, void* ws
     const int nsm = sm_count();
     if (nsm <= 0) return -1;
     const BigPlan p = big_plan(C::BM, C::BN, CPS, M, G, R, D, nsm, requested);
-    if (ws == nullptr || (reinterpret_cast<uintptr_t>(ws) & 15u) != 0u ||
+    if (p.gm > 65535 || ws == nullptr || (reinterpret_cast<uintptr_t>(ws) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(out) & 7u) != 0u || ws_bytes < big_ws_bytes(p, M, G, R)) return -1;
     if constexpr (C::SMEM > 48 * 1024) {
         static std::atomic<uint64_t> mask{0};
@@ -783,9 +776,11 @@ int launch_bigm(const void* x, const void* w, const void* s, void* out, void* ws
         static_cast<const __nv_bfloat16*>(x), static_cast<const uint8_t*>(w), static_cast<const float*>(s),
         static_cast<__nv_bfloat16*>(out), static_cast<float*>(ws), M, G, R, D, p.ncg);
     if (p.ks > 1) {
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
         const size_t mn = (size_t)M * G * R;
         const int n4 = (int)(mn / 4);
-        woa_splitk_reduce<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(
+        woa_splitk_reduce<<<(unsigned)(1 + (n4 - 1) / 256), 256, 0, st>>>(
             static_cast<const float*>(ws), static_cast<__nv_bfloat16*>(out), n4, mn, p.ks);
     }
     return (int)cudaGetLastError();
@@ -854,8 +849,15 @@ inline int run_bigm(const void* x, const void* w_u8, const void* scale, void* ou
     return -1;
 }
 
-inline bool args_ok(const void* x, const void* w_u8, const void* scale, const void* out, int G, int R, int D) {
-    if (G <= 0 || R <= 0 || D <= 0 || D % 64 != 0 || R % 32 != 0) return false;
+inline bool shape_ok(int M, int G, int R, int D) {
+    if (M <= 0 || G <= 0 || R <= 0 || D <= 0 || D % 64 != 0 || R % 32 != 0) return false;
+    const int64_t cols = int64_t(G) * R;
+    return cols <= INT32_MAX && M <= (4LL * INT32_MAX) / cols;
+}
+
+inline bool args_ok(const void* x, const void* w_u8, const void* scale, const void* out, int M, int G, int R, int D) {
+    if (!shape_ok(M, G, R, D)) return false;
+    if (x == nullptr || w_u8 == nullptr || scale == nullptr || out == nullptr) return false;
     if ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w_u8)) & 15u) return false;
     if (reinterpret_cast<uintptr_t>(scale) & 3u) return false;
     if (reinterpret_cast<uintptr_t>(out) & 1u) return false;
@@ -923,7 +925,7 @@ extern "C" int64_t sm80_woa_tune_big_ws(int M, int G, int R, int D, int cfg, int
 // so a shared buffer can use that upper bound or the maximum query result across all target shapes.
 extern "C" int64_t sm80_woa_workspace_bytes(int M, int G, int R, int D, int splitk) {
     using namespace woa_sm80;
-    if (M <= 0 || G <= 0 || R <= 0 || D <= 0 || D % 64 != 0 || R % 32 != 0) return 0;
+    if (!shape_ok(M, G, R, D)) return 0;
     if (splitk < 0 || splitk > kMaxSplitK) return 0;
     if (!use_bigm(M, splitk)) return 0;
     return bigm_ws_bytes(M, G, R, D, splitk);
@@ -935,7 +937,7 @@ extern "C" int sm80_woa_mxfp8_splitk(const void* x, const void* w_u8, const void
     using namespace woa_sm80;
     (void)workspace;
     if (M <= 0) return 0;
-    if (!args_ok(x, w_u8, scale, out, G, R, D)) return -1;
+    if (!args_ok(x, w_u8, scale, out, M, G, R, D)) return -1;
     return run_single(x, w_u8, scale, out, M, G, R, D, stream);
 }
 
@@ -951,7 +953,7 @@ extern "C" int sm80_woa_mxfp8_splitk_ws(const void* x, const void* w_u8, const v
     using namespace woa_sm80;
     if (splitk < 0 || splitk > kMaxSplitK) return -1;
     if (M <= 0) return 0;
-    if (!args_ok(x, w_u8, scale, out, G, R, D)) return -1;
+    if (!args_ok(x, w_u8, scale, out, M, G, R, D)) return -1;
     if (workspace != nullptr && use_bigm(M, splitk)) {
         const int rc = run_bigm(x, w_u8, scale, out, workspace, workspace_bytes, M, G, R, D, splitk, stream);
         if (rc >= 0) return rc;

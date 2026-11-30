@@ -15,6 +15,7 @@ namespace sm80_common {
 static inline int aligned_sm_count(int dev) {
     int sm = 0;
     if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm <= 0) {
+        (void)cudaGetLastError();  // do not let a later launch check report this query's error
         return 108;
     }
     return (sm >= 16) ? (sm & ~3) : sm;
