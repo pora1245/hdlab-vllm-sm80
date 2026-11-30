@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Apply Apache-2.0 SM80 optimization patches idempotently onto a vLLM site-packages tree.
 # Usage: apply_sm80_patches.sh [SITE_PACKAGES]
 set -euo pipefail
@@ -20,7 +21,12 @@ if ! grep -q "_decode_e8m0_scales_bf16_triton" "$SP/vllm/v1/attention/ops/rocm_a
         "$SP/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py.orig"
 fi
 if [ -f "$SP/vllm/models/deepseek_v4_1/amd/rocm.py" ]; then
-  (cd "$SP" && (patch -p1 -N --dry-run < "$DIR/deepinfer_sm80_rocm.patch" >/dev/null 2>&1 && patch -p1 -N < "$DIR/deepinfer_sm80_rocm.patch" || true))
+  (
+    cd "$SP" || exit
+    if patch -p1 -N --dry-run < "$DIR/deepinfer_sm80_rocm.patch" >/dev/null 2>&1; then
+      patch -p1 -N < "$DIR/deepinfer_sm80_rocm.patch" || true
+    fi
+  )
   rm -f "$SP/vllm/models/deepseek_v4_1/amd/rocm.py.orig"
 fi
 python3 "$DIR/patch_attn_splitk.py" "$SP/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py"

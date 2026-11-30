@@ -1,6 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
 CXX ?= g++
-CXXFLAGS ?= -O3 -std=c++20 -fPIC -shared -pthread
-LDFLAGS ?= -luring -ldl
+CXXFLAGS ?= -O3 -std=c++20 -fPIC -shared -pthread -Wall -Wextra
+LDFLAGS ?= -ldl
 TARGET ?= libengram_nvme.so
 
 all: $(TARGET)

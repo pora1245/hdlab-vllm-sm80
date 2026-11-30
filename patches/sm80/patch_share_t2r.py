@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Share the per-token request map across attention groups (gpu_model_runner.py, hybrid/dspark_proposer.py).
 
 CommonAttentionMetadata.token_to_req_indices() builds the token -> request index map from query_start_loc (a few

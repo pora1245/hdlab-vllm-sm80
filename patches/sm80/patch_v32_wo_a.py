@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """dsv41 v32: wo_a as an FP8 grouped GEMM (dsv41_wo_a.py) in the Ampere attention's _o_proj for <= 16 tokens. The FP8
 codes are recovered exactly from the bf16 weight (power-of-two 32x32 scales) and the output is written in wo_b's
 [t, g*r] layout (no flatten copy). DSV41_WO_A_FP8=0 = stock einsum.

@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <algorithm>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 #include "layout.h"
+#include "bfly_codec.h"
 
 using BF = __nv_bfloat16;
 using Gen = unsigned long long;
@@ -77,6 +81,11 @@ struct Workspace {
     Flag sag_ready[ranks];
     Flag sag_done[ranks];
     alignas(128) uint4 small_ag[ranks][8192];
+    // 2-hop sentinel butterfly (butterfly.cuh), outside the union on purpose: nothing else ever
+    // writes here. A mapped host page carries the four ranks' phase tickets.
+    alignas(128) uint4 bfly_slot[2][2][bfly::max_vecs];  // [hop][call parity][packet], 320 KiB
+    alignas(128) Gen bfly_epoch;  // even ticket of the current call
+    unsigned bfly_active;
 };
 struct Peers {
     Workspace* ptr[ranks];
@@ -240,6 +249,7 @@ static cudaError_t ship(const void* src, int src_device, void* dst, int dst_devi
 }
 
 static void q8_host_state_erase(void* ptr);
+static cudaError_t bfly_host_state_erase(void* ptr);
 
 extern "C" {
 const char* pcie_error(int error) { return cudaGetErrorString(static_cast<cudaError_t>(error)); }
@@ -256,6 +266,7 @@ int pcie_alloc(void** ptr, size_t bytes) {
 }
 int pcie_free(void* ptr) {
     q8_host_state_erase(ptr);
+    CHECK(bfly_host_state_erase(ptr));
     return cudaFree(ptr);
 }
 int pcie_export(void* ptr, cudaIpcMemHandle_t* handle) { return cudaIpcGetMemHandle(handle, ptr); }
@@ -2355,6 +2366,7 @@ extern "C" int pcie_v2(void* const* pointers, int rank, int mode, int count,
 }
 
 #include "ce_gap.cuh"
+#include "butterfly.cuh"
 
 
 // --- Fast single-kernel IPC collectives for small DSpark / Engram / Greedy tensors ---

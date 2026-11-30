@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Idempotently wire Apache-2.0 /opt/pcie-ar (pcie_ar.py + libpcie_ar.so) into
 vllm/distributed/device_communicators/cuda_communicator.py.
 
@@ -15,7 +16,11 @@ that code would run moe_sum on `moe_out` [M, topk, 5120] into `output` [M, 5120]
 None when every top-k slot is summed). `output` must reach `comm.all_reduce` untouched: no
 copy and no in-place update in between. A `+ shared_out` on the way goes through
 `pcie.moe_epilogue_add_shared(comm, output, shared_out)` (True = skip the add); anything else
-that needs the dense sum first calls `pcie.moe_epilogue_flush(comm)`."""
+that needs the dense sum first calls `pcie.moe_epilogue_flush(comm)`.
+
+Opt-in 2-hop butterfly (HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS > 0, default 0): BF16 [M, 5120] with
+M <= that gate is reduced by `pcie_ce.all_reduce_butterfly` after the defer and gather-only
+hooks and CE window, only when FlashInfer selected TRUE_RING for this shape."""
 from pathlib import Path
 
 p = Path(
@@ -32,6 +37,26 @@ moe_hook = moe_anchor + """        if getattr(self, "_hdlab_moe_epilogue", None)
             if _hdlab_moe_out is not None:
                 return _hdlab_moe_out
 """
+
+# Upgrade either the incumbent CE hook or the Wave 1 pre-CE butterfly hook.
+ce_anchor = """            if pcie_ce.supports(input_):
+                return pcie_ce.all_reduce(input_)
+"""
+old_bfly_dispatch = """            if pcie_ce.supports_butterfly(input_):
+                return pcie_ce.all_reduce_butterfly(input_)
+"""
+
+ring_anchor = """        fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
+        if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+            return fi_pcie_ipc_ar_comm.all_reduce(input_)
+"""
+ring_dispatch = ring_anchor.replace("            return fi_pcie_ipc_ar_comm.all_reduce(input_)", """            supports_butterfly = getattr(pcie_ce, "supports_butterfly", None)
+            if supports_butterfly is not None and supports_butterfly(input_):
+                select = getattr(fi_pcie_ipc_ar_comm.workspace, "tuned_launch_config", None)
+                config = select(input_) if select is not None else None
+                if getattr(getattr(config, "variant", None), "name", None) == "TRUE_RING":
+                    return pcie_ce.all_reduce_butterfly(input_)
+            return fi_pcie_ipc_ar_comm.all_reduce(input_)""")
 
 if "pcie_ce_ar_comm" in src:
     changed = False
@@ -72,9 +97,17 @@ if "pcie_ce_ar_comm" in src:
         assert src.count(moe_anchor) == 1, "all_reduce anchor not found"
         src = src.replace(moe_anchor, moe_hook, 1)
         changed = True
+    if old_bfly_dispatch in src:
+        src = src.replace(old_bfly_dispatch, "", 1)
+        changed = True
+    if ring_dispatch not in src:
+        assert src.count(ring_anchor) == 1, "FlashInfer dispatch anchor not found"
+        src = src.replace(ring_anchor, ring_dispatch, 1)
+        changed = True
     if changed:
         p.write_text(src)
-        print("Patched existing cuda_communicator.py with HDLAB defer/gather-only/MoE-epilogue AR hooks!")
+        print("Patched existing cuda_communicator.py with HDLAB defer/gather-only/MoE-epilogue/"
+              "butterfly AR hooks!")
     else:
         print("cuda_communicator.py already patched")
     raise SystemExit(0)
@@ -145,11 +178,7 @@ init_block = '''
 '''
 src = src.replace(a2, a2 + init_block, 1)
 
-a3 = """        fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
-        if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
-            return fi_pcie_ipc_ar_comm.all_reduce(input_)
-"""
-assert src.count(a3) == 1, "anchor 3 not found"
+assert src.count(ring_anchor) == 1, "FlashInfer dispatch anchor not found"
 ar_dispatch = """        pcie_ce = self.pcie_ce_ar_comm
         if pcie_ce is not None:
             if getattr(self, "_hdlab_defer_ar_active", False) and pcie_ce.supports(input_):
@@ -161,12 +190,10 @@ ar_dispatch = """        pcie_ce = self.pcie_ce_ar_comm
                 return pcie_ce.all_reduce_gather_only(input_)
             if getattr(self, "_hdlab_gather_only_fired", False):
                 raise RuntimeError("Unexpected second AllReduce before fused q8_unpack consumed pending gather buffer")
-            if pcie_ce.supports(input_):
-                return pcie_ce.all_reduce(input_)
-            if pcie_ce.supports_small_f32(input_):
+""" + ce_anchor + """            if pcie_ce.supports_small_f32(input_):
                 return pcie_ce.all_reduce_small_f32(input_)
 """
-src = src.replace(a3, ar_dispatch + a3, 1)
+src = src.replace(ring_anchor, ar_dispatch + ring_dispatch, 1)
 
 assert src.count(moe_anchor) == 1, "all_reduce anchor not found"
 src = src.replace(moe_anchor, moe_hook, 1)

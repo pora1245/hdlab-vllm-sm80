@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Adapted from HalfVulpes/Deepinfer-SM80 @2a828fc, patches/vllm-sm80-deepinfer.patch (Apache-2.0):
 # sparse-attention decode hunks (17 of the 18 apply; the build tolerates the rejected one and checks the key function landed).
 # Applied with `patch -p1` from the image's site-packages directory.

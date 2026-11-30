@@ -492,7 +492,7 @@ def _decode_cu_count() -> int:
     _rocm_ir_p = VLLM / "models/deepseek_v4_1/amd/rocm.py"
     if _rocm_ir_p.exists():
         _sr = _rocm_ir_p.read_text()
-        if "_hdlab_skip_inv_rope" not in _sr:
+        if 'skip_inv_rope=bool(getattr(self, "_hdlab_skip_inv_rope", False))' not in _sr:
             _old_op = """        z = rocm_inv_rope_einsum(
             self.rotary_emb,
             o,
@@ -518,7 +518,7 @@ def _decode_cu_count() -> int:
     _amp_ir_p = VLLM / "models/deepseek_v4_1/ampere/ampere_sparse.py"
     if _amp_ir_p.exists():
         _sa = _amp_ir_p.read_text()
-        if "_hdlab_skip_inv_rope" not in _sa:
+        if 'o_ref = o if getattr(self, "_hdlab_skip_inv_rope", False) else' not in _sa:
             _old_amp_ir = "                o_ref = _fused_inverse_rope_gptj(o, positions, self.rotary_emb.cos_sin_cache, self.rope_head_dim)"
             _new_amp_ir = "                o_ref = o if getattr(self, \"_hdlab_skip_inv_rope\", False) else _fused_inverse_rope_gptj(o, positions, self.rotary_emb.cos_sin_cache, self.rope_head_dim)"
             if _sa.count(_old_amp_ir) == 1:
@@ -2852,6 +2852,35 @@ def _hdlab_get_router_lib():
         if s.count(init_decl) != 1 or s.count(call_ws) != 1:
             raise ValueError("Missing W7-v2 router workspace anchor in moe_runner.py")
         s = s.replace(init_decl, init_decl + cached_ws_decl, 1).replace(call_ws, cached_ws, 1)
+
+    # Logical ids remain valid for the MoE consumers through the folded map.
+    # Capture and replay use select_experts so their side effects run once.
+    eplb_guard = '            and getattr(self.router, "eplb_state", None) is None'
+    prior_guard = '''            and (getattr(self.router, "eplb_state", None) is None
+                 or getattr(self.router.eplb_state, "hdlab_logical_ids", False))'''
+    logical_guard = '''            and (getattr(self.router, "eplb_state", None) is None
+                 or (getattr(self.router.eplb_state, "hdlab_logical_ids", False)
+                     and getattr(self.router, "capture_fn", None) is None
+                     and getattr(self.router, "_routing_replay_out", None) is None))'''
+    if logical_guard not in s:
+        old_guard = prior_guard if prior_guard in s else eplb_guard
+        if s.count(old_guard) != 1:
+            raise ValueError("Missing bounded EPLB router guard in moe_runner.py")
+        s = s.replace(old_guard, logical_guard)
+    routed = "                            _hdlab_fused_routing = (_tw, _ti, _bm, _si, _ei, _np)"
+    marker = "# HDLAB_EPLB_LOGICAL_ROUTER: ids stay logical; count them per slot."
+    state_present = 'if getattr(self.router, "eplb_state", None) is not None:'
+    if marker not in s:
+        if s.count("                        if _rrc == 0:\n" + routed) != 1:
+            raise ValueError("Missing bounded EPLB router success branch in moe_runner.py")
+        s = s.replace(routed, f"""                            {state_present}
+                                {marker}
+                                from vllm.distributed.eplb.hdlab_dsv41 import record_loads
+                                record_loads(self.router.eplb_state, _ti)
+""" + routed, 1)
+    else:
+        s = s.replace("if self.router.eplb_state is not None:\n                                " + marker,
+                      state_present + "\n                                " + marker)
     if s != original_runner:
         mr_p.write_text(s)
-        print("Patched moe_runner.py for cached fused router workspace and top-k dispatch")
+        print("Patched moe_runner.py for the cached fused router, top-k dispatch and logical-id EPLB")

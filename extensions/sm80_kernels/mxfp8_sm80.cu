@@ -1920,8 +1920,83 @@ constexpr ShapePlans tuned_shapes[] = {
                   {31, 1, 31}, {32, 1, 32}, {31, 1, 31}, {33, 1, 33}}, nullptr},
 };
 
+// Explicit M ranges for the 108/110-SM ranks,
+// checked before tuned_shapes. Each row is the winner of paired CUDA Graph replays on a
+// native 108-SM GPU against the plan it replaces (three processes of 31 trials, outputs
+// within 2e-2 of the replaced plan). Within a range, the new tile and the replaced tile
+// keep the M-block counts they had at the measured M, so each launch grid matches the
+// measured one. Comments give the replaced cfg/split and the change per call.
+struct SmallSmRange {
+    int k, n;
+    int m_lo, m_hi;
+    DecodePlan plan;
+    bool tune;  // outside the M=128 bucket and the DSpark rows
+};
+
+constexpr SmallSmRange small_sm_ranges[] = {
+    // M=128 bucket. On 97..128, BM=48 tiles span three M blocks and BM=64/80 tiles two.
+    {5120, 1792, 97, 128, {7, 5, 26}, false},     // 7/3: -9.6 us
+    {1280, 8192, 97, 128, {34, 1, 34}, false},    // 35/1: -2.4 us
+    {2048, 5120, 97, 128, {38, 1, 38}, false},    // 36/1: -2.8 us (cfg 38 costs +21 us at M=160/192)
+    {5120, 1152, 97, 128, {7, 4, 3}, false},      // 9/4: -3.8 us
+    {1280, 4096, 97, 128, {41, 1, 41}, false},    // 43/1: -3.3 us
+    {6144, 25600, 97, 128, {33, 1, 33}, false},   // 31/1: -61 us
+    // DSpark 5120x15360 input projection (eager, any M). M 17..32 and 49..64 stay generic.
+    {15360, 5120, 1, 8, {17, 6, 2}, false},       // 2/6: -23 us
+    {15360, 5120, 9, 16, {21, 4, 2}, false},      // 2/6: -26 us
+    {15360, 5120, 33, 48, {7, 5, 7}, false},      // 7/6: -33 us
+    {15360, 5120, 65, 96, {11, 5, 9}, false},     // 9/3: -97 us
+    {15360, 5120, 97, 128, {8, 4, 9}, false},     // 9/3: -79 us
+    {15360, 5120, 129, 160, {8, 8, 9}, false},    // 9/2: -114 us
+    {15360, 5120, 161, 192, {11, 4, 9}, false},   // 9/2: -121 us
+    // HDLAB_MXFP8_SMALL_SM_TUNE rows.
+    {5120, 1792, 1, 8, {17, 8, 18}, true},        // 18/8: -2.1 us
+    {5120, 1792, 9, 16, {1, 6, 18}, true},        // 1/8: -2.9 us
+    {5120, 1792, 145, 160, {4, 3, 26}, true},     // 7/3: -2.6 us
+    {1280, 8192, 9, 16, {2, 1, 2}, true},         // 0/1: -1.7 us
+    {1280, 4096, 9, 16, {0, 1, 0}, true},         // 18/1: -1.9 us
+    {6144, 25600, 161, 192, {32, 1, 32}, true},   // 33/1: -31 us
+};
+
+constexpr bool small_sm_ranges_valid() {
+    constexpr size_t count = sizeof(small_sm_ranges) / sizeof(small_sm_ranges[0]);
+    for (size_t i = 0; i < count; ++i) {
+        const SmallSmRange& a = small_sm_ranges[i];
+        if (a.m_lo < 1 || a.m_lo > a.m_hi || a.m_hi > 192 || a.plan.splits < 1 || a.plan.splits > 16)
+            return false;
+        for (size_t j = i + 1; j < count; ++j) {
+            const SmallSmRange& b = small_sm_ranges[j];
+            if (a.k == b.k && a.n == b.n && a.m_lo <= b.m_hi && b.m_lo <= a.m_hi) return false;
+        }
+    }
+    return true;
+}
+static_assert(small_sm_ranges_valid(), "Small-SM rows need disjoint M ranges within 1..192");
+
+static bool env_default_on(const char* name) {
+    const char* value = std::getenv(name);
+    return !value || std::strcmp(value, "0") != 0;
+}
+
+// HDLAB_MXFP8_SMALL_SM_M128 (read once per process, default on): "0" disables every row
+// above and restores the previous small-SM plans. HDLAB_MXFP8_SMALL_SM_TUNE (default on):
+// "0" disables only the rows marked tune.
+static const DecodePlan* small_sm_range_plan(int m, int n, int k) {
+    static const bool rows = env_default_on("HDLAB_MXFP8_SMALL_SM_M128");
+    static const bool tune_rows = rows && env_default_on("HDLAB_MXFP8_SMALL_SM_TUNE");
+    if (!rows) return nullptr;
+    for (const auto& row : small_sm_ranges) {
+        if (row.k == k && row.n == n && m >= row.m_lo && m <= row.m_hi)
+            return row.tune && !tune_rows ? nullptr : &row.plan;
+    }
+    return nullptr;
+}
+
 static const DecodePlan* tuned_plan(int m, int n, int k, int sm_count) {
     if (m <= 0 || m > 192) return nullptr;
+    if (sm_count == 108 || sm_count == 110) {
+        if (const DecodePlan* plan = small_sm_range_plan(m, n, k)) return plan;
+    }
     for (const auto& shape : tuned_shapes) {
         if (shape.k != k || shape.n != n) continue;
         if (sm_count < 120 && m > 32 && shape.small_sm) {

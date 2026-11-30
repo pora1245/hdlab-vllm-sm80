@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Greedy decode without the full-logits all-gather (vllm/v1/worker/gpu_model_runner.py).
 
 Every step the runner gathered the target model's vocab-parallel logits across TP ranks ([tokens, 129,280], ~290 us

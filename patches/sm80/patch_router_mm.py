@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Route GateLinear's sm_80 cuBLAS tier through dsv41_router_mm for M <= 64 (vllm/.../router/gate_linear.py).
 DSV41_ROUTER_MM=0 = stock. usage: patch_router_mm.py <gate_linear.py>"""
 import sys

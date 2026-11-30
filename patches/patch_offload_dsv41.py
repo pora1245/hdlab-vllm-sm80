@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Idempotently patch vLLM's native OffloadingConnector for DeepSeek-V4.1 hybrid KV caches.
 
 DeepSeek-V4.1 registers multiple KV cache groups wrapped in UniformTypeKVCacheSpecs:
@@ -29,75 +30,7 @@ VLLM = Path("/usr/local/lib/python3.12/dist-packages/vllm")
 # ---------------------------------------------------------------------------
 cfg_p = VLLM / "distributed/kv_transfer/kv_connector/v1/offloading/config.py"
 src = cfg_p.read_text()
-if "HDLAB_DSV41_OFFLOAD" not in src:
-    old_imp = """from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    FullAttentionSpec,"""
-    new_imp = """from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    CircularBufferSpec,
-    FullAttentionSpec,"""
-    assert src.count(old_imp) == 1, "config.py import anchor not found"
-    src = src.replace(old_imp, new_imp, 1)
-
-    old_imp2 = """    SlidingWindowSpec,
-    iter_layer_specs,
-)"""
-    new_imp2 = """    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    iter_layer_specs,
-)
-
-
-def _is_circular_buffer_spec(spec: KVCacheSpec) -> bool:
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        return isinstance(spec.first_spec, CircularBufferSpec)
-    return isinstance(spec, CircularBufferSpec)"""
-    assert src.count(old_imp2) == 1, "config.py import2 anchor not found"
-    src = src.replace(old_imp2, new_imp2, 1)
-
-    old_div = """    _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
-    for group in groups:
-        assert group.tokens_per_block % tokens_per_hash == 0, (
-            f"tokens_per_block={group.tokens_per_block} not divisible by "
-            f"tokens_per_hash={tokens_per_hash}. "
-            f"Hybrid models (e.g. Mamba+Attention) need "
-            f"--enable-prefix-caching to align block sizes."
-        )"""
-    new_div = """    # HDLAB_DSV41_OFFLOAD: skip non-prefix-cacheable CircularBufferSpec scratch groups
-    _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
-    for group, raw_group in zip(groups, kv_cache_config.kv_cache_groups):
-        if _is_circular_buffer_spec(raw_group.kv_cache_spec):
-            continue
-        assert group.tokens_per_block % tokens_per_hash == 0, (
-            f"tokens_per_block={group.tokens_per_block} not divisible by "
-            f"tokens_per_hash={tokens_per_hash}. "
-            f"Hybrid models (e.g. Mamba+Attention) need "
-            f"--enable-prefix-caching to align block sizes."
-        )"""
-    assert src.count(old_div) == 1, "config.py divisibility anchor not found"
-    src = src.replace(old_div, new_div, 1)
-
-    old_rep = """    replicated_layout = (
-        vllm_config.model_config.use_mla
-        # Exact type: fail closed on wrappers and sliding-window variants.
-        and type(single_group_spec) is MLAAttentionSpec
-        # Page accounting: one MLA page per layer, no packed/mixed rows.
-        and worker_kv_bytes_per_block > 0
-        and worker_kv_bytes_per_block
-        == single_group_spec.page_size_bytes
-        * len(kv_cache_config.kv_cache_groups[0].layer_names)
-        # Safe MVP boundary: TP-only, no other parallel axes.
-        and parallel_config.tensor_parallel_size > 1
-        and parallel_config.pipeline_parallel_size == 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
-        and parallel_config.world_size == parallel_config.tensor_parallel_size
-        # Shared /dev/shm mmap layout is single-node mp only.
-        and parallel_config.distributed_executor_backend == "mp"
-        and parallel_config.nnodes_within_dp == 1
-    )"""
-    new_rep = """    _hf_model_type = str(
+new_rep = """    _hf_model_type = str(
         getattr(vllm_config.model_config.hf_text_config, "model_type", "") or ""
     )
     _mla_spec_names = (
@@ -144,21 +77,131 @@ def _is_circular_buffer_spec(spec: KVCacheSpec) -> bool:
         and parallel_config.distributed_executor_backend == "mp"
         and parallel_config.nnodes_within_dp == 1
     )"""
-    assert src.count(old_rep) == 1, "config.py replicated_layout anchor not found"
+if "HDLAB_DSV41_OFFLOAD" not in src:
+    old_imp = """from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    FullAttentionSpec,"""
+    new_imp = """from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    CircularBufferSpec,
+    FullAttentionSpec,"""
+    if src.count(old_imp) != 1:
+        raise SystemExit("config.py import anchor not found")
+    src = src.replace(old_imp, new_imp, 1)
+
+    old_imp2 = """    SlidingWindowSpec,
+    iter_layer_specs,
+)"""
+    new_imp2 = """    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    iter_layer_specs,
+)
+
+
+def _is_circular_buffer_spec(spec: KVCacheSpec) -> bool:
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return isinstance(spec.first_spec, CircularBufferSpec)
+    return isinstance(spec, CircularBufferSpec)"""
+    if src.count(old_imp2) != 1:
+        raise SystemExit("config.py import2 anchor not found")
+    src = src.replace(old_imp2, new_imp2, 1)
+
+    old_div = """    _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+    for group in groups:
+        assert group.tokens_per_block % tokens_per_hash == 0, (
+            f"tokens_per_block={group.tokens_per_block} not divisible by "
+            f"tokens_per_hash={tokens_per_hash}. "
+            f"Hybrid models (e.g. Mamba+Attention) need "
+            f"--enable-prefix-caching to align block sizes."
+        )"""
+    new_div = """    # HDLAB_DSV41_OFFLOAD: skip non-prefix-cacheable CircularBufferSpec scratch groups
+    _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+    for group, raw_group in zip(groups, kv_cache_config.kv_cache_groups):
+        if _is_circular_buffer_spec(raw_group.kv_cache_spec):
+            continue
+        assert group.tokens_per_block % tokens_per_hash == 0, (
+            f"tokens_per_block={group.tokens_per_block} not divisible by "
+            f"tokens_per_hash={tokens_per_hash}. "
+            f"Hybrid models (e.g. Mamba+Attention) need "
+            f"--enable-prefix-caching to align block sizes."
+        )"""
+    if src.count(old_div) != 1:
+        raise SystemExit("config.py divisibility anchor not found")
+    src = src.replace(old_div, new_div, 1)
+
+    old_rep = """    replicated_layout = (
+        vllm_config.model_config.use_mla
+        # Exact type: fail closed on wrappers and sliding-window variants.
+        and type(single_group_spec) is MLAAttentionSpec
+        # Page accounting: one MLA page per layer, no packed/mixed rows.
+        and worker_kv_bytes_per_block > 0
+        and worker_kv_bytes_per_block
+        == single_group_spec.page_size_bytes
+        * len(kv_cache_config.kv_cache_groups[0].layer_names)
+        # Safe MVP boundary: TP-only, no other parallel axes.
+        and parallel_config.tensor_parallel_size > 1
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.world_size == parallel_config.tensor_parallel_size
+        # Shared /dev/shm mmap layout is single-node mp only.
+        and parallel_config.distributed_executor_backend == "mp"
+        and parallel_config.nnodes_within_dp == 1
+    )"""
+
+    if src.count(old_rep) != 1:
+        raise SystemExit("config.py replicated_layout anchor not found")
     src = src.replace(old_rep, new_rep, 1)
 
-    cfg_p.write_text(src)
     print("Patched offloading/config.py for DeepSeek-V4.1 CircularBufferSpec + replicated_layout")
 else:
     print("offloading/config.py already patched")
+
+# Apply on both fresh and previously patched installations.
+old_sizes = "{group.tokens_per_block for group in groups}"
+new_sizes = """{
+            group.tokens_per_block
+            for group, raw in zip(groups, kv_cache_config.kv_cache_groups)
+            if not _is_circular_buffer_spec(raw.kv_cache_spec)
+        }"""
+layout_start = '    _mla_spec_names = ('
+layout_end = '    replicated_layout = ('
+# Hybrid dedup depends on the model's actual replicated latent representation.
+# A per-rank head count of one alone says nothing about replication.
+new_layout = """    _non_cb_specs = [
+        spec for group in kv_cache_config.kv_cache_groups
+        if not _is_circular_buffer_spec(group.kv_cache_spec)
+        for spec in iter_layer_specs(group.kv_cache_spec)
+    ]
+    _all_non_cb_replicated_mla = (
+        _hf_model_type == "deepseek_v41"
+        and bool(_non_cb_specs)
+        and all(
+            type(spec) in (MLAAttentionSpec, SlidingWindowMLASpec, SlidingWindowSpec)
+            and spec.num_kv_heads == 1 and spec.page_size_bytes > 0
+            for spec in _non_cb_specs
+        )
+    )
+"""
+if new_layout not in src:
+    if src.count(layout_start) != 1 or src.count(layout_end) != 1:
+        raise SystemExit("missing or ambiguous replicated layout anchor")
+    start = src.index(layout_start)
+    end = src.index(layout_end, start)
+    if src[start:end] != new_rep[new_rep.index(layout_start):new_rep.index(layout_end)]:
+        raise SystemExit("unexpected replicated layout expression")
+    src = src[:start] + new_layout + src[end:]
+if new_sizes not in src:
+    if src.count(old_sizes) != 1:
+        raise SystemExit("missing or ambiguous offload block size anchor")
+    src = src.replace(old_sizes, new_sizes)
 
 # ---------------------------------------------------------------------------
 # 2. offloading/scheduler.py
 # ---------------------------------------------------------------------------
 sch_p = VLLM / "distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py"
 s = sch_p.read_text()
-if "HDLAB_DSV41_OFFLOAD" not in s:
-    replacements = [
+replacements = [
         (
             """from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
@@ -444,10 +487,13 @@ def get_sliding_window_size_in_chunks(
             "_build_store_jobs emit skip",
         ),
     ]
-    for old, new, label in replacements:
-        assert s.count(old) == 1, f"scheduler.py anchor failed: {label} (count={s.count(old)})"
-        s = s.replace(old, new, 1)
+for old, new, label in replacements:
+    if s.count(new) == 1 and old not in s.replace(new, "", 1):
+        continue
+    if s.count(old) != 1 or new in s:
+        raise SystemExit(f"scheduler.py missing or ambiguous anchor: {label}")
+    s = s.replace(old, new, 1)
+if cfg_p.read_text() != src:
+    cfg_p.write_text(src)
+if s != sch_p.read_text():
     sch_p.write_text(s)
-    print("Patched offloading/scheduler.py for DeepSeek-V4.1 CircularBufferSpec skip_offload")
-else:
-    print("offloading/scheduler.py already patched")

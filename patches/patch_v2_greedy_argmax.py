@@ -13,6 +13,7 @@ a 16-byte-aligned [M, 4] float32 buffer (<= 3 KiB at M=192) that automatically r
 through pcie_small_ag_lastdim (~20 us, CUDA-Graph safe), and resolves global argmax
 with exact smallest-token-id tie-breaking (100% identical to full-logits argmax).
 """
+import hashlib
 from pathlib import Path
 
 VLLM = Path("/usr/local/lib/python3.12/dist-packages/vllm")
@@ -144,11 +145,16 @@ def greedy_verify_from_argmax(
 
 
 def _get_vocab_start(head) -> int | None:
+    # The added slice can be empty on just some ranks. Use the global
+    # vocabulary sizes so all ranks choose the same collective.
+    org_size = getattr(head, "org_vocab_size", None)
+    if org_size is None or getattr(head, "num_embeddings", None) != org_size:
+        return None
+    si = getattr(head, "shard_indices", None)
+    if si is not None:
+        return int(si.org_vocab_start_index)
     if hasattr(head, "vocab_start_index"):
         return int(head.vocab_start_index)
-    si = getattr(head, "shard_indices", None)
-    if si is not None and getattr(si, "num_added_elements", 0) == 0:
-        return int(si.org_vocab_start_index)
     return None
 
 
@@ -205,19 +211,22 @@ def can_use_tp_local_greedy(runner, input_batch, grammar_output) -> bool:
         return False
     return True
 '''
-helper_p.write_text(helper_src)
-print("Wrote", helper_p)
+# SHA-256 of the helper shipped in v8. Refuse to overwrite local edits.
+if helper_p.exists():
+    installed = helper_p.read_bytes()
+    if (installed != helper_src.encode() and hashlib.sha256(installed).hexdigest()
+            != "5798504687ea3b0fa02e76524c4c7eafe29d511aa0c6c9f25c3a9a1d03415a9b"):
+        raise SystemExit("unexpected hdlab_tp_greedy.py contents")
 
 # ---------------------------------------------------------------------------
 # 2. Patch V2 model_runner.py sample() to use TP-local greedy argmax
 # ---------------------------------------------------------------------------
 mr_p = VLLM / "v1/worker/gpu/model_runner.py"
 s_mr = mr_p.read_text()
-if "HDLAB_V2_GREEDY_ARGMAX" not in s_mr:
-    old_sample_start = """        shard_metadata = None
+old_sample_start = """        shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:"""
-    new_sample_start = """        # HDLAB_V2_GREEDY_ARGMAX: skip [M, 129280] full-vocab AllGather on greedy batches
+new_sample_start = """        # HDLAB_V2_GREEDY_ARGMAX: skip [M, 129280] full-vocab AllGather on greedy batches
         from vllm.v1.worker.gpu.sample.hdlab_tp_greedy import (
             _get_vocab_start as _hdlab_get_vstart,
             can_use_tp_local_greedy as _hdlab_can_tp_greedy,
@@ -280,7 +289,9 @@ if "HDLAB_V2_GREEDY_ARGMAX" not in s_mr:
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:"""
-    assert s_mr.count(old_sample_start) == 1, "model_runner.py sample() start anchor not found"
+if s_mr.count(new_sample_start) != 1:
+    if "HDLAB_V2_GREEDY_ARGMAX" in s_mr or s_mr.count(old_sample_start) != 1:
+        raise SystemExit("missing or ambiguous model_runner.py greedy sampling anchor")
     s_mr = s_mr.replace(old_sample_start, new_sample_start, 1)
     mr_p.write_text(s_mr)
     print("Patched v1/worker/gpu/model_runner.py for TP-local greedy argmax")
@@ -293,8 +304,7 @@ else:
 # ---------------------------------------------------------------------------
 ds_p = VLLM / "v1/worker/gpu/spec_decode/dspark/speculator.py"
 s_ds = ds_p.read_text()
-if "HDLAB_V2_GREEDY_ARGMAX" not in s_ds:
-    old_ds = """        # Draft-vocab logits; sampled ids are remapped to target vocab below.
+old_ds = """        # Draft-vocab logits; sampled ids are remapped to target vocab below.
         base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
@@ -319,7 +329,7 @@ if "HDLAB_V2_GREEDY_ARGMAX" not in s_ds:
             )
             self.draft_tokens[:num_reqs, i] = draft_sampled_i
             prev = draft_sampled_i"""
-    new_ds = """        # HDLAB_V2_GREEDY_ARGMAX: when greedy (draft_logits is None), keep base_logits
+new_ds = """        # HDLAB_V2_GREEDY_ARGMAX: when greedy (draft_logits is None), keep base_logits
         # and markov_w2 sharded per TP rank, and gather only 16B/row (max_val, max_id)
         # via pcie_small_ag_lastdim (~20 us, CUDA-Graph safe).
         from vllm.v1.worker.gpu.sample.hdlab_tp_greedy import (
@@ -398,9 +408,30 @@ if "HDLAB_V2_GREEDY_ARGMAX" not in s_ds:
                 )
                 self.draft_tokens[:num_reqs, i] = draft_sampled_i
                 prev = draft_sampled_i"""
-    assert s_ds.count(old_ds) == 1, "dspark/speculator.py _sample_sequential anchor not found"
-    s_ds = s_ds.replace(old_ds, new_ds, 1)
-    ds_p.write_text(s_ds)
-    print("Patched dspark/speculator.py for TP-local greedy draft argmax")
-else:
-    print("dspark/speculator.py already patched")
+# v8.2: the TP-local draft replaces logits_processor(markov_w2, embed) with a plain
+# F.linear on the weight slice; take that path only when the processor adds
+# nothing (scale 1, no soft cap, head in the weight dtype). Applied to fresh and
+# to already patched trees alike.
+_DRAFT_GUARD_OLD = """            and hasattr(self.model, "logits_processor")
+            and getattr(self.model, "draft_id_to_target_id", None) is None
+        )
+        confidence_markov_embeds = []"""
+_DRAFT_GUARD_NEW = """            and hasattr(self.model, "logits_processor")
+            and getattr(self.model, "draft_id_to_target_id", None) is None
+            # HDLAB_TP_DRAFT_HEAD_GUARD: the local bias below is a plain F.linear
+            # in the weight dtype, so the head path it replaces must add nothing.
+            and getattr(self.model.logits_processor, "scale", 1.0) == 1.0
+            and getattr(self.model.logits_processor, "soft_cap", None) is None
+            and not getattr(self.model.logits_processor, "logits_as_input", False)
+            and getattr(self.model.logits_processor, "head_dtype", None)
+            in (None, _w2_weight.dtype)
+        )
+        confidence_markov_embeds = []"""
+new_ds_guarded = new_ds.replace(_DRAFT_GUARD_OLD, _DRAFT_GUARD_NEW)
+if s_ds.count(new_ds_guarded) != 1:
+    old = new_ds if "HDLAB_V2_GREEDY_ARGMAX" in s_ds else old_ds
+    if s_ds.count(old) != 1:
+        raise SystemExit("missing or ambiguous speculator.py greedy draft anchor")
+    ds_p.write_text(s_ds.replace(old, new_ds_guarded, 1))
+if not helper_p.exists() or helper_p.read_text() != helper_src:
+    helper_p.write_text(helper_src)

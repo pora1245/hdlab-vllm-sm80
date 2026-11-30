@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """dsv41: fused mHC post + delayed pre for small batches on sm80 (ds41-patches/dsv41_mhc_fused.py).
 
 Per sublayer boundary upstream runs mhc_post + hc_prenorm_gemm + mhc_pre_big_fuse_with_norm (~24 us at 6 tokens,

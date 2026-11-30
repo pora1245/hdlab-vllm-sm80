@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """dsv41 v36: size two context-length workspaces for this deployment instead of for large multi-request batches.
 
 Both are reserved at max_model_len scale during vLLM's memory profile and share one workspace buffer, so the larger

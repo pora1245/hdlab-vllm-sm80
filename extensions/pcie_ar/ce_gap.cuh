@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // One workspace per rank. A final peer barrier protects every reused buffer,
 // so the first scatter does not depend on a separate generation kernel.
 enum GapMode { gap_serial, gap_streams, gap_pull, gap_graph, gap_batch };
