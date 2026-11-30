@@ -158,11 +158,11 @@ COPY tools/pm_proxy.py /opt/hdlab/tools/pm_proxy.py
 RUN if [ "$ENABLE_PM_EXCLUSIVE" = "1" ]; then \
       command -v patch >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends patch && rm -rf /var/lib/apt/lists/*) && \
       (cd /usr/local/lib/python3.12/dist-packages && \
-        if ! patch -R -p1 --dry-run < /tmp/pm-exclusive.patch >/dev/null 2>&1; then \
+        if ! patch -R -p1 --dry-run --fuzz=0 < /tmp/pm-exclusive.patch >/dev/null 2>&1; then \
           patch -p1 -N --fuzz=0 --no-backup-if-mismatch < /tmp/pm-exclusive.patch; \
         fi) && \
       (cd /usr/local/lib/python3.12/dist-packages && \
-        if ! patch -R -p1 --dry-run < /tmp/anthropic-priority.patch >/dev/null 2>&1; then \
+        if ! patch -R -p1 --dry-run --fuzz=0 < /tmp/anthropic-priority.patch >/dev/null 2>&1; then \
           patch -p1 -N --fuzz=0 --no-backup-if-mismatch < /tmp/anthropic-priority.patch; \
         fi) && \
       python3 -B /tmp/patch_scheduler_pm_offload.py && \
@@ -171,7 +171,7 @@ RUN if [ "$ENABLE_PM_EXCLUSIVE" = "1" ]; then \
         /usr/local/lib/python3.12/dist-packages/vllm/entrypoints/anthropic/protocol.py \
         /usr/local/lib/python3.12/dist-packages/vllm/entrypoints/anthropic/serving.py \
         /opt/hdlab/tools/pm_proxy.py && \
-      python3 -c "from vllm.v1.core.sched.scheduler import Scheduler; from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest as R; assert hasattr(Scheduler, '_init_pm_exclusive') and 'priority' in R.model_fields" && \
+      CUDA_VISIBLE_DEVICES="" python3 -B -c "from vllm.v1.core.sched.scheduler import Scheduler; from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest as R; assert hasattr(Scheduler, '_init_pm_exclusive') and 'priority' in R.model_fields" && \
       printf 'HDLAB_CAP_PM_EXCLUSIVE=1\n' >> /opt/hdlab-capabilities.env; \
     else \
       rm -f /opt/hdlab/tools/pm_proxy.py && \
