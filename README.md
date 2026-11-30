@@ -192,6 +192,8 @@ MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 GPU_DEVICES=0,1,2,3 \
 | `HDLAB_MHC_SMALL_M` | `1` | Small-M mHC kernels |
 | `HDLAB_ROUTER_TOPK_ONLY` | `1` | Top-K-only small-M router |
 | `HDLAB_MXFP8_ASYM_WAVE` | `0` | Asymmetric SM wave tuning |
+| `HDLAB_MXFP8_SMALL_SM_M128` | `1` | Measured MXFP8 decode plans on 100–119-SM ranks: `M=97..128` bucket and DSpark `5120×15360` |
+| `HDLAB_MXFP8_SMALL_SM_TUNE` | `1` | Six more measured 100–119-SM plans at `M ≤ 16` and `M=145..192` (needs `HDLAB_MXFP8_SMALL_SM_M128=1`) |
 | `HDLAB_SM_EPLB` | `auto` | Apply SM weights without forcing EPLB on |
 | `MAX_NUM_BATCHED_TOKENS` | `3072` | Batched token limit |
 | `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` | `128` | Sparse indexer logits cap |
@@ -295,7 +297,7 @@ GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed
 | :--- | :--- | :--- |
 | 1-hop SM P2P push | Not adopted (cross-reviewed) | Concurrent SM stores to three peers fell to `0.68–0.77 GB/s` across all PTX store/fence variants. Fence-free 1-hop sentinel took `19.5 µs` vs `11.9 µs` for the ring. **Deferred (On Hold)** for the 2-hop sentinel butterfly (`M ≤ 6`), which reached `5.0–5.8 µs` at `M=1` and `10.8–11.1 µs` vs `11.9 µs` for the ring at `M=6` in isolation (`58–88 µs/step` ceiling). Launch-shape sensitivity and untested 4-process IPC integration remain. |
 | Sibling memcpy (q8 AR) | Not adopted (cross-reviewed) | `18–23%`, `26%`, and `51%` slower at `M=48`, `192`, and `1024`, respectively. The senders share the PCIe receiver-port link (`3→1` scales `3.0×`). |
-| Asymmetric SM wave formula (`HDLAB_MXFP8_ASYM_WAVE`) | Default `0` (cross-reviewed) | `+0.104–0.110 ms/step` at `c=32`. Shape-selective per-`(M,N,K)` tuning for the `M=128` bucket (`−0.22 to −0.27 ms/step` on 108 SMs) is **Deferred (On Hold)**. |
+| Asymmetric SM wave formula (`HDLAB_MXFP8_ASYM_WAVE`) | Default `0` (cross-reviewed) | `+0.104–0.110 ms/step` at `c=32`. Shape-selective per-`(M,N,K)` plans now apply on 100–119-SM ranks only (`HDLAB_MXFP8_SMALL_SM_M128=1`, `HDLAB_MXFP8_SMALL_SM_TUNE=1`): an `M=97..128` bucket, a DSpark `5120×15360` schedule, and six rows at `M ≤ 16` and `M=145..192`. Paired replay on a 108-SM GPU projects `−0.23 ms/step` at `c=32` and `−0.12 ms/step` at `c=1`; end-to-end serving is not yet measured. 126/128-SM plans are unchanged. |
 | Stream-K Mid-M MoE | Not adopted (cross-reviewed) | At `M ≥ 96`, measured SM tail idle was `1.3–6.5%` (`13.6–21.2 µs`), less than the `5.3–26 µs` fixup plus `13–111 µs` persistent-grid loss in the measured cases. Dense-tile `BM32/64` weight reuse for skewed routing is **Deferred (On Hold)**. |
 | 2-Microbatch Decode TBO | Not adopted (cross-reviewed) | `+3.13 to +4.84 ms/step` at `M=192` and `+6.75 to +9.08 ms/step` at `M=96`. The weight-bandwidth penalty from splitting compute (`+11.8–14.2 ms`) exceeded the `9.36 ms` of hidden AR. |
 | DSpark `K=4` / fixed verification | Not adopted (`K=5` adaptive kept) | `K=4` reduced throughput by `10.4%` at `c=1` and `1.8%` at `c=32`. `adaptive=false` cost `95.9 tok/s` (`6.3%`) at `c=32`. The checkpoint's `dspark_block_size=5` rejects `K=6..8`. |
