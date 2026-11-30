@@ -20,11 +20,8 @@ Relay rules:
 - Upstream connections are pooled (HTTP/1.1 keep-alive). A pooled connection
   that sat idle for PM_PROXY_POOL_IDLE_S, or that the server already closed,
   is dropped before use.
-- A request is retried once, on a new connection, only when a reused pooled
-  connection failed before any response byte and within STALE_RETRY_WINDOW_S
-  of sending: the keep-alive close race. Fresh connections, timeouts and
-  anything after the status line are never retried, so one client request
-  never starts two generations.
+- Only GET, HEAD and OPTIONS can be retried on a stale pooled connection.
+  A generation is submitted once even if its response is lost.
 - Responses are streamed as they arrive (SSE included). A body that the
   upstream cuts short is relayed without its terminator, so the client sees
   the truncation instead of a short "complete" response.
@@ -38,9 +35,11 @@ import json
 import os
 import queue
 import re
-import select
+import selectors
 import socket
 import sys
+import threading
+from contextlib import contextmanager
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -118,10 +117,54 @@ def _route_post_body(body: bytes, mode: str, suffix: str, priority: int) -> tupl
     return _dump_json(obj), True
 
 
+def _hop_headers(headers):
+    return HOP | {
+        token.strip().lower()
+        for value in headers.get_all("Connection", [])
+        for token in value.split(",")
+    }
+
+
+@contextmanager
+def _abort_on_disconnect(client, upstream):
+    # An upstream read may block even after headers or a partial SSE frame.
+    # Wake that read on client EOF, and join before the socket can be pooled.
+    stop, wake = socket.socketpair()
+    with stop, wake, selectors.DefaultSelector() as poll:
+        poll.register(stop, selectors.EVENT_READ)
+        poll.register(client, selectors.EVENT_READ)
+
+        def monitor():
+            while True:
+                ready = poll.select()
+                if any(key.fileobj is stop for key, _ in ready):
+                    return
+                try:
+                    if client.recv(8192):
+                        continue  # downstream closes after one response
+                except OSError:
+                    pass
+                try:
+                    upstream.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+
+        thread = threading.Thread(target=monitor, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            wake.shutdown(socket.SHUT_WR)
+            thread.join()
+
+
 def _sock_ready(sock: socket.socket) -> bool:
     """True if `sock` has unread input or EOF; an idle pooled socket has neither."""
     try:
-        readable, _, _ = select.select([sock], [], [], 0)
+        with selectors.DefaultSelector() as poll:
+            poll.register(sock, selectors.EVENT_READ)
+            readable = poll.select(0)
     except (OSError, ValueError):
         return True
     return bool(readable)
@@ -149,12 +192,16 @@ class PriorityProxyServer(ThreadingHTTPServer):
         self.upstream = upstream
         self.mode = mode
         self.suffix = suffix
+        if not -(2**63) <= priority < 2**63:
+            raise ValueError("PM_PRIORITY must fit in a signed 64-bit integer")
         self.priority = priority
         self.timeout = timeout
         # Keep below the upstream keep-alive timeout (vLLM/uvicorn default 5 s).
         self.pool_idle_s = pool_idle_s
         self.client_timeout = client_timeout
         self.max_body_bytes = max_body_bytes
+        self._pool_lock = threading.Lock()
+        self._pool_closed = False
         self._pool: queue.LifoQueue[tuple[http.client.HTTPConnection, float]] = (
             queue.LifoQueue(maxsize=64)
         )
@@ -182,11 +229,13 @@ class PriorityProxyServer(ThreadingHTTPServer):
         if conn is None:
             return
         if reusable and conn.sock is not None:
-            try:
-                self._pool.put_nowait((conn, time.monotonic()))
-                return
-            except queue.Full:
-                pass
+            with self._pool_lock:
+                if not self._pool_closed:
+                    try:
+                        self._pool.put_nowait((conn, time.monotonic()))
+                        return
+                    except queue.Full:
+                        pass
         self.close_conn(conn)
 
     @staticmethod
@@ -198,6 +247,8 @@ class PriorityProxyServer(ThreadingHTTPServer):
                 pass
 
     def server_close(self) -> None:
+        with self._pool_lock:
+            self._pool_closed = True
         super().server_close()
         while True:
             try:
@@ -249,6 +300,9 @@ class Handler(BaseHTTPRequestHandler):
             for c in value.split(",")
             if c.strip()
         ]
+        if self.headers.get_all("Transfer-Encoding") and (not codings or self.headers.get_all("Content-Length")):
+            self._send_error_json(400, "ambiguous request framing", "invalid_request_error")
+            return None
         if codings:
             if codings != ["chunked"]:
                 self._send_error_json(501, "unsupported Transfer-Encoding", "not_implemented")
@@ -261,7 +315,9 @@ class Handler(BaseHTTPRequestHandler):
         if lengths or not _DIGITS.fullmatch(value):
             self._send_error_json(400, "invalid Content-Length", "invalid_request_error")
             return None
-        length = int(value)
+        value = value.lstrip("0") or "0"
+        length = (int(value) if len(value) <= len(str(self.server.max_body_bytes))
+                  else self.server.max_body_bytes + 1)
         if length > self.server.max_body_bytes:
             self._send_error_json(413, "request body too large", "invalid_request_error")
             return None
@@ -275,7 +331,7 @@ class Handler(BaseHTTPRequestHandler):
             if not line:
                 return None
             size = line.split(b";", 1)[0].strip()
-            if not _HEX.fullmatch(size):
+            if not line.endswith(b"\r\n") or len(line) > 65536 or not _HEX.fullmatch(size):
                 self._send_error_json(400, "invalid chunked request body", "invalid_request_error")
                 return None
             n = int(size, 16)
@@ -293,7 +349,10 @@ class Handler(BaseHTTPRequestHandler):
                 return None
         while True:  # trailer section
             line = self.rfile.readline(65537)
-            if line in (b"", b"\r\n", b"\n"):
+            if not line or len(line) > 65536 or not line.endswith(b"\r\n"):
+                self._send_error_json(400, "invalid chunk trailer", "invalid_request_error")
+                return None
+            if line == b"\r\n":
                 return bytes(body)
 
     # -- upstream side ---------------------------------------------------
@@ -306,38 +365,9 @@ class Handler(BaseHTTPRequestHandler):
             conn.putheader(key, value)
         conn.endheaders(message_body=body or None)
 
-    def _wait_for_upstream(self, conn: http.client.HTTPConnection) -> bool:
-        """Wait until the upstream answers; False if the client left first."""
-        deadline = time.monotonic() + self.server.timeout
-        client, upstream = self.connection, conn.sock
-        if upstream is None:
-            return True  # nothing to watch; getresponse() reports the error
-        watch_client = True
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("upstream did not answer in time")
-            socks = [upstream, client] if watch_client else [upstream]
-            try:
-                readable, _, _ = select.select(socks, [], [], min(remaining, 1.0))
-            except (OSError, ValueError):
-                return True  # let getresponse() report the socket error
-            if upstream in readable:
-                return True
-            if client in readable:
-                try:
-                    peek = client.recv(1, socket.MSG_PEEK)
-                except (BlockingIOError, InterruptedError):
-                    continue
-                except OSError:
-                    return False
-                if not peek:
-                    return False
-                watch_client = False  # pipelined bytes: stop watching the client
-
     def _send_buffered(self, resp: http.client.HTTPResponse, raw: bytes, drop_encoding: bool = False) -> None:
         self.send_response(resp.status, resp.reason)
-        skip = HOP | ({"content-encoding"} if drop_encoding else set())
+        skip = _hop_headers(resp.headers) | ({"content-encoding"} if drop_encoding else set())
         for k, v in resp.getheaders():
             if k.lower() not in skip:
                 self.send_header(k, v)
@@ -351,8 +381,9 @@ class Handler(BaseHTTPRequestHandler):
     def _relay(self, resp: http.client.HTTPResponse) -> bool:
         """Stream the response to the client; False if the upstream cut it short."""
         self.send_response(resp.status, resp.reason)
+        skip = _hop_headers(resp.headers)
         for k, v in resp.getheaders():
-            if k.lower() not in HOP:
+            if k.lower() not in skip:
                 self.send_header(k, v)
         if self.command == "HEAD" or resp.status in (204, 304) or 100 <= resp.status < 200:
             resp.read()
@@ -430,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
         if is_single_priority_model:
             upstream_path = path_only[: -len(srv.suffix)] + query
 
-        drop = set(HOP)
+        drop = _hop_headers(self.headers)
         if is_models_list or is_single_priority_model:
             drop.add("accept-encoding")
         if routed:
@@ -443,42 +474,48 @@ class Handler(BaseHTTPRequestHandler):
         headers.append(("Connection", "keep-alive"))
 
         conn, reused = srv.acquire_conn()
-        resp = None
         for attempt in range(2):
+            if attempt:
+                conn = srv.new_conn()
             sent_at = time.monotonic()
+            reusable = False
+            resp = None
             try:
-                self._send_upstream(conn, self.command, upstream_path, headers, body)
-                if not self._wait_for_upstream(conn):
-                    srv.close_conn(conn)  # vLLM aborts the request on disconnect
-                    self.log_message("client left before %s %s was answered", self.command, self.path)
-                    return
-                resp = conn.getresponse()
-                break
+                if conn.sock is None:
+                    conn.connect()
+                with _abort_on_disconnect(self.connection, conn.sock):
+                    self._send_upstream(conn, self.command, upstream_path, headers, body)
+                    resp = conn.getresponse()
+                    with resp:
+                        reusable = self._forward_response(resp, is_models_list, is_single_priority_model)
+                return
             except TimeoutError:
-                srv.close_conn(conn)
                 self._send_error_json(504, "upstream timed out", "timeout")
                 return
             except STALE_ERRORS:
-                srv.close_conn(conn)
-                if attempt == 0 and reused and time.monotonic() - sent_at < STALE_RETRY_WINDOW_S:
-                    conn, reused = srv.new_conn(), False
+                if (resp is None and attempt == 0 and reused and self.command in ("GET", "HEAD", "OPTIONS")
+                        and time.monotonic() - sent_at < STALE_RETRY_WINDOW_S):
                     continue
                 self._send_error_json(502, "upstream connection failed", "upstream_unavailable")
                 return
             except (OSError, http.client.HTTPException):
-                srv.close_conn(conn)
                 self._send_error_json(502, "upstream unavailable", "upstream_unavailable")
                 return
+            finally:
+                srv.release_conn(conn, reusable=reusable)
 
-        assert resp is not None
-        reusable = False
+    def _forward_response(self, resp, is_models_list, is_single_priority_model):
+        srv = self.server
         try:
             if is_models_list or is_single_priority_model:
                 try:
                     raw = resp.read()
-                except http.client.HTTPException:
+                except TimeoutError:
+                    self._send_error_json(504, "upstream timed out", "timeout")
+                    return False
+                except (OSError, http.client.HTTPException):
                     self._send_error_json(502, "upstream response was cut short", "upstream_unavailable")
-                    return
+                    return False
                 rewritten = False
                 if resp.status == 200 and raw:
                     try:
@@ -496,13 +533,10 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         pass
                 self._send_buffered(resp, raw, drop_encoding=rewritten)
-                reusable = not resp.will_close
-                return
-            reusable = self._relay(resp) and not resp.will_close
+                return not resp.will_close
+            return self._relay(resp) and not resp.will_close
         except (OSError, http.client.HTTPException):
-            reusable = False  # client went away mid-response
-        finally:
-            srv.release_conn(conn, reusable=reusable)
+            return False  # never retry or send another status after response headers
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = _forward
 

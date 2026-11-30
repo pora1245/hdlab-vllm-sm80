@@ -1,5 +1,5 @@
---- a/vllm/entrypoints/anthropic/protocol.py	2026-11-30 13:01:25.000000000 +0000
-+++ b/vllm/entrypoints/anthropic/protocol.py	2026-11-30 13:01:26.000000000 +0000
+--- a/vllm/entrypoints/anthropic/protocol.py
++++ b/vllm/entrypoints/anthropic/protocol.py
 @@ -161,6 +161,16 @@
              "ECTransfer parameters used for encoder-cache disaggregated serving."
          ),
@@ -17,8 +17,8 @@
      vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
          default=None,
          description=(
---- a/vllm/entrypoints/anthropic/serving.py	2026-11-30 13:01:25.000000000 +0000
-+++ b/vllm/entrypoints/anthropic/serving.py	2026-11-30 13:01:26.000000000 +0000
+--- a/vllm/entrypoints/anthropic/serving.py
++++ b/vllm/entrypoints/anthropic/serving.py
 @@ -490,6 +490,12 @@
              ec_transfer_params=anthropic_request.ec_transfer_params,
              vllm_xargs=anthropic_request.vllm_xargs,
@@ -32,3 +32,12 @@
          )
  
      @classmethod
+@@ -607,6 +613,8 @@
+         )
+         if logger.isEnabledFor(logging.DEBUG):
+             logger.debug("Convert to OpenAI request %s", chat_req.model_dump_json())
++        if not -(2**63) <= self._get_priority(chat_req, raw_request) < 2**63:
++            return self.create_error_response("priority must fit in a signed 64-bit integer")
+         generator = await self.create_chat_completion(chat_req, raw_request)
+ 
+         if isinstance(generator, ErrorResponse):

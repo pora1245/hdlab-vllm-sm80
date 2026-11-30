@@ -40,6 +40,11 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def end_headers(self):
+        self.send_header("Connection", "X-Local")
+        self.send_header("X-Local", "outbound")
+        super().end_headers()
+
     def _json(self, obj, status=200):
         body = json.dumps(obj).encode()
         self.send_response(status)
@@ -174,6 +179,14 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
         self._json({"held": True})
+
+    def _post_silent_stream(self, payload):
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.write(_chunk(b"data: first\n\n"))
+        self.wfile.flush()
+        self._post_hold(payload)
 
     def _post_stream_forever(self, payload):
         self.send_response(200)
@@ -407,10 +420,26 @@ class TestPriorityProxy(ProxyTestBase):
         time.sleep(0.2)
         # Lose the race: the closed connection looks idle when it is picked.
         with mock.patch.object(pm_proxy, "_sock_ready", return_value=False):
-            status, _, data = self._request(port, "POST", "/v1/chat/completions", self._chat(MODEL))
+            status, _, data = self._request(port, "GET", "/v1/models")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(data)["echo"]["model"], MODEL)
-        self.assertEqual(self.upstream.count("/v1/chat/completions"), 1)
+        self.assertEqual(json.loads(data)["data"][0]["id"], MODEL)
+        self.assertEqual(self.upstream.count("/v1/models"), 1)
+
+    def test_accepted_post_on_pooled_socket_is_never_replayed(self):
+        port = self._start_proxy()
+        self._request(port, "GET", "/health")
+        self.assertEqual(self._request(port, "POST", "/drop", self._chat(MODEL))[0], 502)
+        self.assertEqual(self.upstream.count("/drop"), 1)
+
+    def test_connection_nominated_headers_are_local(self):
+        port = self._start_proxy()
+        for path in ("/health", "/v1/models"):
+            status, headers, _ = self._request(port, "GET", path, headers={
+                "Connection": "keep-alive, X-Local", "X-Local": "inbound",
+            })
+            self.assertEqual(status, 200)
+            self.assertNotIn("X-Local", self._last(path)[3])
+            self.assertNotIn("X-Local", headers)
 
     def test_fresh_connection_failure_is_not_retried(self):
         port = self._start_proxy()
@@ -485,6 +514,8 @@ class TestPriorityProxy(ProxyTestBase):
     def test_malformed_request_framing_is_rejected(self):
         port = self._start_proxy()
         bad = (
+            b"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
+            b"Content-Length: " + b"9" * 5000 + b"\r\n",
             b"Content-Length: abc\r\n",
             b"Content-Length: -1\r\n",
             b"Content-Length: 5\r\nContent-Length: 6\r\n",
@@ -494,7 +525,7 @@ class TestPriorityProxy(ProxyTestBase):
             with self.subTest(header=header):
                 out = self._raw(port, b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n" + header + b"\r\n")
                 status = int(out.split(b" ", 2)[1])
-                self.assertIn(status, (400, 501))
+                self.assertIn(status, (400, 413, 501))
                 self.assertIn(b'"error"', out)
         self.assertEqual(self.upstream.count("/v1/chat/completions"), 0)
 
@@ -553,6 +584,19 @@ class TestPriorityProxy(ProxyTestBase):
             seen += sock.recv(4096)
         sock.close()
         self.assertTrue(self.upstream.write_failed.wait(5), "upstream stream was not aborted")
+
+    def test_disconnect_during_silent_stream_aborts_upstream(self):
+        port = self._start_proxy()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(b"POST /silent-stream HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+            with sock.makefile("rb") as response:
+                while True:
+                    line = response.readline()
+                    self.assertTrue(line)
+                    if line == b"data: first\n":
+                        break
+        self.assertTrue(self.upstream.peer_closed.wait(3))
+        self.assertEqual(self.upstream.count("/silent-stream"), 1)
 
     def test_concurrent_streams(self):
         port = self._start_proxy()

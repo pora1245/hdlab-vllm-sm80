@@ -9,7 +9,7 @@ This branch layers priority-exclusive scheduling (`VLLM_PM_EXCLUSIVE=1`) on top 
 ## How the Lane Schedules
 
 - One slot of `--max-num-seqs` is reserved for priority requests. Batch requests use the rest.
-- While a priority request is running or waiting, each step schedules only that one priority request. Further priority requests queue behind it in priority order.
+- While a priority request is running or waiting, each step schedules only that one priority request. A priority request loading KV owns the PM slot until it runs or is cancelled. If a streaming input session holds the slot while idle, workers can run until that session receives input or ends.
 - Paused batch requests are never preempted: they keep their KV blocks and resume exactly where they stopped.
 - With `VLLM_PM_MAX_EXCLUSIVE_S > 0`, the batch lane gets one step after that many seconds of continuous priority work, then the window restarts.
 - Aborting a priority request (client disconnect) at any point, including while its KV is loading from CPU, hands the next step back to the batch lane unless another priority request is waiting.
@@ -68,9 +68,9 @@ Every `POST` sent to `:8001` gets priority `-10`.
 ### Relay behavior
 
 - Upstream connections are pooled. A pooled connection that the server already closed, or that sat idle for `PM_PROXY_POOL_IDLE_S`, is dropped before use.
-- A request is retried once, on a new connection, only if a reused pooled connection fails right after the request is sent and before any response byte. Timeouts, new connections and failures after the response started are never retried, so one client request never starts two generations.
+- Only GET, HEAD and OPTIONS may retry once on a stale pooled connection before a response starts. Each generation POST is submitted once, including when its response is lost.
 - Responses, including SSE streams (`data:` and Anthropic `event:` frames), are relayed as they arrive. A response that the upstream cuts short reaches the client without its end marker, so the client sees the truncation.
-- If the client disconnects, the proxy closes the upstream connection and vLLM aborts the request, which ends a priority request's hold on the batch lane. A streaming request is noticed at the next write; vLLM's SSE keep-alive (`--sse-keep-alive-interval`) bounds that delay.
+- If the client disconnects, the proxy closes the upstream connection and vLLM aborts the request, which ends a priority request's hold on the batch lane. The proxy monitors the client socket during upstream reads, including idle SSE intervals.
 - Proxy errors are JSON: OpenAI-style `{"error": ...}`, or Anthropic-style `{"type": "error", ...}` under `/v1/messages`. Unreachable upstream is `502` and an upstream timeout is `504`.
 - Request bodies may use `Content-Length` or `Transfer-Encoding: chunked`. HTTP/1.0 clients get an unchunked body. WebSocket upgrades are not supported.
 

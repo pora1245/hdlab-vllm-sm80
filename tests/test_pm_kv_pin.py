@@ -41,7 +41,7 @@ class FakeOffloadConnector(SupportsHMA):
         pass
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
-        tokens = self.hits.get(request.request_id, 0)
+        tokens = max(0, self.hits.get(request.request_id, 0) - num_computed_tokens)
         return tokens, bool(tokens)
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
@@ -150,6 +150,24 @@ class PmKvTest(exclusive.PmTestCase):
         self.assertEqual(resumed.finished_req_ids, {"pm"})
         self.assertEqual(connector.finished, ["pm"])
 
+    def test_loading_pm_keeps_slot_even_when_higher_priority_pm_arrives(self):
+        scheduler = self.make(blocks=40, hybrid=False, num_seqs=4)
+        connector = scheduler.connector = FakeOffloadConnector({"first": 320, "second": 320})
+        add(scheduler, ["first"], priority=-10, prompt=400, max_tokens=1)
+        loading = scheduler.schedule()
+        scheduler.add_request(exclusive.make_request("second", priority=-20, prompt=400, first=601))
+        pending = scheduler.schedule()
+        self.assertEqual(connector.loads, ["first"])
+        self.assertFalse(pending.num_scheduled_tokens)
+        self.assertFalse(scheduler._pm_kv_errors)
+        feedback(scheduler, loading, kv_connector_output=loaded("first"))
+        feedback(scheduler, pending)
+        run = scheduler.schedule()
+        self.assertEqual(run.num_scheduled_tokens, {"first": 80})
+        feedback(scheduler, run)
+        scheduler.schedule()
+        self.assertEqual(connector.loads, ["first", "second"])
+
     def test_pm_aborted_mid_load_releases_lane_then_blocks(self):
         scheduler = self.make()
         scheduler.connector = FakeOffloadConnector({"pm": 32})
@@ -185,6 +203,18 @@ class PmKvTest(exclusive.PmTestCase):
         self.assertEqual(scheduler.requests["pm"].status, RequestStatus.WAITING_FOR_REMOTE_KVS)
         feedback(scheduler, loading, kv_connector_output=loaded("pm"))
         self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"pm": 32})
+
+    def test_cancelled_shortage_does_not_fail_reused_request_id(self):
+        scheduler = self.make(blocks=40, hybrid=False, num_seqs=4)
+        add(scheduler, ["worker"], prompt=480)
+        feedback(scheduler, scheduler.schedule())
+        add(scheduler, ["pm"], priority=-10, prompt=320)
+        blocked = scheduler.schedule()
+        self.assertTrue(scheduler._pm_kv_errors)
+        scheduler.finish_requests("pm", RequestStatus.FINISHED_ABORTED)
+        add(scheduler, ["pm"], priority=-10, prompt=16)
+        feedback(scheduler, blocked)
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"pm": 16})
 
     def test_pm_that_cannot_fit_fails_once_nothing_is_pending(self):
         scheduler = self.make(blocks=40, hybrid=False, num_seqs=4)

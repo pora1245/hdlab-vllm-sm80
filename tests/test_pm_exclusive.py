@@ -9,6 +9,7 @@ Anthropic tests need patches/anthropic-priority.patch); no GPU or checkpoint:
 Synthetic runner output stands in for the model.
 """
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -398,6 +399,21 @@ class PmExclusiveTest(PmTestCase):
         scheduler.set_pause_state(PauseState.UNPAUSED)
         self.assertEqual(scheduler.schedule().num_scheduled_tokens.keys(), {"pm"})
 
+    def test_idle_streaming_pm_leaves_workers_runnable(self):
+        scheduler = self.make()
+        self.start_workers(scheduler)
+        pm = make_request("idle", priority=-10, max_tokens=1)
+        pm.resumable = True
+        scheduler.add_request(pm)
+        feedback(scheduler, scheduler.schedule())
+        self.assertEqual(pm.status, RequestStatus.WAITING_FOR_STREAMING_REQ)
+        add(scheduler, ["next"], priority=-20)
+        step = scheduler.schedule()
+        self.assertEqual(set(step.num_scheduled_tokens), set(self.workers))
+        feedback(scheduler, step)
+        scheduler.finish_requests("idle", RequestStatus.FINISHED_ABORTED)
+        self.assertEqual(set(scheduler.schedule().num_scheduled_tokens), {"next"})
+
     def test_grammar_blocked_pm_never_latches_the_lane(self):
         scheduler = self.make()
         self.start_workers(scheduler)
@@ -494,10 +510,21 @@ class AnthropicPriorityTest(unittest.TestCase):
     def test_priority_is_bounded_to_int64(self):
         from pydantic import ValidationError
         model = self.protocol.AnthropicMessagesRequest
-        model.model_validate({**self.BASE, "priority": -(2**63)})
+        for boundary in (-(2**63), 2**63 - 1):
+            self.assertEqual(self.to_chat({**self.BASE, "priority": boundary}).priority, boundary)
         for bad in (2**63, -(2**63) - 1, "high"):
             with self.subTest(priority=bad), self.assertRaises(ValidationError):
                 model.model_validate({**self.BASE, "priority": bad})
+
+    def test_header_overflow_returns_400_before_generation(self):
+        cls = self.serving.AnthropicServingMessages
+        handler = object.__new__(cls)
+        handler._merge_inline_system = False
+        raw = SimpleNamespace(headers={"X-Vllm-Priority": str(2**63)})
+        for stream in (False, True):
+            request = self.protocol.AnthropicMessagesRequest.model_validate({**self.BASE, "stream": stream})
+            response = asyncio.run(handler.create_messages(request, raw))
+            self.assertEqual(response.error.code, 400)
 
     def test_count_tokens_ignores_an_injected_priority(self):
         request = self.protocol.AnthropicCountTokensRequest.model_validate(

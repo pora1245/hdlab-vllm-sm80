@@ -52,6 +52,16 @@ LEGACY_PM_WAITING_ASYNC = """        pm_waiting = any(
         )"""
 
 
+LEGACY_PM_WAITING_UNPAUSED = """        pm_waiting = self._pause_state == PauseState.UNPAUSED and (
+            any(
+                self._is_pm(r) and r.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+                for r in self.kv_holding_waiting
+            )
+            or any(self._is_pm(r) for r in getattr(self, "async_kv_waiting", ()))
+            or (bool(self.waiting) and self._is_pm(self.waiting.peek_request()))
+        )"""
+
+
 def upgrade(text: str) -> tuple[str, str]:
     """Return (new text, what happened); raise on an unrecognized layout."""
     if "def _init_pm_exclusive" not in text:
@@ -65,11 +75,15 @@ def upgrade(text: str) -> tuple[str, str]:
         raise RuntimeError(
             f"PM offload guard: unrecognized layout (relaxed={relaxed}, legacy={legacy})"
         )
-    if LEGACY_PM_WAITING in new:
-        if new.count(LEGACY_PM_WAITING) != 1:
-            raise RuntimeError("PM offload guard: duplicate legacy PM-waiting check")
-        new = new.replace(LEGACY_PM_WAITING, LEGACY_PM_WAITING_ASYNC, 1)
-        what += "; legacy PM-waiting check now sees async KV loads"
+    if "self.kv_holding_waiting" in new:
+        layouts = (LEGACY_PM_WAITING, LEGACY_PM_WAITING_ASYNC, LEGACY_PM_WAITING_UNPAUSED)
+        if sum(new.count(layout) for layout in layouts) != 1:
+            raise RuntimeError("PM offload guard: unrecognized legacy PM-waiting check")
+        for old in layouts[:2]:
+            if old in new:
+                new = new.replace(old, LEGACY_PM_WAITING_UNPAUSED, 1)
+                what += "; legacy KV wait queues respect pause state"
+                break
     return new, what
 
 
