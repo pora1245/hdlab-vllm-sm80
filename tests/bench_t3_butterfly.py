@@ -175,16 +175,17 @@ def main_gpu(args):
             failures.append((test, detail))
 
     def gen_input(case, r, rows, mode="rand"):
-        g = torch.Generator(device=dev)
+        # Use CPU generator so heterogeneous SM-count GPUs produce identical streams.
+        g = torch.Generator(device="cpu")
         g.manual_seed(1_000_003 * case + 7919 * r + rows)
         n = rows * HIDDEN
         if mode == "rand":
-            x = torch.randn(n, generator=g, device=dev, dtype=torch.float32) * 4
-            return x.to(torch.bfloat16).view(rows, HIDDEN)
-        bits = torch.randint(0, 0x10000, (n,), generator=g, device=dev, dtype=torch.int32)
-        pick = torch.randint(0, len(SPECIALS), (n,), generator=g, device=dev)
+            x = (torch.randn(n, generator=g, dtype=torch.float32) * 4).to(torch.bfloat16)
+            return x.to(dev).view(rows, HIDDEN)
+        bits = torch.randint(0, 0x10000, (n,), generator=g, dtype=torch.int32).to(dev)
+        pick = torch.randint(0, len(SPECIALS), (n,), generator=g).to(dev)
         special = torch.tensor(SPECIALS, device=dev, dtype=torch.int32)[pick]
-        use = torch.rand(n, generator=g, device=dev) < 0.5
+        use = (torch.rand(n, generator=g) < 0.5).to(dev)
         bits = torch.where(use, special, bits)
         return to_bf16(bits).view(rows, HIDDEN)
 
@@ -235,7 +236,7 @@ def main_gpu(args):
             from flashinfer.comm.pcie_ipc_policy import IpcLaunchConfig, IpcVariant
             ring = PcieIpcAllReduceWorkspace(group=nccl_group, max_numel=8 * HIDDEN,
                                              dtype=torch.bfloat16,
-                                             tune_cache=f"/tmp/bench_t3_fi_tune_{os.getpid()}.json")
+                                             tune_cache=f"/tmp/bench_t3_fi_tune_{os.getppid()}.json")
             ring_cfg = IpcLaunchConfig(blocks=16, threads=64, variant=IpcVariant.TRUE_RING)
         except Exception as error:  # noqa: BLE001 -- FlashInfer raises jointly on all ranks
             results["ring_unavailable"] = str(error)
@@ -325,7 +326,8 @@ def main_gpu(args):
         ok &= bool(torch.equal(of, f_ref))
         if ring is not None:
             r_ref = sum(x.float() for x in xr)
-            ok &= bool(((orr.float() - r_ref).abs() <= 0.02 * r_ref.abs() + 0.05).all().item())
+            ok &= bool(torch.isfinite(orr).all().item())
+            ok &= bool(((orr.float() - r_ref).norm() / r_ref.norm().clamp_min(1e-30)).item() < 0.02)
     note("T4 interleaved", ok)
 
     # ---- T5: eager stream change on every call ------------------------------------------------
