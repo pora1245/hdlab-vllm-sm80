@@ -492,7 +492,7 @@ def _decode_cu_count() -> int:
     _rocm_ir_p = VLLM / "models/deepseek_v4_1/amd/rocm.py"
     if _rocm_ir_p.exists():
         _sr = _rocm_ir_p.read_text()
-        if "_hdlab_skip_inv_rope" not in _sr:
+        if 'skip_inv_rope=bool(getattr(self, "_hdlab_skip_inv_rope", False))' not in _sr:
             _old_op = """        z = rocm_inv_rope_einsum(
             self.rotary_emb,
             o,
@@ -518,7 +518,7 @@ def _decode_cu_count() -> int:
     _amp_ir_p = VLLM / "models/deepseek_v4_1/ampere/ampere_sparse.py"
     if _amp_ir_p.exists():
         _sa = _amp_ir_p.read_text()
-        if "_hdlab_skip_inv_rope" not in _sa:
+        if 'o_ref = o if getattr(self, "_hdlab_skip_inv_rope", False) else' not in _sa:
             _old_amp_ir = "                o_ref = _fused_inverse_rope_gptj(o, positions, self.rotary_emb.cos_sin_cache, self.rope_head_dim)"
             _new_amp_ir = "                o_ref = o if getattr(self, \"_hdlab_skip_inv_rope\", False) else _fused_inverse_rope_gptj(o, positions, self.rotary_emb.cos_sin_cache, self.rope_head_dim)"
             if _sa.count(_old_amp_ir) == 1:

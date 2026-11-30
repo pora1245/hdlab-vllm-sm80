@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # One-click verification suite for HDLAB vLLM SM80:
 #   1. Endpoint /health and /v1/models check, plus the server container's launch settings when it
 #      runs on this machine (the DSpark K+1 CUDA graph bucket and the 80 GiB memory guardrails)

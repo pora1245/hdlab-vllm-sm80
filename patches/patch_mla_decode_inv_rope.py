@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Install optional SM80 decode inverse RoPE after the prefill TBO patch."""
+import argparse
 import ast
 from pathlib import Path
-import sys
 import tempfile
 
 
@@ -170,16 +170,15 @@ def patch_rocm(s):
                     and forward_context.cudagraph_runtime_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)"""
     if previous_terms in s:
         s = _sub(s, previous_terms, mode_terms, "decode fusion gate attributes")
-    s = _sub(s, """        if num_decodes > 0:
-            self._forward_decode(
+    # Match only the call so a later installer can insert setup before it.
+    s = _sub(s, """            self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,
                 swa_metadata=swa_metadata,
                 attn_metadata=rocm_metadata,
                 swa_only=swa_only,
                 output=output[:num_decode_tokens],
-            )""", """        if num_decodes > 0:
-            # Decode-only steps hand positions + cos|sin to the decode kernel (fused inverse RoPE); a mixed
+            )""", """            # Decode-only steps hand positions + cos|sin to the decode kernel (fused inverse RoPE); a mixed
             # step keeps the separate _o_proj rotation because its prefill rows are not rotated.
             import os
             _ir_dec = [False]
@@ -271,15 +270,18 @@ def _read(path):
     return path.read_text(encoding="utf-8")
 
 
-def install(root):
+def install(root, *, require_cuda=False):
     ops = root / "v1/attention/ops/rocm_aiter_mla_sparse.py"
     model = root / "models/deepseek_v4_1"
     attention = model / "attention.py"
     rocm = model / "amd/rocm.py"
     source = _read(ops) if ops.exists() else ""
     if "HDLAB_MLA_DECODE_CUDA" not in source:
-        if any(p.exists() and "HDLAB_MLA_DECODE_INV_ROPE" in _read(p) for p in (ops, attention, rocm)):
-            raise RuntimeError("Installed decode inverse RoPE wiring is missing its CUDA ops prerequisite")
+        if require_cuda or any(
+            p.exists() and "HDLAB_MLA_DECODE_INV_ROPE" in _read(p)
+            for p in (ops, attention, rocm)
+        ):
+            raise RuntimeError("Decode inverse RoPE is missing its HDLAB_MLA_DECODE_CUDA prerequisite")
         print("Decode inverse RoPE: HDLAB_MLA_DECODE_CUDA is not installed; nothing to do")
         return
 
@@ -320,4 +322,10 @@ def install(root):
 
 
 if __name__ == "__main__":
-    install(Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/usr/local/lib/python3.12/dist-packages/vllm"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", nargs="?", type=Path,
+                        default=Path("/usr/local/lib/python3.12/dist-packages/vllm"))
+    parser.add_argument("--require-cuda", action="store_true",
+                        help="fail if the SM80 CUDA decode prerequisite is missing")
+    args = parser.parse_args()
+    install(args.root, require_cuda=args.require_cuda)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified for DeepSeek-V4.1 Ampere sparse attention in HDLAB.
 """DeepSeek V4.1 sparse MLA attention for SM8x (Ampere: A100 / CMP 170HX).
 
 Same approach as the V4 Ampere path (haosdent/vllm@f8ea5bb): the ROCm attention

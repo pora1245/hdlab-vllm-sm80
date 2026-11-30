@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Single-node TP4 CUDA IPC collectives. A workspace has one collective order."""
 import ctypes as C
 from functools import lru_cache

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Track 3 (v82/t3-butterfly) verification + latency bench for the opt-in 2-hop sentinel
 butterfly AllReduce (`pcie_ar_butterfly` in libpcie_ar.so, `Collective.all_reduce_butterfly`).
 

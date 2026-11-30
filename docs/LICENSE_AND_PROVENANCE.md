@@ -8,7 +8,7 @@ kernels have 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 
 | Component | Source / Origin | License | Notes |
 | :--- | :--- | :--- | :--- |
-| `extensions/pcie_ar/*` (`ce-int8`, `ce-int8-hier`, `small_f32`, `small_ag`) | Original HDLAB CUDA/Python | **Apache-2.0** | Multi-arch fatbin (`sm_80`, `sm_86`, `sm_89`, `compute_89` PTX); 1-round `M<=64` + 2-round `3072`-row vectorized block-64 INT8 with zero-VRAM 2-bank FIFO `M<=1536` ping-pong, fused `q8_begin`/`q8_sync`/`q8_mHC` + split/sync fused MoE `q8_moe_sum_pack`; opt-in clean-room 2-hop sentinel butterfly BF16 AllReduce (`pcie_ar_butterfly`, `M<=8`, `HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS`, default off, 0 B stack/spill) |
+| `extensions/pcie_ar/*` (`ce-int8`, `ce-int8-hier`, `small_f32`, `small_ag`) | Original HDLAB CUDA/Python | **Apache-2.0** | Multi-arch fatbin (`sm_80`, `sm_86`, `sm_89`, `compute_89` PTX); 1-round `M<=64` + 2-round `3072`-row vectorized block-64 INT8 with zero-VRAM 2-bank FIFO `M<=1536` ping-pong, fused `q8_begin`/`q8_sync`/`pcie_q8_unpack_mhc_post_collapse_rmsnorm` + split/sync fused MoE `q8_moe_sum_pack`; opt-in clean-room 2-hop sentinel butterfly BF16 AllReduce (`pcie_ar_butterfly`, `M<=8`, `HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS`, default off, 0 B stack/spill) |
 | `extensions/engram_nvme/engram_nvme.cpp` | Original HDLAB C++20 | **Apache-2.0** | `O_DIRECT + io_uring` (`READ_FIXED`, `FIXED_FILE`, CQ batch), non-power-of-2 CLOCK `RowCache`, 2-level demand/prefetch queue, cross-chunk prefetch, `cuLaunchHostFunc` |
 | `extensions/sm80_kernels/sm80_common.cuh` | Original HDLAB CUDA | **Apache-2.0** | Shared SM80 PTX/BF16 helpers for `libsm80_kernels.so` |
 | `extensions/sm80_kernels/mxfp4_moe_sm80.cu` | Original HDLAB CUDA | **Apache-2.0** | Prefill and persistent small-M decode consume Marlin-repacked MXFP4 weights directly with full E8M0 support. v8 adds graph-safe mid-M grouped MoE (`sm80_mxfp4_moe_mid_m_aligned`, `M=48..192`, `HDLAB_SM80_MID_M_MOE=1` default) with 4-stage `cp.async`, `ldmatrix.x4`, fused BM8/BM16 router handoff, and 0 B of extra capture VRAM. A warp-uniform `__all_sync` fixes the small-M scale vote. The grouped path preserves `MarlinExperts.moe_sum` and the fused INT8 epilogue. v8.2 adds opt-in 32-row dense tiles for hot experts (`HDLAB_SM80_MID_M_BM32=1`, default `0`; `sm80_mxfp4_moe_mid_m_bm32` is the test control). |
@@ -31,12 +31,39 @@ kernels have 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 | `patches/patch_prefill_layer20.py` | Original HDLAB | **Apache-2.0** | CED prefill tracks SWA coverage for GPU prefix caching and CPU KV offload. The default `HDLAB_PREFILL_CED_MODE=exact` runs all 40 layers on a 2,560-token tail. |
 | `patches/patch_v2_greedy_argmax.py` | Original HDLAB | **Apache-2.0** | TP-local greedy argmax for V2 `GPUModelRunner` + DSpark speculator (16B/row `small_ag_lastdim` + TP-sliced `markov_w2`, eliminating full-vocab AllGather) |
 | `patches/patch_moe_epilogue.py` | Original HDLAB | **Apache-2.0** | Fused MoE weighted sum + shared expert add + INT8 block-64 pack (`q8_moe_sum_pack`, `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`) |
-| `patches/patch_clean_base.py` | Original HDLAB | **Apache-2.0** | Strips unused third-party hooks & AGPL artifacts from base images |
-| `patches/sm80/*` (`ampere_sparse.py`, `dsv41_mhc_fused.py`, `dsv41_router_mm.py`, `dsv41_wo_a.py`, `deepinfer_sm80_*.patch`, etc.) | Upstream vLLM + `HalfVulpes/Deepinfer-SM80` + `haosdent/vllm` + HDLAB | **Apache-2.0** | Plain-text SM80 Sparse MLA Split-K, fused mHC, router/WoA, and long-context memory patches |
+| `patches/patch_clean_base.py` | Original HDLAB | **Apache-2.0** | Removes selected third-party hooks and artifacts from the final filesystem. Inherited image layers retain their contents and license obligations. |
 | `tools/drop-model-pagecache.c` | Original HDLAB C | **Apache-2.0** | `posix_fadvise(POSIX_FADV_DONTNEED)` page-cache evictor |
 | `tools/import_smoke.py` | Original HDLAB Python | **Apache-2.0** | Build-time CPU-only import check of the patched vLLM modules (per `/opt/hdlab-capabilities.env`); catches names a patch relies on that the base image lacks |
 | MXFP8 Linear (`MarlinMxfp8LinearKernel`) | Upstream vLLM | **Apache-2.0** | Native SM80+ W8A16 Marlin GEMM fallback |
 | MXFP4 MoE (`MarlinExperts`) | Upstream vLLM | **Apache-2.0** | Native SM80+ W4A16 Marlin MoE (fallback for decode shapes outside the enabled HDLAB paths) |
 | PCIe IPC Small AllReduce | FlashInfer | **Apache-2.0** | Handles 1..23 rows below `ce-int8` crossover |
-| `liburing-dev` | System build dependency (`-luring`) | **MIT** | Engram uses Linux system calls directly. The v8 linker omits liburing from the extension’s runtime dependencies. |
+| Linux `<linux/io_uring.h>` | Kernel userspace API headers | **GPL-2.0 WITH Linux-syscall-note** | Engram calls the kernel directly and has no liburing build or runtime dependency. |
 | `TileLang` / `Triton` | PyPI runtime dependencies | **MIT** | JIT kernel compilers |
+
+
+## SM80 patch provenance
+
+The files below are Apache-2.0. The complete trees at the two cited revisions
+contain no separate NOTICE file. [Deepinfer-SM80 tree](https://api.github.com/repos/HalfVulpes/Deepinfer-SM80/git/trees/2a828fc2122b6fc59805c0c98b6aaf78e7da9b48?recursive=1) · [haosdent/vllm tree](https://api.github.com/repos/haosdent/vllm/git/trees/f8ea5bb163c161ef38b401d055cc5fd4a934091a?recursive=1)
+
+| Files under `patches/sm80/` | Source / Origin |
+| :--- | :--- |
+| `deepinfer_sm80_attn.patch` | Sparse MLA decode hunks adapted from `patches/vllm-sm80-deepinfer.patch`. [Deepinfer-SM80 `2a828fc`](https://github.com/HalfVulpes/Deepinfer-SM80/blob/2a828fc2122b6fc59805c0c98b6aaf78e7da9b48/patches/vllm-sm80-deepinfer.patch) |
+| `deepinfer_sm80_rocm.patch` | Top-K/SWA combine and decode reuse hunks adapted from the same patch. [Deepinfer-SM80 `2a828fc`](https://github.com/HalfVulpes/Deepinfer-SM80/blob/2a828fc2122b6fc59805c0c98b6aaf78e7da9b48/patches/vllm-sm80-deepinfer.patch) |
+| `ampere_sparse.py` | vLLM code modified in HDLAB for DeepSeek-V4.1. It follows the Ampere approach from [haosdent/vllm `f8ea5bb`](https://github.com/haosdent/vllm/tree/f8ea5bb163c161ef38b401d055cc5fd4a934091a). |
+| `dsv41_mhc_fused.py`, `dsv41_router_mm.py`, `dsv41_wo_a.py` | HDLAB's SM80 drop-in mHC, router GEMM and grouped WoA kernels. |
+| `patch_attn_splitk.py`, `patch_dspark_shard.py`, `patch_greedy_argmax.py`, `patch_long_ctx_mem.py`, `patch_share_t2r.py` | HDLAB installers adapting vLLM's attention, draft sharding, sampling and workspace paths. |
+| `patch_mhc_fused.py`, `patch_router_mm.py`, `patch_v32_wo_a.py`, `patch_wo_a_free.py` | HDLAB installers for the SM80 kernel drop-ins and WoA load-time storage. |
+| `apply_sm80_patches.sh` | HDLAB orchestration for the patch sequence. |
+
+## Native interfaces
+
+The extension READMEs describe their C entry points and diagnostic exports.
+See [Engram](../extensions/engram_nvme/README.md),
+[PCIe collectives](../extensions/pcie_ar/README.md), and
+[SM80 compute](../extensions/sm80_kernels/README.md).
+The NVMe reader uses `es_open_v3`, `es_read_sync_i32` and `es_prefetch_i32`;
+the PCIe library exposes `pcie_ar_butterfly` and its layout, bind, and prepare
+entry points. The SM80 library includes `sm80_mxfp4_moe_mid_m_bm32`,
+`sm80_mxfp8_decode_gemm_replicated`, `sm80_fp8_paged_mqa_logits`, and
+`sm80_sparse_mla_decode_inv_rope`.

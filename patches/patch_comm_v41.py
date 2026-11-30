@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Idempotently wire Apache-2.0 /opt/pcie-ar (pcie_ar.py + libpcie_ar.so) into
 vllm/distributed/device_communicators/cuda_communicator.py.
 

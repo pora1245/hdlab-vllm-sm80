@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Small-batch MoE router GEMM for sm_80 (dsv41, ds41-patches/patch_router_mm.py).
 
 x [M <= 64, K] bf16 @ W[N, K]^T -> fp32, as GateLinear's cuBLAS tier computes it, via a Triton split-K kernel with

@@ -54,3 +54,16 @@ With SM80 kernels enabled, `scripts/run-hdlab.sh` sets `HDLAB_MLA_DECODE_FUSE_IN
 ```bash
 make -j"$(nproc)" -C extensions/sm80_kernels
 ```
+
+## Additional C entry points
+
+On a Linux build, list the exports with `nm -D --defined-only libsm80_kernels.so`.
+
+| Purpose | Entry points |
+| :--- | :--- |
+| MQA logits | `sm80_fp8_mqa_logits_tc_h32_d128` |
+| Sparse MLA decode workspace and exact probability control | `sm80_sparse_mla_decode_workspace_bytes`, `sm80_sparse_mla_decode_get_exact_p`, `sm80_sparse_mla_decode_set_exact_p` |
+| MXFP8 dequantization, launch-plan tuning and workspace | `sm80_marlin_fp8_bf16scale_unrepack_dequant_bf16`, `sm80_mxfp8_decode_gemm_cfg`, `sm80_mxfp8_decode_workspace_bytes` |
+| Router workspace | `sm80_fused_gate_topk_align_workspace_bytes` |
+| MXFP4 grouped dispatch and workspace | `sm80_mxfp4_moe_mid_m`, `sm80_mxfp4_moe_mid_m_v2`, `sm80_mxfp4_moe_mid_m_aligned`, `sm80_mxfp4_moe_mid_m_workspace_bytes`, `sm80_mxfp4_moe_small_m_workspace_bytes` |
+| WoA tuning | `sm80_woa_tune`, `sm80_woa_tune_big`, `sm80_woa_tune_big_ws` |

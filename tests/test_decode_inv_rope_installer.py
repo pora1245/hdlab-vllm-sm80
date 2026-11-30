@@ -137,6 +137,9 @@ class DecodeInvRopeInstallerTest(unittest.TestCase):
         before = self.snapshot()
         self.install()
         self.assertEqual(self.snapshot(), before)
+        with self.assertRaisesRegex(RuntimeError, "HDLAB_MLA_DECODE_CUDA prerequisite"):
+            self.installer.install(self.tmp, require_cuda=True)
+        self.assertEqual(self.snapshot(), before)
 
     def test_gate_check_rejects_direct_reads(self):
         rocm = (self.tmp / ROCM).read_text(encoding="utf-8")

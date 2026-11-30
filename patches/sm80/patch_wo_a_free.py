@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """dsv41 v35: keep the attention wo_a only as exact FP8 codes; frees ~0.72 GiB per card for the KV cache.
 
 Since v32 decode (<= 16 tokens) runs wo_a from FP8 codes recovered exactly from the bf16 weight (power-of-two 32x32

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Use the generic split-K (flash-decoding) sparse-MLA decode kernels on sm80 when VLLM_DSV41_DECODE_SPLITK=1.
 
 rocm_aiter_mla_sparse._rocm_sparse_attn_decode_ragged_triton sends every non-gfx942/950 device to an untuned

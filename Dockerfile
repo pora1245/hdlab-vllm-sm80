@@ -1,12 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
 # HDLAB — Modular Apache-2.0 PCIe Multi-GPU & Host RAM Tiering Extensions for vLLM
 # Pick only the modules you need via build args:
 #   --build-arg ENABLE_SM80_PATCHES=0|1         (Apply Apache-2.0 SM80 attention/mHC/router/DSpark patches)
 #   --build-arg ENABLE_ENGRAM_NVME=1|0          (Module 1: 5-mode Engram RAM/NVMe offloading)
 #   --build-arg ENABLE_PCIE_AR=1|0              (Module 2: PCIe ce-int8 / Dual-PEX ce-int8-hier; set 0 on NVLink SXM)
 #   --build-arg ENABLE_ADAPTIVE_VERIFY_SM80=1|0 (Module 4: DSpark adaptive verification on SM80 CUDA)
-#   --build-arg ENABLE_SM80_KERNELS=1|0         (Module 5: SM80 MXFP8 prefill cuBLAS, shared-KV cache, BM4 MQA, wave align, EPLB)
+#   --build-arg ENABLE_SM80_KERNELS=1|0         (Module 5: SM80 compute kernels, prefill/decode patches, EPLB)
 #   --build-arg ENABLE_KV_OFFLOAD_DSV41=1|0     (Module 3: Native CPU RAM KV offloading for DeepSeek-V4.1 CircularBufferSpec)
 #   --build-arg CLEAN_BASE=1|0                  (Strip unused third-party hooks & AGPL leftovers if present)
+#   --build-arg HDLAB_ENABLE_EPLB_PATCH=auto|1|0 (Warn on install failure, require success, or skip)
+#   --build-arg HDLAB_GIT_SHA=<commit>           (Record the source revision)
 ARG BASE_IMAGE=vllm/vllm-openai:latest
 FROM ${BASE_IMAGE}
 
@@ -23,7 +26,7 @@ ARG HDLAB_ENABLE_EPLB_PATCH=auto
 COPY patches/patch_clean_base.py /tmp/patch_clean_base.py
 RUN if [ "$CLEAN_BASE" = "1" ]; then python3 /tmp/patch_clean_base.py; fi && rm -f /tmp/patch_clean_base.py
 
-# Optional: apply Apache-2.0 SM80 attention/mHC/router/DSpark patches onto stock vLLM
+# Optional: apply Apache-2.0 SM80 attention/mHC/router/DSpark patches to a compatible base
 COPY patches/sm80/ /tmp/sm80-patches/
 RUN if [ "$ENABLE_SM80_PATCHES" = "1" ]; then \
       chmod +x /tmp/sm80-patches/apply_sm80_patches.sh && \
@@ -52,7 +55,6 @@ RUN if [ "$ENABLE_PCIE_AR" = "1" ]; then \
 COPY extensions/engram_nvme/ /opt/engram-nvme/
 COPY patches/patch_engram_v41.py /tmp/patch_engram_v41.py
 RUN if [ "$ENABLE_ENGRAM_NVME" = "1" ]; then \
-      apt-get update && apt-get install -y --no-install-recommends liburing-dev && rm -rf /var/lib/apt/lists/* && \
       make -C /opt/engram-nvme && \
       python3 /tmp/patch_engram_v41.py && \
       python3 -m py_compile /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/common/engram.py; \
@@ -87,6 +89,8 @@ RUN if [ "$ENABLE_KV_OFFLOAD_DSV41" = "1" ]; then \
 # Module 5: SM80 Custom Compute Kernels (8 .cu + sm80_common.cuh: MXFP8 prefill/decode,
 # wo_a, mHC, MQA paged+TC, MLA prefill+decode, KV dequant, MXFP4 MoE large+small-M,
 # Router+TopK+Align, Layer-20 prefill pruning, TP-local greedy argmax, SM-weighted EPLB)
+# Apply the kernel hooks before paged MQA and optional PCIe TBO. TBO must precede
+# decode inverse RoPE and Layer-20 prefill; follow with V2 greedy and the PCIe MoE epilogue.
 COPY extensions/sm80_kernels/ /opt/sm80-kernels/
 COPY patches/patch_sm80_kernels.py /tmp/patch_sm80_kernels.py
 COPY patches/patch_eplb_dsv41.py /tmp/patch_eplb_dsv41.py
@@ -98,10 +102,10 @@ COPY patches/patch_v2_greedy_argmax.py /tmp/patch_v2_greedy_argmax.py
 COPY patches/patch_moe_epilogue.py /tmp/patch_moe_epilogue.py
 RUN if [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
       make -B -j"$(nproc)" -C /opt/sm80-kernels && \
-      python3 /tmp/patch_sm80_kernels.py && \
+      python3 -B /tmp/patch_sm80_kernels.py && \
       python3 /tmp/patch_paged_mqa_dsv41.py && \
       if [ "$ENABLE_PCIE_AR" = "1" ]; then python3 /tmp/patch_prefill_tbo.py; fi && \
-      python3 /tmp/patch_mla_decode_inv_rope.py && \
+      python3 /tmp/patch_mla_decode_inv_rope.py --require-cuda && \
       python3 /tmp/patch_prefill_layer20.py && \
       python3 /tmp/patch_v2_greedy_argmax.py && \
       python3 -m py_compile \
@@ -135,10 +139,13 @@ RUN if [ "$ENABLE_SM80_KERNELS" = "1" ]; then \
       /tmp/patch_prefill_tbo.py /tmp/patch_mla_decode_inv_rope.py /tmp/patch_prefill_layer20.py \
       /tmp/patch_v2_greedy_argmax.py /tmp/patch_moe_epilogue.py
 
-# Record compiled module capabilities for runtime scripts
-RUN printf 'HDLAB_CAP_SM80_PATCHES=%s\nHDLAB_CAP_ENGRAM=%s\nHDLAB_CAP_PCIE_AR=%s\nHDLAB_CAP_ADAPTIVE_VERIFY=%s\nHDLAB_CAP_SM80_KERNELS=%s\nHDLAB_CAP_KV_OFFLOAD=%s\n' \
+# Record compiled module capabilities and source revision
+ARG HDLAB_GIT_SHA=unknown
+LABEL org.opencontainers.image.revision="${HDLAB_GIT_SHA}"
+RUN printf 'HDLAB_CAP_SM80_PATCHES=%s\nHDLAB_CAP_ENGRAM=%s\nHDLAB_CAP_PCIE_AR=%s\nHDLAB_CAP_ADAPTIVE_VERIFY=%s\nHDLAB_CAP_SM80_KERNELS=%s\nHDLAB_CAP_KV_OFFLOAD=%s\nHDLAB_GIT_SHA=%s\n' \
       "$ENABLE_SM80_PATCHES" "$ENABLE_ENGRAM_NVME" "$ENABLE_PCIE_AR" \
       "$ENABLE_ADAPTIVE_VERIFY_SM80" "$ENABLE_SM80_KERNELS" "$ENABLE_KV_OFFLOAD_DSV41" \
+      "$HDLAB_GIT_SHA" \
       > /opt/hdlab-capabilities.env
 
 # Page-cache eviction helper

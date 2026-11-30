@@ -14,7 +14,9 @@ DeepSeek-V4.1 Engram tables occupy ~190 GiB across layers 1 and 14 (up to ~256 G
 
 ## Build
 
-Requires `liburing-dev` (MIT):
+Requires a C++20 compiler and Linux userspace headers that provide
+`<linux/io_uring.h>`. The extension calls `io_uring_setup`,
+`io_uring_enter`, and `io_uring_register` directly and links with `-ldl`.
 
 ```bash
 make
@@ -48,3 +50,16 @@ Non-`ram` modes call `io_uring_setup` and require `--security-opt seccomp=unconf
 - When a read fails, the rows of that call are zeroed and the error is logged. The negative errno stays in `es_last_rc_v2`, together with its text from `es_last_error_v2`. An `io_uring` failure disables the reader permanently.
 - The patched `engram.py` checks `es_last_rc_v2` before every eager lookup and raises on a failure. Python does not run while a CUDA graph replays, so during decode-only stretches an error is only logged. The next eager lookup, such as a prefill, then raises.
 - Records are fixed at 264 bytes: a 256-byte FP8 row plus 8 bytes of UE8M0 scales, which is Engram `dim=256` with `block_size=32`. For any other layout, the vLLM patch refuses NVMe streaming and turns the RAM host gather off.
+
+## C entry points
+
+On a Linux build, list the exports with `nm -D --defined-only libengram_nvme.so`.
+
+| Purpose | Entry points |
+| :--- | :--- |
+| Reader lifetime | `es_open_v2`, `es_open_v3`, `es_close_v2` |
+| Read and prefetch | `es_read_sync_i32`, `es_prefetch_i32` |
+| Host-node contexts | `es_make_ctx`, `es_free_ctx`, `es_make_ram_ctx`, `es_free_ram_ctx` |
+| CUDA host-node launch | `es_launch_host_cb`, `es_launch_ram_cb`, `es_launch_prefetch_cb` |
+| Error status | `es_last_rc_v2`, `es_last_error_v2`, `es_clear_last_rc_v2`, `es_host_ctx_last_rc` |
+| Diagnostics | `es_cache_info_v2`, `es_io_info_v2`, `es_stats_v2` |

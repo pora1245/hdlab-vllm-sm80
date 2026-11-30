@@ -40,3 +40,16 @@ mkdir -p /opt/pcie-ar
 cp libpcie_ar.so pcie_ar.py /opt/pcie-ar/
 python3 ../../patches/patch_comm_v41.py
 ```
+
+## C entry points
+
+On a Linux build, list the exports with `nm -D --defined-only libpcie_ar.so`.
+
+| Purpose | Entry points |
+| :--- | :--- |
+| IPC buffer lifetime | `pcie_alloc`, `pcie_free`, `pcie_export`, `pcie_open`, `pcie_close` |
+| Collectives and workspace | `pcie_reduce`, `pcie_v2`, `pcie_workspace_bytes`, `pcie_small_f32_ar`, `pcie_small_ag_lastdim` |
+| INT8 collectives | `pcie_reduce_q8`, `pcie_reduce_q8_split`, `pcie_reduce_q8_split_fanout`, `pcie_reduce_q8_gather_only`, `pcie_reduce_q8_gather_only_fanout` |
+| Fused epilogues | `pcie_ar_q8_from_moe`, `pcie_ar_q8_from_moe_split`, `pcie_ar_q8_from_moe_start`, `pcie_q8_unpack_mhc_post_collapse_rmsnorm` |
+| Butterfly layout and dispatch | `pcie_ar_butterfly_layout`, `pcie_ar_butterfly_bind`, `pcie_ar_butterfly_prepare`, `pcie_ar_butterfly` |
+| Copy, error reporting and diagnostics | `pcie_copy`, `pcie_error`, `pcie_fill`, `pcie_check`, `pcie_gap`, `pcie_gap_reduce`, `pcie_granular`, `pcie_hbm` |

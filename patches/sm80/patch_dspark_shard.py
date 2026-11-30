@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Exact vocab-sharded DSpark draft argmax (hybrid/dspark_proposer.py).
 
 Per step the DeepSeek-V4.1 DSpark proposer all-gathered its 5 positions' draft logits over the 129,280-token
