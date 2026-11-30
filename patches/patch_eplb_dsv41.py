@@ -4,6 +4,123 @@
 # BEGIN installed runtime
 import logging
 import os
+import types
+
+_RECORD_BLOCK = 1024
+
+if __name__.startswith("vllm."):
+    # The installer runs this file too. Only the installed module loads Triton.
+    from vllm.triton_utils import tl, triton
+    from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+    @triton.jit(do_not_specialize=["numel"])
+    def _record_slot_loads_kernel(ids_ptr, slots_ptr, load_ptr, record_ptr, unpadded_ptr,
+                                  numel, topk, num_logical, num_slots, BLOCK: tl.constexpr):
+        # Same counts as the upstream map-and-record kernel, but the ids stay
+        # logical. When recording is off, only the two control scalars are read.
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        live = (offs < numel) & (offs < tl.load(unpadded_ptr) * topk)
+        live = live & (tl.load(record_ptr) != 0)
+        expert = tl.load(ids_ptr + offs, mask=live, other=-1).to(tl.int64)
+        live = live & (expert >= 0) & (expert < num_logical)
+        slot = tl.load(slots_ptr + tl.where(live, expert, 0), mask=live, other=-1)
+        live = live & (slot >= 0) & (slot < num_slots)
+        tl.atomic_add(load_ptr + tl.where(live, slot, 0), 1, mask=live)
+
+
+def record_loads(layer_state, topk_ids):
+    """Count routed logical ids at the physical slots that currently hold them.
+
+    Fills the same physical-slot load view as upstream EPLB, so load windows,
+    balancedness logs and logical_loads are unchanged. Graph safe: one launch on
+    the current stream, persistent operands, and no allocation for contiguous ids.
+    """
+    numel = topk_ids.numel()
+    if not numel:
+        return
+    load, slots = layer_state.expert_load_view, layer_state.logical_to_physical_map
+    record, unpadded = layer_state.should_record_tensor, layer_state.num_unpadded_tokens_tensors
+    if load is None or slots is None or record is None or unpadded is None:
+        raise ValueError("Bounded EPLB load recording needs a bound EPLB layer state")
+    ids = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
+    _record_slot_loads_kernel[((numel + _RECORD_BLOCK - 1) // _RECORD_BLOCK,)](
+        ids, slots, load, record, unpadded[dbo_current_ubatch_id()],
+        numel, ids.shape[-1], slots.shape[0], load.shape[0], BLOCK=_RECORD_BLOCK)
+
+
+def _record_logical_ids(router, topk_ids):
+    # Replaces BaseRouter._apply_eplb_mapping on bound routers. The ids stay
+    # logical because expert_map already holds the placement.
+    record_loads(router.eplb_state, topk_ids)
+    return topk_ids
+
+
+def _routes_through_eplb_hook(router):
+    # Logical-id routing needs every routed id to pass the replaced hook.
+    code = getattr(getattr(type(router), "_select_experts", None), "__code__", None)
+    return (callable(getattr(router, "_apply_eplb_mapping", None)) and code is not None
+            and "_apply_eplb_mapping" in code.co_names)
+
+
+def composed_expert_maps(placement, begin, local):
+    """Return int32 [layers, slots] maps: logical expert -> local slot, or -1.
+
+    `placement` is the [layers, slots] physical-to-logical map. The local rank
+    owns physical slots [begin, begin + local).
+    """
+    import torch
+
+    placement = torch.as_tensor(placement).to("cpu", torch.int64)
+    if placement.ndim != 2 or not 0 <= begin <= begin + local <= placement.shape[1]:
+        raise ValueError("Invalid bounded EPLB placement shape or local slot range")
+    layers, slots = placement.shape
+    if not torch.equal(placement.sort(dim=1).values, torch.arange(slots).expand(layers, slots)):
+        raise ValueError("Bounded EPLB placement must permute the physical slots")
+    maps = torch.full((layers, slots), -1, dtype=torch.int32)
+    maps[torch.arange(layers).unsqueeze(1), placement[:, begin:begin + local]] = torch.arange(
+        local, dtype=torch.int32)
+    return maps
+
+
+def fold_expert_maps(model, placement, layers=None):
+    """Write the placement into the bound expert maps in place (stable data_ptr)."""
+    maps = model._hdlab_expert_maps
+    composed = composed_expert_maps(placement, model._hdlab_slot_begin,
+                                    model.num_local_physical_experts)
+    if composed.shape[0] != len(maps):
+        raise ValueError("Bounded EPLB placement and expert maps disagree on the layer count")
+    for layer in range(len(maps)) if layers is None else layers:
+        if model.moe_layers[layer].routed_experts.expert_map is not maps[layer]:
+            raise RuntimeError("A V4.1 expert_map was replaced after bounded EPLB binding")
+        maps[layer].copy_(composed[layer])
+
+
+def expert_maps_match(model, placement):
+    import torch
+
+    try:
+        composed = composed_expert_maps(placement, model._hdlab_slot_begin,
+                                        model.num_local_physical_experts)
+    except ValueError:
+        return False
+    maps = model._hdlab_expert_maps
+    return len(maps) == composed.shape[0] and all(
+        runner.routed_experts.expert_map is emap and torch.equal(emap.cpu(), row)
+        for runner, emap, row in zip(model.moe_layers, maps, composed))
+
+
+def check_expert_maps(maps, total, device):
+    import torch
+
+    spans = []
+    for emap in maps:
+        if (emap.dtype != torch.int32 or emap.shape != (total,) or emap.device != device
+                or not emap.is_contiguous()):
+            raise ValueError("Logical-id EPLB needs contiguous int32 expert maps on the rank device")
+        spans.append((emap.data_ptr(), emap.data_ptr() + emap.nbytes))
+    spans.sort()
+    if any(end > start for (_, end), (start, _) in zip(spans, spans[1:])):
+        raise ValueError("V4.1 MoE layers must not share expert_map storage")
 
 
 def check_config(parallel):
@@ -92,12 +209,17 @@ def marlin_expert_rows(runner, local, device):
 
 
 def bind_state(model, expert_load_view, logical_to_physical_map, logical_replica_count):
+    import torch
     import torch.distributed as dist
     from vllm.distributed import get_ep_group
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
     group = get_ep_group().cpu_group
     ranks = dist.get_world_size(group)
+    # Logical-id routing keeps the fused SM80 router: each layer's persistent
+    # expert_map maps logical ids to local slots and follows every swap.
+    logical_ids = os.environ.get("HDLAB_EPLB_KEEP_FUSED_ROUTER", "1") != "0"
+    maps = []
     try:
         local = model.num_local_physical_experts
         begin = dist.get_rank(group) * local
@@ -108,19 +230,35 @@ def bind_state(model, expert_load_view, logical_to_physical_map, logical_replica
         if (total != model.num_logical_experts or total != model.num_routed_experts
                 or expert_load_view.shape != (model.num_moe_layers, total)
                 or logical_replica_count.shape != expert_load_view.shape
-                or logical_to_physical_map.shape != (*expert_load_view.shape, 1)):
+                or logical_to_physical_map.shape != (*expert_load_view.shape, 1)
+                or not expert_load_view.is_contiguous()
+                or not logical_to_physical_map.is_contiguous()):
             raise ValueError("V4.1 EPLB metadata must have one physical slot per logical expert")
+        # Checkpoint weights load in linear slot order, so the first placement must be linear too.
+        with gpu_sync_allowed():
+            start = logical_to_physical_map[..., 0].cpu().long()
+        if not torch.equal(start, torch.arange(total).expand_as(start)):
+            raise ValueError("V4.1 bounded EPLB must start from the linear expert placement")
         for runner in model.moe_layers:
             with gpu_sync_allowed():
                 if runner.expert_map is None or runner.expert_map.tolist() != expected:
                     raise ValueError("V4.1 expert_map disagrees with EP rank and linear slot order")
             rows.append(marlin_expert_rows(runner, local, expert_load_view.device))
+            maps.append(runner.routed_experts.expert_map)
+        if logical_ids and not all(_routes_through_eplb_hook(r.router) for r in model.moe_layers):
+            logging.getLogger(__name__).warning(
+                "Bounded EPLB keeps physical-id routing: the router does not use _apply_eplb_mapping")
+            logical_ids = False
+        if logical_ids:
+            check_expert_maps(maps, total, expert_load_view.device)
+            if len({id(r.router.eplb_state) for r in model.moe_layers}) != len(model.moe_layers):
+                raise ValueError("Each V4.1 MoE layer needs its own router EPLB state")
         for index, layer in enumerate(model.moe_layers):
             layer.set_eplb_state(moe_layer_idx=index, expert_load_view=expert_load_view,
                                  logical_to_physical_map=logical_to_physical_map,
                                  logical_replica_count=logical_replica_count)
         model._hdlab_staging = make_staging(rows)
-        signature = (local, [[w.shape[1] for w in layer] for layer in rows])
+        signature = (local, logical_ids, [[w.shape[1] for w in layer] for layer in rows])
     except Exception as exc:
         signature = f"Invalid expert layout: {exc}"
     signatures = [None] * ranks
@@ -129,9 +267,18 @@ def bind_state(model, expert_load_view, logical_to_physical_map, logical_replica
         raise ValueError(f"Incompatible V4.1 Marlin layouts across EP ranks: {signatures}")
 
     model.expert_weights = rows
+    model._hdlab_expert_maps = maps if logical_ids else None
+    model._hdlab_slot_begin = begin
+    if logical_ids:
+        # Install only after every rank agreed, so all ranks route the same way.
+        for runner in model.moe_layers:
+            runner.router._apply_eplb_mapping = types.MethodType(_record_logical_ids, runner.router)
+            runner.router.eplb_state.hdlab_logical_ids = True
     if dist.get_rank(group) == 0:
-        logging.getLogger(__name__).info("Bounded EPLB registered %d layers, %d local slots, %d staging bytes",
-                                         len(rows), local, model._hdlab_staging.numel())
+        logging.getLogger(__name__).info(
+            "Bounded EPLB registered %d layers, %d local slots, %d staging bytes, %s routing",
+            len(rows), local, model._hdlab_staging.numel(),
+            "logical-id (fused router kept)" if logical_ids else "physical-id")
 
 
 def logical_loads(state):
@@ -266,13 +413,16 @@ def rearrange(state, new, group, is_profile, rank_mapping, logical_load, policy,
     local = state.model.num_local_physical_experts
     ranks = dist.get_world_size(group)
     expected = (len(weights), local * ranks)
+    folded = getattr(state.model, "_hdlab_expert_maps", None) is not None
     ready = (old.shape == expected and new.shape == expected and new.device.type == "cpu"
              and old.dtype == new.dtype == torch.int64 and new.is_contiguous()
-             and not getattr(state, "_hdlab_swap_in_progress", False))
+             and not getattr(state, "_hdlab_swap_in_progress", False)
+             and (not folded or expert_maps_match(state.model, old)))
     failed = torch.tensor(int(not ready), device="cpu")
     dist.all_reduce(failed, group=group)
     if failed.item():
-        raise RuntimeError("Invalid V4.1 placement or interrupted swap; reload all workers")
+        raise RuntimeError("Invalid V4.1 placement, stale expert_map or interrupted swap; "
+                           "reload all workers")
     root = dist.get_global_rank(group, 0)
     agreed = old.clone()
     dist.broadcast(agreed, root, group)
@@ -306,6 +456,10 @@ def rearrange(state, new, group, is_profile, rank_mapping, logical_load, policy,
         for a, b in swaps:
             new[layer, a] = agreed[layer, b]
             new[layer, b] = agreed[layer, a]
+    if folded:
+        # Same rebalance step as the row exchange and before the map commit:
+        # no forward pass can see moved rows with an old expert_map.
+        fold_expert_maps(state.model, new, [layer for layer, _ in plan])
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     dist.barrier(group)

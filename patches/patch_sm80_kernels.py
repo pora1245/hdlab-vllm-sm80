@@ -2852,6 +2852,28 @@ def _hdlab_get_router_lib():
         if s.count(init_decl) != 1 or s.count(call_ws) != 1:
             raise ValueError("Missing W7-v2 router workspace anchor in moe_runner.py")
         s = s.replace(init_decl, init_decl + cached_ws_decl, 1).replace(call_ws, cached_ws, 1)
+
+    # Bounded V4.1 EPLB in logical-id mode keeps the fused router: expert_map
+    # holds the placement, and a graph-safe kernel records the routed loads.
+    if "HDLAB_EPLB_LOGICAL_ROUTER" not in s:
+        eplb_guard = '            and getattr(self.router, "eplb_state", None) is None\n'
+        logical_guard = '''            and (getattr(self.router, "eplb_state", None) is None
+                 or getattr(self.router.eplb_state, "hdlab_logical_ids", False))
+'''
+        routed = """                        if _rrc == 0:
+                            _hdlab_fused_routing = (_tw, _ti, _bm, _si, _ei, _np)
+"""
+        recorded = """                        if _rrc == 0:
+                            if self.router.eplb_state is not None:
+                                # HDLAB_EPLB_LOGICAL_ROUTER: ids stay logical; count them per slot.
+                                from vllm.distributed.eplb.hdlab_dsv41 import record_loads
+                                record_loads(self.router.eplb_state, _ti)
+                            _hdlab_fused_routing = (_tw, _ti, _bm, _si, _ei, _np)
+"""
+        for before, after in ((eplb_guard, logical_guard), (routed, recorded)):
+            if s.count(before) != 1:
+                raise ValueError("Missing bounded EPLB router anchor in moe_runner.py")
+            s = s.replace(before, after, 1)
     if s != original_runner:
         mr_p.write_text(s)
-        print("Patched moe_runner.py for cached fused router workspace and top-k dispatch")
+        print("Patched moe_runner.py for the cached fused router, top-k dispatch and logical-id EPLB")

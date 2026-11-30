@@ -54,8 +54,15 @@ KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-auto}
 KV_OFFLOADING_BACKEND=${HDLAB_KV_OFFLOADING_BACKEND:-native}
 
 # Asymmetric-SM EPLB weighting (auto | on | off)
-#   auto: enable HDLAB_SM_WEIGHTED_EPLB=1 without forcing --enable-eplb (safe for models without SupportsEplb)
-#   on:   enable HDLAB_SM_WEIGHTED_EPLB=1 and pass --enable-eplb with synchronous torch_gloo (PCIe-safe)
+#   auto: set HDLAB_SM_WEIGHTED_EPLB=1 only; without --enable-eplb nothing is rebalanced
+#   on:   also pass --enable-eplb with bounded synchronous swaps over torch_gloo (PCIe-safe).
+#         window 1000 / interval 4000 keeps the ~0.3 s swap stall near 0.1% of c=32 time.
+#         vLLM starts the step counter at 3/4 of the interval and startup dummy runs
+#         advance it, so read the first rebalance time from the "Rearranging experts" log.
+#         HDLAB_EPLB_KEEP_FUSED_ROUTER=1 (default) keeps the fused SM80 router by folding
+#         the placement into expert_map; 0 restores the physical-id router path.
+#         SM weighting assumes SM-bound MoE. If decode MoE measures HBM-bound, set
+#         HDLAB_SM_WEIGHTED_EPLB=0 (equal rank capacity).
 #   off:  disable SM-weighted EPLB
 SM_EPLB=${HDLAB_SM_EPLB:-auto}
 
@@ -275,6 +282,7 @@ if [[ $HDLAB_CAP_SM80_KERNELS != 0 ]]; then
     -e HDLAB_EPLB_MAX_LAYERS_PER_STEP="${HDLAB_EPLB_MAX_LAYERS_PER_STEP:-4}"
     -e HDLAB_EPLB_MAX_SWAPS_PER_LAYER="${HDLAB_EPLB_MAX_SWAPS_PER_LAYER:-2}"
     -e HDLAB_EPLB_MIN_IMBALANCE_GAIN="${HDLAB_EPLB_MIN_IMBALANCE_GAIN:-0.05}"
+    -e HDLAB_EPLB_KEEP_FUSED_ROUTER="${HDLAB_EPLB_KEEP_FUSED_ROUTER:-1}"
     -e HDLAB_SM_WEIGHTED_EPLB="${HDLAB_SM_WEIGHTED_EPLB:-$([[ $SM_EPLB == off ]] && echo 0 || echo 1)}"
   )
 fi
@@ -339,7 +347,7 @@ fi
 
 # Explicit SM-weighted EPLB flag (only pass --enable-eplb when user opts in on a SupportsEplb model)
 if [[ $SM_EPLB == on ]]; then
-  ARGS+=(--enable-eplb '--eplb-config={"num_redundant_experts":0,"window_size":500,"step_interval":1000,"use_async":false,"communicator":"torch_gloo"}')
+  ARGS+=(--enable-eplb '--eplb-config={"num_redundant_experts":0,"window_size":1000,"step_interval":4000,"use_async":false,"communicator":"torch_gloo"}')
 fi
 
 EXTRA_DOCKER=()
