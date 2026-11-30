@@ -11,18 +11,18 @@
 //   2. every BF16 pattern (2^16): R(v) == v except R(0xFFFF) == 0x7FFF (both NaN);
 //   3. every ordered BF16 pair (2^32): the kernel's lane sum is commutative bit for bit, which
 //      needs the NaN canonicalization (x86 propagates the first NaN operand's payload);
-//   4. every call of every geometry until past the 2^32 counter wrap: all threads of a call
-//      derive the same generation, parity alternates call to call, and the barrier releases
-//      exactly when the last CTA of the call arrives;
+//   4. reachable four-rank phase interleavings across three calls (including bank reuse);
 // plus the packet-level "partially arrived" property and the full four-rank dataflow on random
 // and special inputs against the closed form RN(RN(x0 + x1) + RN(x2 + x3)).
 //
 // Negative controls (each must FAIL, proving the corresponding check has power):
 //   -DBFLY_NEGATIVE_CONTROL=1  wire = ~v without the 0xFFFF fix-up (a written lane can read 0x0000)
 //   -DBFLY_NEGATIVE_CONTROL=2  no NaN canonicalization in the lane sum (payload order leaks)
-//   -DBFLY_NEGATIVE_CONTROL=3  a 12-CTA grid (2^32 / 12 is not an integer: parity breaks at wrap)
+//   -DBFLY_NEGATIVE_CONTROL=3  omit the other rank pair from each rendezvous
 #include <algorithm>
 #include <atomic>
+#include <array>
+#include <set>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -151,37 +151,47 @@ void check_commutative_sum() {
     });
 }
 
-template <unsigned CTAS>
-void check_generation() {
-    // Replays the real counter: call n starts at c_n = n * CTAS (mod 2^32) and adds CTAS
-    // arrivals. Every thread computes gen = counter / CTAS + 1 at entry, after 0..CTAS-1 other
-    // CTAs of the same call may already have arrived, and the barrier completes when
-    // (int)(arrivals - gen * CTAS) >= 0. Runs past the 2^32 wrap.
-    const uint64_t calls = (1ull << 32) / CTAS + 3;
-    const unsigned workers = std::max(1u, std::thread::hardware_concurrency());
-    const uint64_t chunk = (calls + workers - 1) / workers;
-    std::vector<std::thread> pool;
-    for (unsigned t = 0; t < workers; ++t) {
-        const uint64_t lo = t * chunk;
-        const uint64_t hi = std::min(calls, lo + chunk);
-        if (lo >= hi) continue;
-        pool.emplace_back([lo, hi]() {
-            for (uint64_t n = lo; n < hi; ++n) {
-                const uint32_t start = static_cast<uint32_t>(n * CTAS);
-                const uint32_t gen = start / CTAS + 1u;
-                for (uint32_t k = 1; k < CTAS; ++k)
-                    if ((start + k) / CTAS + 1u != gen) fail("threads of one call disagree on gen", n, k);
-                const uint32_t next = static_cast<uint32_t>((n + 1) * CTAS) / CTAS + 1u;
-                if (((gen ^ next) & 1u) == 0) fail("parity does not alternate", n, CTAS);
-                const uint32_t target = gen * CTAS;
-                for (uint32_t arrived = 1; arrived <= CTAS; ++arrived) {
-                    const bool waits = static_cast<int>(start + arrived - target) < 0;
-                    if (waits != (arrived < CTAS)) fail("barrier release point", n, arrived);
-                }
+void check_phase_interleavings() {
+    // Each rank publishes hop completion after its last fenced send, then waits for all four.
+    // A distinct receive/finish step permits a slow reader to lag behind the next call.
+    constexpr int steps = 5;
+    using State = std::array<int, 4>;
+    std::vector<State> pending(1);
+    std::set<State> seen{State{}};
+    bool finished = false;
+    while (!pending.empty()) {
+        const auto state = pending.back();
+        pending.pop_back();
+        bool can_advance = false;
+        for (int r = 0; r < 4; ++r) {
+            const int pos = state[r];
+            if (pos == 3 * steps) continue;
+            const int step = pos % steps;
+            const int start = pos - step;
+            bool ready = true;
+            for (int peer = 0; peer < 4; ++peer) {
+                if (BFLY_NEGATIVE_CONTROL == 3 && (r >> 1) != (peer >> 1)) continue;
+                if ((step == 1 || step == 3) && state[peer] < pos) ready = false;
             }
-        });
+            if (!ready) continue;
+            can_advance = true;
+            for (int peer : state) {
+                if (step == 2 && peer < start + 1) fail("hop 2 before last hop 1 store", pos, peer);
+                if (step == 0 && start && peer < start - 2) fail("next hop 1 before hop 2 done", pos, peer);
+                if (start >= 2 * steps && peer < start - steps)
+                    fail("same bank reused before its reader finished", pos, peer);
+            }
+            auto next = state;
+            ++next[r];
+            if (seen.insert(next).second) pending.push_back(next);
+        }
+        if (!can_advance) {
+            if (state == State{15, 15, 15, 15}) finished = true;
+            else fail("nonterminal phase deadlock", state[0], state[1]);
+        }
     }
-    for (auto& thread : pool) thread.join();
+    if (!finished) fail("all-rank completion unreachable", seen.size());
+    std::printf("reachable four-rank states: %zu\n", seen.size());
 }
 
 void check_packets() {
@@ -264,12 +274,7 @@ int main() {
         {"2^32 words: wire lanes non-zero, full(), decode(encode) = R, full(x) per lane", check_words},
         {"2^16 lanes: R only remaps the NaN 0xFFFF", check_lanes},
         {"2^32 lane pairs: sum is bit-commutative", check_commutative_sum},
-        {"all calls through the wrap, 16 CTAs: generation, parity, barrier", check_generation<16>},
-        {"all calls through the wrap, 8 CTAs: generation, parity, barrier", check_generation<8>},
-        {"all calls through the wrap, 4 CTAs: generation, parity, barrier", check_generation<4>},
-#if BFLY_NEGATIVE_CONTROL == 3
-        {"all calls through the wrap, 12 CTAs (negative control)", check_generation<12>},
-#endif
+        {"four-rank phase and bank reuse under arbitrary skew", check_phase_interleavings},
         {"200k packets x 256 arrival masks", check_packets},
         {"2M four-rank dataflows vs closed form, packet coverage", check_dataflow},
     };

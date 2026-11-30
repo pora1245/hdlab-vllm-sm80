@@ -26,7 +26,7 @@ def butterfly_check(coll):
         total = a.float() + b.float()
         return torch.where(torch.isnan(total), nan, total.bfloat16().view(torch.int16)).view(torch.bfloat16)
 
-    for rows in range(1, 9):
+    for rows in range(1, coll._bfly_rows + 1):
         xs = []
         for r in range(4):
             gen = torch.Generator(device=dev)
@@ -43,8 +43,10 @@ def butterfly_check(coll):
             coll.all_reduce_butterfly(xs[rank], out=static_out)
         static_out.zero_()
         for _ in range(3):
+            static_out.view(torch.int16).copy_(~ref.view(torch.int16))
             graph.replay()
-        torch.cuda.synchronize()
+            torch.cuda.synchronize()
+            assert torch.equal(static_out.view(torch.int16), ref.view(torch.int16))
         exact = torch.equal(out.view(torch.int16), ref.view(torch.int16))
         replayed = torch.equal(static_out.view(torch.int16), ref.view(torch.int16))
         if rank == 0:

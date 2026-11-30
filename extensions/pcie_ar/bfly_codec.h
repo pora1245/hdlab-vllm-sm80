@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Wire format of the 2-hop sentinel butterfly AllReduce (`pcie_ar_butterfly`, butterfly.cuh).
 //
-// A 16 B packet carries eight BF16 lanes and nothing else: no flag word, no fence. A lane that
-// reads 0x0000 has not been written in the current generation, because
-//   * the workspace region is zeroed at allocation and written by nothing but this protocol,
-//   * the receiver stores 0x0000 back into a slot right after consuming it, and
-//   * a sender never puts 0x0000 on the wire:
+// Each 16 B packet carries eight BF16 lanes. For any lane v, wire(v) = ~R(v), where
+// R(0xFFFF) = 0x7FFF (both NaN) and R(v) = v otherwise. The wire lane is always nonzero,
+// and decoding preserves all other patterns, including signed zero and subnormals.
 //
-//       wire(v) = ~R(v)        R(0xFFFF) = 0x7FFF,  R(v) = v otherwise
-//
-// `~` is a bijection on 16-bit patterns and R never yields 0xFFFF, so wire(v) != 0x0000 for all
-// 65,536 inputs. decode(w) = ~w returns R(v): every pattern crosses bit-exactly -- +0, -0,
-// subnormals, +-Inf, finite values and every NaN except one -- and the single NaN pattern 0xFFFF
-// arrives as the NaN 0x7FFF. Unlike a "+0 -> -0" substitution, the sign of zero survives.
-//
-// Readiness is decided per 16-bit lane, so it does not depend on the 16 B store becoming visible
-// at once: a lane is either still 0x0000 or already holds its final value.
+// A zero lane detects a malformed packet. Freshness comes from the all-rank phase ticket
+// in butterfly.cuh: all stores complete before any receiver reads, even for identical inputs.
+// The protocol does not require a 16 B PCIe store to arrive atomically.
 //
 // The header is plain C++ as well, so the CPU-only exhaustive check
 // (tests/pcie_butterfly_codec_test.cpp) runs these exact functions on the host.
