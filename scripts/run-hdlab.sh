@@ -21,15 +21,15 @@
 # Actions (first argument, default start):
 #   ./scripts/run-hdlab.sh [start] [vLLM args...]   start the container; extra args go to `vllm serve`
 #   ./scripts/run-hdlab.sh stop                      stop gracefully, remove the container, then wait
-#                                                    until its GPUs show no memory in use
+#                                                    until its GPUs are below the idle threshold
 #   ./scripts/run-hdlab.sh restart [vLLM args...]    check the new settings first, then stop and start
 # Shutdown: docker gives vLLM STOP_TIMEOUT (30) seconds after SIGTERM before it kills the server.
 #   The container is removed only once it has exited, and the script then waits up to STOP_WAIT
-#   (120) seconds until every GPU in GPU_DEVICES is at or below GPU_IDLE_MIB (100) MiB. Pinned
+#   (120) seconds until every GPU assigned to the container is at or below GPU_IDLE_MIB (100) MiB. Pinned
 #   Engram host memory and the CUDA contexts take about 25-35 seconds to be released.
 # Opt-in runtime knobs (OPTIONAL_ENV below) reach the container only when they are set in your
 #   environment. HDLAB_EXTRA_ENV="NAME1 NAME2" forwards more variables by name.
-#   DRY_RUN=1 prints the docker command instead of running it.
+#   DRY_RUN=1 previews the requested action.
 set -euo pipefail
 
 IMAGE=${IMAGE:-hdlab:v8}
@@ -91,11 +91,11 @@ Usage: scripts/run-hdlab.sh [start|stop|restart] [--] [vLLM args...]
 
   start    (default) start the server container; extra arguments are passed to `vllm serve`
   stop     stop the container gracefully (STOP_TIMEOUT s), remove it, then wait up to STOP_WAIT s
-           until every GPU in GPU_DEVICES shows at most GPU_IDLE_MIB MiB in use
+           until the container's GPUs show at most GPU_IDLE_MIB MiB in use
   restart  check the new settings, then stop the old container and start a new one
 
 Settings come from environment variables; see the comments at the top of this script.
-DRY_RUN=1 prints the docker command instead of running it.
+DRY_RUN=1 previews the requested action.
 EOF
 }
 
@@ -121,8 +121,8 @@ mem_limit_gib() {
     [kK]) echo $(( n / 1048576 )) ;;
     [mM]) echo $(( n / 1024 )) ;;
     [gG]) echo "$n" ;;
-    [tT]) echo $(( n * 1024 )) ;;
-    *) echo $(( n * 1048576 )) ;;
+    [tT]) (( n < 8388608 )) && echo $(( n * 1024 )) ;;
+    *) (( n < 8192 )) && echo $(( n * 1048576 )) ;;
   esac
 }
 
@@ -131,7 +131,7 @@ mem_limit_gib() {
 gpu_mem_used() {
   command -v nvidia-smi >/dev/null 2>&1 || return 1
   local args=(--query-gpu=memory.used "--format=csv,noheader,nounits") out v max=0
-  if [[ $GPU_DEVICES != all ]]; then args+=(-i "$GPU_DEVICES"); fi
+  if [[ $1 != all ]]; then args+=(-i "$1"); fi
   out=$(nvidia-smi "${args[@]}" 2>/dev/null) || return 1
   [[ -n $out ]] || return 1
   while read -r v; do
@@ -142,58 +142,63 @@ gpu_mem_used() {
   echo "$max"
 }
 
-# Waits (up to STOP_WAIT s) until every GPU in GPU_DEVICES is at or below GPU_IDLE_MIB MiB. Only
+# Waits (up to STOP_WAIT s) until every selected GPU is at or below GPU_IDLE_MIB MiB. Only
 # warns on timeout: another process may legitimately be using one of the GPUs.
 wait_gpu_release() {
-  local used deadline=$((SECONDS + STOP_WAIT))
-  while used=$(gpu_mem_used); do
+  local devices=$1 used remaining deadline=$((SECONDS + STOP_WAIT))
+  while used=$(gpu_mem_used "$devices"); do
     if (( used <= GPU_IDLE_MIB )); then
-      echo "run-hdlab: GPUs $GPU_DEVICES released (at most ${used} MiB in use)"
+      echo "run-hdlab: GPUs $devices released (at most ${used} MiB in use)"
       return 0
     fi
-    if (( SECONDS >= deadline )); then
-      warn "GPUs $GPU_DEVICES still have up to ${used} MiB in use after ${STOP_WAIT}s"
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      warn "GPUs $devices still have up to ${used} MiB in use after ${STOP_WAIT}s"
       return 0
     fi
-    sleep 2
+    sleep "$((remaining < 2 ? remaining : 2))"
   done
+  warn "could not query GPU memory for $devices"
   return 0
 }
 
 # Stops $NAME without cutting vLLM's shutdown short, removes it, then waits for its GPUs to drain.
 # docker stop sends SIGTERM and kills the server only after STOP_TIMEOUT seconds. The container is
-# removed once docker reports it as no longer running, so `docker rm -f` never interrupts a clean
-# shutdown. Returns non-zero when the container could not be removed.
+# removed by ID only after Docker confirms it has stopped.
 stop_container() {
   command -v docker >/dev/null 2>&1 || die "docker is not installed"
-  local running deadline i
-  if ! running=$(docker container inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null); then
+  local state id running deadline remaining containers devices
+  if ! state=$(docker container inspect -f '{{.Id}} {{.State.Running}}' "$NAME" 2>/dev/null); then
+    containers=$(docker container ls -a --format '{{.Names}}') ||
+      die "cannot determine whether container $NAME exists"
+    if grep -Fxq -- "$NAME" <<< "$containers"; then
+      die "cannot inspect existing container $NAME"
+    fi
     echo "run-hdlab: no container named $NAME"
-  else
-    if [[ $running == true ]]; then
-      echo "run-hdlab: stopping $NAME (SIGTERM, SIGKILL after ${STOP_TIMEOUT}s)"
-      docker stop -t "$STOP_TIMEOUT" "$NAME" >/dev/null || warn "docker stop $NAME failed"
-    fi
-    deadline=$((SECONDS + STOP_WAIT))
-    while [[ $(docker container inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null) == true ]]; do
-      if (( SECONDS >= deadline )); then
-        warn "$NAME is still running after ${STOP_WAIT}s; removing it by force"
-        break
-      fi
-      sleep 2
-    done
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
-    for ((i = 0; i < 10; i++)); do
-      docker container inspect "$NAME" >/dev/null 2>&1 || break
-      sleep 1
-    done
-    if docker container inspect "$NAME" >/dev/null 2>&1; then
-      warn "could not remove container $NAME"
-      return 1
-    fi
-    echo "run-hdlab: removed $NAME"
+    return 0
   fi
-  wait_gpu_release
+  read -r id running <<< "$state"
+  [[ -n $id && ( $running == true || $running == false ) ]] ||
+    die "unexpected running state from Docker for $NAME"
+  devices=$(docker container inspect -f '{{range .HostConfig.DeviceRequests}}{{join .DeviceIDs ","}}{{end}}' "$id" 2>/dev/null) ||
+    die "cannot inspect GPUs assigned to $NAME"
+  if [[ $running == true ]]; then
+    echo "run-hdlab: stopping $NAME (SIGTERM, SIGKILL after ${STOP_TIMEOUT}s)"
+    docker stop -t "$STOP_TIMEOUT" "$id" >/dev/null || warn "docker stop $NAME failed"
+  fi
+  deadline=$((SECONDS + STOP_WAIT))
+  while :; do
+    running=$(docker container inspect -f '{{.State.Running}}' "$id" 2>/dev/null) ||
+      die "cannot confirm $NAME has stopped"
+    [[ $running == false ]] && break
+    [[ $running == true ]] || die "unexpected running state from Docker for $NAME"
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || die "$NAME is still running after ${STOP_WAIT}s"
+    sleep "$((remaining < 2 ? remaining : 2))"
+  done
+  docker rm "$id" >/dev/null || die "could not remove container $NAME"
+  echo "run-hdlab: removed $NAME"
+  wait_gpu_release "${devices:-all}"
 }
 
 detect_pcie_ar_impl() {
@@ -293,7 +298,8 @@ EXTRA_ARGS=("$@")
 
 case $GPU_DEVICES in
   all) ;;
-  *) [[ $GPU_DEVICES =~ ^[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*$ ]] ||
+  *) _gpu_id='([0-9]+|GPU-[A-Za-z0-9-]+|MIG-[A-Za-z0-9/-]+)'
+     [[ $GPU_DEVICES =~ ^${_gpu_id}(,${_gpu_id})*$ ]] ||
        die "GPU_DEVICES must be 'all' or a comma-separated list of GPU indices or UUIDs, got '$GPU_DEVICES'" ;;
 esac
 need_uint STOP_TIMEOUT "$STOP_TIMEOUT" 0
@@ -301,7 +307,11 @@ need_uint STOP_WAIT "$STOP_WAIT" 0
 need_uint GPU_IDLE_MIB "$GPU_IDLE_MIB" 0
 if [[ $ACTION == stop ]]; then
   (( ${#EXTRA_ARGS[@]} == 0 )) || die "stop takes no further arguments"
-  stop_container || exit 1
+  if [[ ${DRY_RUN:-0} == 1 ]]; then
+    printf 'run-hdlab: would stop and remove %q, then wait for its GPUs\n' "$NAME"
+    exit 0
+  fi
+  stop_container
   exit 0
 fi
 
@@ -319,7 +329,9 @@ case $SM_EPLB in
   *) die "HDLAB_SM_EPLB must be one of: auto, on, off" ;;
 esac
 # The runtime also accepts 0/false/none for off; anything else would silently run exact.
-_ced=$(printf '%s' "${HDLAB_PREFILL_CED_MODE:-exact}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+_ced=$(printf '%s' "${HDLAB_PREFILL_CED_MODE:-exact}" | tr '[:upper:]' '[:lower:]')
+_ced=${_ced#"${_ced%%[![:space:]]*}"}
+_ced=${_ced%"${_ced##*[![:space:]]}"}
 case $_ced in
   exact|fast|off|0|false|none) ;;
   *) die "HDLAB_PREFILL_CED_MODE must be one of: exact, fast, off" ;;
@@ -337,6 +349,7 @@ need_uint SPEC_TOKENS "$SPEC_TOKENS" 1
 need_uint HDLAB_PCIE_AR_MIN_ROWS "$PCIE_AR_MIN_ROWS" 1
 need_uint HDLAB_ENGRAM_QD "$ENGRAM_QD" 1
 [[ -z $ENGRAM_CACHE_MB ]] || need_uint HDLAB_ENGRAM_CACHE_MB "$ENGRAM_CACHE_MB" 0
+SPEC_TOKENS=$((10#$SPEC_TOKENS))
 
 # Probe compiled image capabilities (/opt/hdlab-capabilities.env) for any unset HDLAB_CAP_* var
 if [[ -z ${HDLAB_CAP_KV_OFFLOAD+x} || -z ${HDLAB_CAP_PCIE_AR+x} || -z ${HDLAB_CAP_ENGRAM+x} || -z ${HDLAB_CAP_ADAPTIVE_VERIFY+x} || -z ${HDLAB_CAP_SM80_KERNELS+x} ]]; then
@@ -374,7 +387,9 @@ fi
 
 if [[ -z ${TP_SIZE:-} ]]; then
   if [[ $GPU_DEVICES == all ]]; then
-    TP_SIZE=4
+    _indices=$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null) ||
+      die "cannot count GPUs for GPU_DEVICES=all; set TP_SIZE explicitly"
+    TP_SIZE=$(awk '/^[[:space:]]*[0-9]+[[:space:]]*$/ { n++ } END { print n+0 }' <<< "$_indices")
   else
     # One rank per listed GPU, whether listed by index or by UUID
     IFS=',' read -ra _GPU_ARR <<< "$GPU_DEVICES"
@@ -401,7 +416,7 @@ if [[ $PCIE_AR_IMPL != off && $PCIE_AR_IMPL != none && -n $PCIE_AR_IMPL ]]; then
   # Same bounds as pcie_ar.ce_row_bounds(); outside them the runtime silently drops to NCCL.
   case $PCIE_AR_IMPL in ce-int8|ce-fp8) _ar_limit=4096 ;; *) _ar_limit=256 ;; esac
   need_uint HDLAB_PCIE_AR_MAX_ROWS "$PCIE_AR_MAX_ROWS" "$((10#$PCIE_AR_MIN_ROWS))" "$_ar_limit"
-  if (( TP_SIZE != 4 )); then
+  if (( 10#$TP_SIZE != 4 )); then
     warn "HDLAB_PCIE_AR_IMPL=$PCIE_AR_IMPL needs TP_SIZE=4 (got $TP_SIZE); vLLM will use NCCL instead"
   fi
 fi
@@ -410,7 +425,7 @@ fi
 if [[ $KV_OFFLOADING_SIZE == auto ]]; then
   avail_gib=$(awk "/MemAvailable:/ {printf \"%d\", \$2/1048576}" /proc/meminfo 2>/dev/null || echo 0)
   # MEM_LIMIT caps the container however much the host has free (as a cgroup limit would)
-  if [[ -n $MEM_LIMIT ]]; then
+  if [[ -n $MEM_LIMIT && ! $MEM_LIMIT =~ ^0+([.]0+)?([[:space:]]?[kKmMgGtTpP]?[iI]?[bB]?)$ ]]; then
     _limit_gib=$(mem_limit_gib "$MEM_LIMIT")
     if (( _limit_gib < ${avail_gib:-0} )); then avail_gib=$_limit_gib; fi
   fi
@@ -573,6 +588,8 @@ if [[ $SM_EPLB == on ]]; then
 fi
 
 EXTRA_DOCKER=()
+DOCKER_GPUS="\"device=$GPU_DEVICES\""
+[[ $GPU_DEVICES != all ]] || DOCKER_GPUS=all
 if [[ $HDLAB_CAP_ENGRAM != 0 && $ENGRAM_MODE != ram ]]; then
   EXTRA_DOCKER+=(--security-opt seccomp=unconfined)
 fi
@@ -583,7 +600,7 @@ fi
 RUN=(
   docker run -d --init --name "$NAME"
   ${EXTRA_DOCKER[@]+"${EXTRA_DOCKER[@]}"}
-  --gpus "\"device=$GPU_DEVICES\""
+  --gpus "$DOCKER_GPUS"
   --network host --ipc host
   --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576
   --log-opt max-size=200m --log-opt max-file=3
@@ -596,20 +613,24 @@ RUN=(
 )
 
 if [[ ${DRY_RUN:-0} == 1 ]]; then
+  if [[ $ACTION == restart ]]; then
+    printf 'run-hdlab: would stop and remove %q, then wait for its GPUs\n' "$NAME" >&2
+  fi
   printf '%q ' "${RUN[@]}"; echo
   exit 0
 fi
 
-# restart: the new settings were checked above, so only now take the old server down
-if [[ $ACTION == restart ]]; then
-  stop_container || die "could not remove container $NAME; not starting a new one"
-fi
 mkdir -p "$CACHE_DIR/tmp"
+# Resolve the image before taking down the old server.
+if [[ $ACTION == restart ]]; then
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
+  stop_container
+fi
 # `docker container inspect`: a plain `docker inspect` also matches images and volumes by name
 if _state=$(docker container inspect -f '{{.State.Status}}' "$NAME" 2>/dev/null); then
   die "container $NAME already exists (status: $_state); remove it first with: $0 stop"
 fi
-if _used=$(gpu_mem_used) && (( _used > GPU_IDLE_MIB )); then
+if _used=$(gpu_mem_used "$GPU_DEVICES") && (( _used > GPU_IDLE_MIB )); then
   warn "a GPU in $GPU_DEVICES already has ${_used} MiB in use; if a previous server is still exiting, wait for it or use '$0 restart'"
 fi
 "${RUN[@]}" >/dev/null

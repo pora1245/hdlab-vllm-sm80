@@ -30,6 +30,7 @@ Environment:
                       is read by pcie_ar itself
 """
 import argparse
+import math
 import os
 import sys
 import time
@@ -98,8 +99,9 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if args.iters < 1 or args.warmup < 0 or args.graph_max_rows < 0:
         p.error("--iters must be >= 1, --warmup and --graph-max-rows >= 0")
-    if not (args.timeout > 0 and args.max_rel_err > 0 and args.max_abs_err > 0):
-        p.error("--timeout, --max-rel-err and --max-abs-err must be > 0")
+    if not all(math.isfinite(v) and v > 0
+               for v in (args.timeout, args.max_rel_err, args.max_abs_err)):
+        p.error("--timeout, --max-rel-err and --max-abs-err must be finite and > 0")
     if args.butterfly_max_rows is None:
         raw = os.environ.get("HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS", "").strip()
         try:
@@ -189,14 +191,18 @@ def butterfly_check(torch, dist, coll, dev, rank, max_rows):
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             coll.all_reduce_butterfly(xs[rank], out=static_out)
-        static_out.zero_()  # a replay that writes nothing must not look like a pass
+        ref_bits = ref.view(torch.int16)
+        static_bits = static_out.view(torch.int16)
+        replay_wrong = torch.zeros_like(static_out, dtype=torch.bool)
         for _ in range(3):
+            # Every poisoned bit differs from the reference, even for NaNs and zeros.
+            static_bits.copy_(~ref_bits)
             g.replay()
-        torch.cuda.synchronize(dev)
+            torch.cuda.synchronize(dev)
+            replay_wrong |= static_bits != ref_bits
         del g
-        wrong = torch.tensor([int((out.view(torch.int16) != ref.view(torch.int16)).sum()),
-                              int((static_out.view(torch.int16) != ref.view(torch.int16)).sum())],
-                             dtype=torch.int64)
+        wrong = torch.tensor([int((out.view(torch.int16) != ref_bits).sum()),
+                              int(replay_wrong.sum())], dtype=torch.int64)
         dist.all_reduce(wrong)  # summed over ranks, so every rank reaches the same verdict
         eager_bad, graph_bad = (int(v) for v in wrong.tolist())
         ok = eager_bad == 0 and graph_bad == 0
@@ -233,8 +239,16 @@ def run_case(torch, dist, coll, impl, rows, args, rank, world, dev):
         with torch.cuda.graph(g):
             coll.all_reduce(x, out=y)
         torch.cuda.synchronize(dev)
-        y.fill_(float("nan"))  # a replay that writes nothing must not look like a pass
-        torch.cuda.synchronize(dev)
+        # Check individual writes outside the timed batch, where poisoning and synchronizing
+        # each replay would distort the throughput measurement.
+        replay_wrong = torch.zeros_like(y, dtype=torch.bool)
+        eager_bits = out.view(torch.int16)
+        replay_bits = y.view(torch.int16)
+        for _ in range(3):
+            y.fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize(dev)
+            replay_wrong |= replay_bits != eager_bits
         dist.barrier()
         start = time.perf_counter()
         for _ in range(args.iters):
@@ -252,7 +266,10 @@ def run_case(torch, dist, coll, impl, rows, args, rank, world, dev):
             coll.all_reduce(x, out=y)
         torch.cuda.synchronize(dev)
         us = (time.perf_counter() - start) * 1e6 / calls
-    mine = int((y.view(torch.int16) != out.view(torch.int16)).sum())
+    changed = y.view(torch.int16) != out.view(torch.int16)
+    if graph:
+        changed |= replay_wrong
+    mine = int(changed.sum())
     total = torch.tensor([mine], dtype=torch.int64)
     dist.all_reduce(total)  # every rank's replay counts, not only rank 0's
     replay_diff = int(total.item())
@@ -302,6 +319,11 @@ def main(argv=None):
     dev = _device(int(os.environ.get("LOCAL_RANK", rank)))
     torch.cuda.set_device(dev)
     cases = plan(args, max_rows=getattr(pcie_ar, "MAX_ROWS", 256))
+    if not any(rows for _, rows in cases):
+        if rank == 0:
+            print("No requested rows fit the selected implementations", file=sys.stderr)
+        dist.destroy_process_group()
+        return 2
     if rank == 0:
         print(f"test_pcie_hier: {world} ranks, torch {torch.__version__}, "
               f"pcie_ar {os.path.dirname(os.path.abspath(pcie_ar.__file__))}, "

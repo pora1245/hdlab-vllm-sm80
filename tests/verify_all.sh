@@ -22,7 +22,7 @@
 # install path, then a build in extensions/), and otherwise inside the running server
 # container ($CONTAINER). They are SKIPPED when the library is in neither place.
 #
-# GPU tests (3b, and check 4's GPU test when it runs in a fresh $IMAGE container) are SKIPPED
+# GPU tests (3b and check 4's GPU test) are SKIPPED
 # while the server container $CONTAINER holds any GPU they would use: they would compete with the
 # server for memory. GPU_TEST_FORCE=1 runs them anyway. CHECK_SERVER=0 skips checks 1-3, so the
 # GPU tests can run before a server is started. Their containers are named hdlab-verify-*-<pid>
@@ -44,7 +44,9 @@ RUN_PCIE_TEST=${RUN_PCIE_TEST:-0}
 PCIE_TEST_ARGS=${PCIE_TEST_ARGS:-}
 IMAGE=${IMAGE:-hdlab:v8}
 GPU_DEVICES=${GPU_DEVICES:-0,1,2,3}
-SM80_TEST_GPU=${SM80_TEST_GPU:-${GPU_DEVICES%%,*}}
+DEFAULT_SM80_GPU=${GPU_DEVICES%%,*}
+[[ $DEFAULT_SM80_GPU != all ]] || DEFAULT_SM80_GPU=0
+SM80_TEST_GPU=${SM80_TEST_GPU:-$DEFAULT_SM80_GPU}
 GPU_TEST_FORCE=${GPU_TEST_FORCE:-0}
 GSM8K_FILE=${GSM8K_FILE:-}
 GSM8K_CONCURRENCY=${GSM8K_CONCURRENCY:-1,24}
@@ -69,21 +71,32 @@ TEST_CONTAINERS=()
 
 # docker stop returns once the container has exited (SIGKILL after 10 s); only then remove it.
 stop_test_container() {
-  local name=$1 i
-  docker container inspect "$name" >/dev/null 2>&1 || return 0
-  docker stop -t 10 "$name" >/dev/null 2>&1 || true
+  local name=$1 i running containers
+  if docker container inspect -f '{{.State.Running}}' "$name" >/dev/null 2>&1; then
+    docker stop -t 10 "$name" >/dev/null 2>&1 || true
+  fi
   for ((i = 0; i < 15; i++)); do
-    [[ $(docker container inspect -f '{{.State.Running}}' "$name" 2>/dev/null) == true ]] || break
+    if ! running=$(docker container inspect -f '{{.State.Running}}' "$name" 2>/dev/null); then
+      # Docker may have removed a test launched with --rm.
+      containers=$(docker container ls -a --format '{{.Names}}') || return 1
+      if ! grep -Fxq -- "$name" <<< "$containers"; then return 0; fi
+    elif [[ $running == false ]] && docker rm "$name" >/dev/null 2>&1; then
+      return 0
+    fi
     sleep 2
   done
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  return 1
 }
 cleanup() {
-  local name
+  local rc=$? name
   [[ -z $KLOG ]] || rm -f "$KLOG" "$KLOG.err"
   for name in ${TEST_CONTAINERS[@]+"${TEST_CONTAINERS[@]}"}; do
-    stop_test_container "$name"
+    if ! stop_test_container "$name"; then
+      echo "verification cleanup: could not confirm removal of $name" >&2
+      if (( rc == 0 )); then rc=1; fi
+    fi
   done
+  exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -110,15 +123,36 @@ container_running() {
 # cannot be told apart (--gpus all, a GPU count, no device request, IDs that cannot be compared),
 # they count as busy.
 gpu_busy_reason() {
-  local requests
-  container_running || return 0
+  local requests running containers
+  command -v docker >/dev/null 2>&1 || return 0
+  if ! running=$(docker container inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null); then
+    if ! containers=$(docker container ls -a --format '{{.Names}}' 2>/dev/null) ||
+      grep -Fxq -- "$CONTAINER" <<< "$containers"; then
+      echo "cannot determine whether the server container '$CONTAINER' is running"
+    fi
+    return 0
+  fi
+  [[ $running != false ]] || return 0
+  if [[ $running != true ]]; then
+    echo "cannot determine whether the server container '$CONTAINER' is running"
+    return 0
+  fi
   requests=$(docker container inspect -f '{{json .HostConfig.DeviceRequests}}' "$CONTAINER" 2>/dev/null) || {
     echo "cannot inspect the server container '$CONTAINER'"
     return 0
   }
   python3 - "$1" "$requests" "$CONTAINER" <<'PY' || echo "cannot tell which GPUs '$CONTAINER' uses"
 import json, subprocess, sys
-want = {x.strip() for x in sys.argv[1].split(",") if x.strip()}
+def gpu_id(value):
+    value = value.strip()
+    if value.isdigit():
+        return str(int(value))
+    if value.lower().startswith("gpu-"):
+        return "GPU-" + value[4:].lower()
+    return value.lower()
+
+
+want = {gpu_id(x) for x in sys.argv[1].split(",") if x.strip()}
 name = sys.argv[3]
 try:
     requests = json.loads(sys.argv[2]) or []
@@ -128,7 +162,7 @@ gpu = [r for r in requests
        if r.get("Driver") == "nvidia" or any("gpu" in c for c in (r.get("Capabilities") or []))]
 have = set()
 for r in gpu:
-    ids = [i.strip() for i in (r.get("DeviceIDs") or []) if i.strip()]
+    ids = [gpu_id(i) for i in (r.get("DeviceIDs") or []) if i.strip()]
     if not ids:
         print(f"the server container '{name}' was started with all GPUs (or a GPU count)")
         sys.exit(0)
@@ -139,6 +173,9 @@ if not have:
 if "all" in want or "all" in have:
     print(f"the server container '{name}' and the test would share GPUs ('all')")
     sys.exit(0)
+if any(i.startswith("mig-") for i in want | have):
+    print(f"cannot compare physical GPU ownership for MIG devices with '{name}'")
+    sys.exit(0)
 
 
 def uuids(ids):
@@ -147,7 +184,7 @@ def uuids(ids):
     table = {}
     for line in query.splitlines():
         index, _, uuid = line.partition(",")
-        table[index.strip()] = uuid.strip()
+        table[index.strip()] = gpu_id(uuid)
     return {table[i] if i.isdigit() else i for i in ids}
 
 
@@ -193,7 +230,8 @@ except Exception as e:
 
 
 def flag(name):
-    for i, arg in enumerate(args):
+    for i in range(len(args) - 1, -1, -1):
+        arg = args[i]
         if arg == name and i + 1 < len(args):
             return args[i + 1]
         if arg.startswith(name + "="):
@@ -212,6 +250,7 @@ if not any(a.startswith("--") for a in args):
     print("    vLLM arguments are built inside the container; launch settings not checked")
     sys.exit(77)
 warnings = []
+complete = True
 k = field(flag("--speculative-config"), "num_speculative_tokens")
 sizes = field(flag("--compilation-config"), "cudagraph_capture_sizes")
 if isinstance(k, int) and k > 0 and isinstance(sizes, list):
@@ -220,12 +259,16 @@ if isinstance(k, int) and k > 0 and isinstance(sizes, list):
     else:
         warnings.append(f"cudagraph_capture_sizes has no M={k + 1} bucket for K={k} "
                         f"(c=1 decode pads up to the next size)")
+else:
+    complete = False
+    print("    CUDA graph bucket for verification: not checked")
 for name, value, limit in (
     ("--max-num-batched-tokens", flag("--max-num-batched-tokens"), 3072),
     ("--kv-cache-memory-bytes", flag("--kv-cache-memory-bytes"), 1200000000),
     ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", env.get("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"), 128),
 ):
     if value is None or not value.strip().isdigit():
+        complete = False
         print(f"    {name}: {'not set' if value is None else repr(value)}; not checked")
     elif int(value) > limit:
         warnings.append(f"{name}={int(value)} is above the 80 GiB guardrail {limit}")
@@ -233,7 +276,7 @@ for name, value, limit in (
         print(f"    {name}={int(value)} (80 GiB guardrail {limit})")
 for w in warnings:
     print(f"    WARN {w}")
-sys.exit(1 if warnings else 0)
+sys.exit(1 if warnings else 0 if complete else 77)
 PY
   case $rc in
     0) pass "launch config" ;;
@@ -264,7 +307,7 @@ run_py() {
 # carries its own tag, so no request reuses another one's prefix cache.
 py_gsm8k() {
   cat <<'PY'
-import concurrent.futures, decimal, json, re, sys, time, urllib.request
+import concurrent.futures, decimal, json, re, sys, time, urllib.request, uuid
 url, model, path = sys.argv[1:4]
 conc, max_tokens, timeout = int(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6])
 
@@ -291,14 +334,15 @@ if not items:
     print(f"    {path} has no questions")
     sys.exit(2)
 
-FINAL = re.compile(r"####\s*\$?\s*(-?[\d,]*\d(?:\.\d+)?)")
+FINAL = re.compile(r"^\s*\$?\s*(-?[\d,]*\d(?:\.\d+)?)(?=\s|$|[.!?](?:\s|$))")
 NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+run_id = uuid.uuid4().hex
 
 
 def predicted(text):
-    marked = FINAL.findall(text)
-    if marked:
-        return marked[-1].replace(",", "")
+    if "####" in text:
+        marked = FINAL.match(text.rsplit("####", 1)[1])
+        return marked[1].replace(",", "") if marked else ""
     numbers = NUMBER.findall(text)
     return numbers[-1].replace(",", "") if numbers else ""
 
@@ -312,7 +356,8 @@ def same(pred, gold):
 
 def ask(job):
     i, question, gold = job
-    prompt = f"[gsm8k c={conc} #{i}] Solve step by step and end with #### <number>.\n\n{question}"
+    prompt = (f"[{run_id}-{i}] [gsm8k c={conc} #{i}] "
+              f"Solve step by step and end with #### <number>.\n\n{question}")
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -326,7 +371,11 @@ def ask(job):
             message = json.loads(r.read().decode())["choices"][0]["message"]
     except Exception as e:  # a request that fails counts as a wrong answer
         return False, f"request failed: {e}"
+    if not isinstance(message, dict):
+        return False, "invalid response message"
     text = message.get("content") or ""
+    if not isinstance(text, str):
+        return False, "invalid response content"
     if not text.strip():
         hint = " (the text stayed in reasoning_content)" if message.get("reasoning_content") else ""
         return False, "empty answer" + hint
@@ -348,16 +397,22 @@ sys.exit(0 if correct == len(jobs) else 1)
 PY
 }
 
-http_ok() { curl -sf --connect-timeout 5 --max-time "$HTTP_TIMEOUT" "$1" >/dev/null; }
+http_ok() { curl -sf --connect-timeout 5 --max-time "$2" "$1" >/dev/null; }
 
 if [[ $CHECK_SERVER == 1 ]]; then
   echo "=== [1/6] Health & Model Check ($URL) ==="
-  if ((10#$WAIT_HEALTH_S > 0)) && ! http_ok "$URL/health"; then
+  if ((10#$WAIT_HEALTH_S > 0)); then
     echo "  waiting up to ${WAIT_HEALTH_S}s for $URL/health ..."
     deadline=$((SECONDS + 10#$WAIT_HEALTH_S))
-    until http_ok "$URL/health" || ((SECONDS >= deadline)); do sleep 5; done
+    while :; do
+      remaining=$((deadline - SECONDS))
+      ((remaining > 0)) || die "/health" "no healthy answer from $URL/health"
+      http_ok "$URL/health" "$((remaining < HTTP_TIMEOUT ? remaining : HTTP_TIMEOUT))" && break
+      if ((SECONDS < deadline)); then sleep 1; fi
+    done
+  else
+    http_ok "$URL/health" "$HTTP_TIMEOUT" || die "/health" "no healthy answer from $URL/health"
   fi
-  http_ok "$URL/health" || die "/health" "no healthy answer from $URL/health"
   pass "/health"
   MODEL_ID=$(curl -sf --connect-timeout 5 --max-time "$HTTP_TIMEOUT" "$URL/v1/models" |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])') \
@@ -366,9 +421,9 @@ if [[ $CHECK_SERVER == 1 ]]; then
   check_launch_config
 
   echo "=== [2/6] Deterministic Completion Check ==="
-  python3 - "$URL" "$MODEL_ID" <<'PY' || die "deterministic completion" "see the error above"
+  python3 - "$URL" "$MODEL_ID" "$HTTP_TIMEOUT" <<'PY' || die "deterministic completion" "see the error above"
 import json, sys, urllib.request
-url, model = sys.argv[1], sys.argv[2]
+url, model, timeout = sys.argv[1:4]
 req = urllib.request.Request(
     f"{url}/v1/chat/completions",
     data=json.dumps({
@@ -379,11 +434,12 @@ req = urllib.request.Request(
     }).encode(),
     headers={"Content-Type": "application/json"},
 )
-with urllib.request.urlopen(req, timeout=60) as r:
+with urllib.request.urlopen(req, timeout=int(timeout)) as r:
     resp = json.loads(r.read().decode())
 txt = resp["choices"][0]["message"].get("content") or ""
 print(f"  Response: {txt.strip()!r}")
-assert "391" in txt, f"Expected 391 in response, got {txt!r}"
+if txt.strip() != "391":
+    sys.exit(f"Expected 391, got {txt.strip()!r}")
 print("  Deterministic math check: PASS")
 PY
 
@@ -791,19 +847,28 @@ case $LIB_WHERE in
       mhc_sm80=hdlab_mhc_init,hdlab_mhc_post_collapse_rmsnorm,hdlab_mhc_mix_gemm_cublas,hdlab_mhc_mix_gemm_splitk,hdlab_mhc_sinkhorn_24 \
       "?mxfp4_moe_sm80=sm80_mxfp4_moe_gemm,sm80_mxfp4_moe_w13_swiglu" || rc=$?
     judge "libsm80_kernels.so exports" "$rc" ""
+    _busy=""
+    _sm80_gpu_id='^([0-9]+|GPU-[A-Za-z0-9-]+|MIG-[A-Za-z0-9/-]+)$'
+    if [[ $RUN_SM80_KERNEL_TEST == 1 && $SM80_TEST_GPU =~ $_sm80_gpu_id &&
+      ( $LIB_WHERE != host || ${HDLAB_VERIFY_DEVICE:-} != cpu ) ]]; then
+      _busy=$(gpu_busy_reason "$SM80_TEST_GPU")
+    fi
     if [[ $RUN_SM80_KERNEL_TEST != 1 ]]; then
       skip "sm80_kernels GPU test (Top-K tie-break)" "set RUN_SM80_KERNEL_TEST=1 (needs a free GPU)"
+    elif [[ ! $SM80_TEST_GPU =~ $_sm80_gpu_id ]]; then
+      fail "sm80_kernels GPU test (Top-K tie-break)" "SM80_TEST_GPU must select one GPU by index or UUID"
+    elif [[ -n $_busy && $GPU_TEST_FORCE != 1 ]]; then
+      skip "sm80_kernels GPU test (Top-K tie-break)" \
+        "$_busy; pick a free GPU with SM80_TEST_GPU, stop the server, or set GPU_TEST_FORCE=1"
     elif [[ $LIB_WHERE == host ]]; then
       # The serving container has no VRAM to spare: a local library runs here, an installed
       # one in a fresh container from $IMAGE on SM80_TEST_GPU.
       rc=0
-      run_py host py_sm80_gpu "$LIB_PATH" || rc=$?
+      CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$SM80_TEST_GPU" \
+        run_py host py_sm80_gpu "$LIB_PATH" || rc=$?
       judge "sm80_kernels GPU test (Top-K tie-break)" "$rc" "no CUDA device or torch where the test ran"
     elif ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
       fail "sm80_kernels GPU test (Top-K tie-break)" "docker image $IMAGE is not available here (set IMAGE)"
-    elif _busy=$(gpu_busy_reason "$SM80_TEST_GPU") && [[ -n $_busy && $GPU_TEST_FORCE != 1 ]]; then
-      skip "sm80_kernels GPU test (Top-K tie-break)" \
-        "$_busy; pick a free GPU with SM80_TEST_GPU, stop the server, or set GPU_TEST_FORCE=1"
     else
       rc=0
       run_py image py_sm80_gpu "$LIB_PATH" || rc=$?
