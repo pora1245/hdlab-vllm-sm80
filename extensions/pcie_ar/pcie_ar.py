@@ -384,7 +384,7 @@ class Collective:
             except Exception as error:
                 problem = f"rank {self.arena.rank}: {error}"
         votes = gather(group, (rows, threads, problem))
-        problems = [message for _, _, message in votes if message]
+        problems = list(dict.fromkeys(message for _, _, message in votes if message))
         if not problems and len({vote[:2] for vote in votes}) != 1:
             problems = ["ranks disagree on HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS/_GRID"]
         if problems:
