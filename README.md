@@ -106,7 +106,7 @@ docker build \
 
 Each extension under `extensions/` also provides a standalone `Makefile` and patch script for integrating into an existing vLLM environment without rebuilding the full image.
 
-The build ends with `tools/import_smoke.py`, which imports every vLLM module that the enabled build options patch. It needs no GPU. A base image that lacks a name a patch relies on fails the build instead of the first request.
+The build ends with `tools/import_smoke.py`, which imports the serving stack and checks module groups selected by the build options. It needs no GPU. A base image that lacks a name a patch relies on fails the build instead of the first request.
 
 ## Usage
 

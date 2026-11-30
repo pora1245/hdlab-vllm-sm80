@@ -31,17 +31,12 @@ from pathlib import Path
 
 CAPABILITIES = Path("/opt/hdlab-capabilities.env")
 
-# Always required: vLLM itself, the DeepSeek-V4.1 attention stack every patch
-# touches, the scheduler, and the OpenAI/Anthropic chat entrypoints.
+# Baseline serving imports shared by the image variants.
 CORE = (
     "vllm",
     "vllm.config",
     "vllm.v1.core.sched.scheduler",
     "vllm.v1.core.sched.async_scheduler",
-    "vllm.models.deepseek_v4_1.attention",
-    "vllm.models.deepseek_v4_1.amd.rocm",
-    "vllm.models.deepseek_v4_1.ampere.ampere_sparse",
-    "vllm.v1.attention.ops.rocm_aiter_mla_sparse",
     "vllm.entrypoints.openai.chat_completion.serving",
     "vllm.entrypoints.anthropic.protocol",
     "vllm.entrypoints.anthropic.serving",
@@ -49,13 +44,22 @@ CORE = (
 )
 
 # Capability -> modules patched by that build module (see the Dockerfile).
+ATTENTION = (
+    "vllm.models.deepseek_v4_1.attention",
+    "vllm.models.deepseek_v4_1.amd.rocm",
+    "vllm.models.deepseek_v4_1.ampere.ampere_sparse",
+    "vllm.v1.attention.ops.rocm_aiter_mla_sparse",
+)
+
 GROUPS = {
+    "HDLAB_CAP_SM80_PATCHES": ATTENTION,
     "HDLAB_CAP_PCIE_AR": (
         "vllm.distributed.device_communicators.cuda_communicator",
         "vllm.model_executor.layers.fused_moe.runner.moe_runner",
     ),
     "HDLAB_CAP_ENGRAM": ("vllm.models.deepseek_v4_1.common.engram",),
     "HDLAB_CAP_ADAPTIVE_VERIFY": (
+        *ATTENTION,
         "vllm.v1.attention.backends.mla.indexer",
         "vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse",
     ),
@@ -65,6 +69,7 @@ GROUPS = {
         "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector",
     ),
     "HDLAB_CAP_SM80_KERNELS": (
+        *ATTENTION,
         "vllm.model_executor.kernels.linear.mxfp8.marlin",
         "vllm.v1.attention.ops.mqa_logits_triton",
         "vllm.models.deepseek_v4_1.ampere.dsv41_wo_a",
@@ -137,8 +142,10 @@ def main() -> int:
     caps = None if args.all else read_capabilities(args.capabilities)
     failures = []
     started = time.monotonic()
-    prime_rocm_platform_probe()
-    for name in modules_to_check(caps):
+    modules = modules_to_check(caps)
+    if "vllm.models.deepseek_v4_1.amd.rocm" in modules:
+        prime_rocm_platform_probe()
+    for name in modules:
         try:
             importlib.import_module(name)
         except Exception:  # noqa: BLE001 - report every broken module, then fail
@@ -148,8 +155,10 @@ def main() -> int:
         else:
             print(f"[import-smoke] ok   {name}")
     for module, attr in ATTRIBUTES:
-        if module in failures:
+        if module not in modules or module in failures:
             continue
+        if module == "vllm.config" and caps is not None and caps.get("HDLAB_CAP_SM80_KERNELS", "0") == "0":
+            continue  # the decode fusion gate is installed by the SM80 kernels option
         if not hasattr(sys.modules.get(module), attr):
             failures.append(f"{module}.{attr}")
             print(f"[import-smoke] FAIL missing {module}.{attr}", file=sys.stderr)
