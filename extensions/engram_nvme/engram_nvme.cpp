@@ -601,6 +601,16 @@ struct CallGuard {
     CallGuard& operator=(const CallGuard&) = delete;
 };
 
+// Bound both the output byte count and every input row offset before
+// retaining these buffers in a replayable CUDA callback.
+bool valid_buffers(const int32_t* ids, size_t tokens, size_t heads,
+                   size_t valid, const uint8_t* dst) {
+    if (valid > heads) return false;
+    if (tokens == 0 || heads == 0) return true;
+    return dst && (ids || valid == 0) &&
+           tokens <= PTRDIFF_MAX / RECORD_BYTES / heads;
+}
+
 struct Reader {
     std::vector<int> fds;
     std::deque<Table> tables;  // deque: a Table (RowCache) is never moved
@@ -673,7 +683,7 @@ struct Reader {
 
     void wake() {
         uint64_t one = 1;
-        (void)!write(efd, &one, sizeof(one));
+        while (write(efd, &one, sizeof(one)) < 0 && errno == EINTR) {}
     }
 
     bool done(uint64_t t) const {
@@ -1221,20 +1231,32 @@ struct Reader {
         }
         const uint32_t max_pf_inflight =
             std::max<uint32_t>(1u, (uint32_t)(inflight.size() / 2));
+        auto drain_end = std::chrono::steady_clock::time_point::max();
         bool wake_armed = false;
         bool busy = false;
         for (;;) {
             // More background work is queued: let a blocked caller in first.
             if (busy) yield_to_urgent();
             unsigned wait_n = 0;
+            bool draining = false;
             {
                 UrgentLock g(*this);
-                if (stop && free_slots.size() == inflight.size()) break;
+                draining = stop;
+                if (draining) {
+                    if (free_slots.size() == inflight.size()) break;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (drain_end == std::chrono::steady_clock::time_point::max())
+                        drain_end = now + std::chrono::milliseconds(CLOSE_DRAIN_TIMEOUT_MS);
+                    if (now >= drain_end) {
+                        fatal_locked(-ETIMEDOUT, "close waiting for outstanding reads");
+                        return;
+                    }
+                }
                 if (!wake_armed) wake_armed = arm_wake();
                 busy = pump_locked(max_pf_inflight);
                 // Without an armed wake-up nothing would end a blocking wait.
                 if (!wake_armed) busy = true;
-                if (!busy) wait_n = wait_target_locked();
+                if (!busy && !draining) wait_n = wait_target_locked();
             }
             // One call submits everything pump_locked queued and sleeps for
             // wait_n completions; every completion that is ready by then is
@@ -1250,7 +1272,10 @@ struct Reader {
             unsigned head = *ring.cq_head;
             const unsigned tail =
                 __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
-            if (head == tail) continue;
+            if (head == tail) {
+                if (draining) usleep(200);
+                continue;
+            }
             io_cqes.fetch_add(tail - head, std::memory_order_relaxed);
             UrgentLock g(*this);
             for (; head != tail; ++head) {
@@ -1279,10 +1304,10 @@ struct Reader {
         CallGuard guard(active_calls);
         if (t < 0 || (size_t)t >= tables.size())
             return reject(-EINVAL, "read: bad table index");
+        if (!valid_buffers(ids_i32, num_tokens, part_heads, valid_heads, dst))
+            return reject(-EINVAL, "read: invalid dimensions or buffers");
         const size_t total_out_rows = num_tokens * part_heads;
         if (total_out_rows == 0) return 0;
-        if (dst == nullptr || (ids_i32 == nullptr && valid_heads != 0))
-            return reject(-EINVAL, "read: null buffer");
         Table& T = tables[(size_t)t];
         const uint64_t A = align;
         const bool has_scale_ram = !T.scale_ram.empty();
@@ -1301,7 +1326,7 @@ struct Reader {
                       (has_scale_ram ? 1 : 2));
         uint64_t zero_rows = 0;
         for (size_t tok = 0; tok < num_tokens; ++tok) {
-            const int32_t* tok_ids = ids_i32 + tok * valid_heads;
+            const int32_t* tok_ids = valid_heads ? ids_i32 + tok * valid_heads : nullptr;
             for (size_t h = 0; h < part_heads; ++h) {
                 uint8_t* d = dst + (tok * part_heads + h) * RECORD_BYTES;
                 if (h >= valid_heads) {
@@ -1389,6 +1414,7 @@ struct Reader {
         std::unique_lock<std::mutex>& lk = g.lk;
         if (fatal_io_error) return fatal_rc;
         if (stop) return -ECANCELED;
+        if (jobs.size() > UINT32_MAX) return -EOVERFLOW;
         TicketState& ts = tickets[id];
         ts.remaining = (uint32_t)jobs.size();
         try {
@@ -1433,9 +1459,10 @@ struct Reader {
 
         // 1. No lock: range checks, then sort + dedupe the rows.
         std::vector<uint64_t> rows;
+        if (num_tokens > PTRDIFF_MAX / sizeof(int32_t) / valid_heads) return -EINVAL;
         rows.reserve(num_tokens * valid_heads);
         for (size_t tok = 0; tok < num_tokens; ++tok) {
-            const int32_t* tok_ids = ids_i32 + tok * valid_heads;
+            const int32_t* tok_ids = valid_heads ? ids_i32 + tok * valid_heads : nullptr;
             for (size_t h = 0; h < valid_heads; ++h) {
                 const int64_t g = (int64_t)tok_ids[h];
                 const HeadRange& R =
@@ -1634,7 +1661,7 @@ void ram_gather_callback(void* user_data) {
     }
 
     for (size_t tok = 0; tok < n_tok; ++tok) {
-        const int32_t* tok_ids = c->ids_i32 + tok * v_h;
+        const int32_t* tok_ids = v_h ? c->ids_i32 + tok * v_h : nullptr;
         for (size_t h = 0; h < p_h; ++h) {
             uint8_t* d = c->dst_packed + (tok * p_h + h) * RECORD_BYTES;
             if (h >= v_h) {
@@ -1699,6 +1726,9 @@ void* es_open_v3(const char* path, unsigned long long weight_off,
         std::fprintf(stderr, "es_open_v3: invalid qd=%u align=%u\n", qd, align);
         return nullptr;
     }
+    if (weight_off > INT64_MAX || scale_off > INT64_MAX ||
+        total_rows > (INT64_MAX - weight_off) / VALUE_BYTES ||
+        total_rows > (INT64_MAX - scale_off) / SCALE_BYTES) return nullptr;
     Reader* r = nullptr;
     int bfd = -1;
     const auto fail = [&]() -> void* {
@@ -1717,6 +1747,7 @@ void* es_open_v3(const char* path, unsigned long long weight_off,
         for (auto& d : r->done_ring) d.store(0);
         // O_CLOEXEC: a worker keeps exec'ing helpers after model load (Triton
         // runs ptxas per new kernel); the shard fd must not leak into them.
+        r->fds.reserve(1);
         int fd = ::open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fd < 0) {
             std::fprintf(stderr, "es_open_v3 %s: %s\n", path,
@@ -1738,7 +1769,10 @@ void* es_open_v3(const char* path, unsigned long long weight_off,
             hr.start = range_starts[i];
             hr.end = range_ends[i];
             hr.local_scale_off = total_owned;
-            if (hr.end > hr.start) total_owned += (hr.end - hr.start);
+            if (hr.start > hr.end || hr.end > total_rows ||
+                hr.end - hr.start > SIZE_MAX / SCALE_BYTES - total_owned)
+                return fail();
+            total_owned += hr.end - hr.start;
             T.ranges.push_back(hr);
         }
         if (scale_in_ram && total_owned > 0) {
@@ -1850,7 +1884,8 @@ void* es_make_ctx(void* reader, int table_idx, const int32_t* ids_i32,
                   uint8_t* dst_packed) {
     // nothrow: a C++ exception must not cross the C ABI into ctypes. A null
     // ctx is rejected by es_launch_host_cb, so the caller sees the failure.
-    if (!reader) return nullptr;
+    if (!reader || !valid_buffers(ids_i32, num_tokens, part_heads, valid_heads, dst_packed))
+        return nullptr;
     auto* c = new (std::nothrow) HostCallCtx;
     if (!c) return nullptr;
     c->reader = static_cast<Reader*>(reader);
@@ -1872,6 +1907,11 @@ void* es_make_ram_ctx(const void* weight_ptr, long long weight_stride,
                       const int32_t* ids_i32, size_t num_tokens,
                       size_t part_heads, size_t valid_heads,
                       uint8_t* dst_packed) {
+    if (!valid_buffers(ids_i32, num_tokens, part_heads, valid_heads, dst_packed) ||
+        !weight_ptr || !scale_ptr || weight_stride < VALUE_BYTES ||
+        scale_stride < SCALE_BYTES || vocab_start < 0 || vocab_end < vocab_start ||
+        vocab_end - vocab_start > INT64_MAX / std::max(weight_stride, scale_stride))
+        return nullptr;
     auto* c = new (std::nothrow) RamCallCtx;
     if (!c) return nullptr;
     c->weight_ptr = static_cast<const uint8_t*>(weight_ptr);
@@ -1974,7 +2014,7 @@ int es_launch_prefetch_cb(void* cu_stream, void* reader, int table_idx,
     const CudaApi& cu = cuda_api();
     if (!cu.launch_host_func) return -999;
     if (!reader || !ids_i32 || num_tokens == 0 || valid_heads == 0) return 0;
-    if (num_tokens > SIZE_MAX / valid_heads) return -EINVAL;
+    if (num_tokens > PTRDIFF_MAX / sizeof(int32_t) / valid_heads) return -EINVAL;
     // A host function launched on a capturing stream becomes a graph node and
     // runs again on every replay; this one frees its ctx the first time. So it
     // goes only onto a stream that is known not to be capturing.

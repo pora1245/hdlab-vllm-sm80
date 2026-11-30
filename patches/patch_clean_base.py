@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Strip all gnmac-port hooks and helper files from the base vLLM installation,
 leaving a 100% clean upstream Apache-2.0 vLLM SM80 installation.
 
@@ -7,7 +8,8 @@ hybrid package (or in a top-level module or .pth file): deleting a module that
 is still imported would turn a clean-looking build into an ImportError at serve
 time, so an unknown hook stops the build instead."""
 from pathlib import Path
-import re
+import ast
+import tokenize
 import shutil
 
 P = Path("/usr/local/lib/python3.12/dist-packages")
@@ -20,7 +22,8 @@ def revert_exact(rel: str, patched: str, orig: str) -> None:
         return
     txt = path.read_text()
     if patched in txt:
-        assert txt.count(patched) == 1, f"Expected 1 occurrence in {rel}"
+        if txt.count(patched) != 1:
+            raise SystemExit(f"Expected 1 occurrence in {rel}")
         path.write_text(txt.replace(patched, orig, 1))
         print(f"Reverted gnmac hook in {rel}")
     else:
@@ -56,9 +59,21 @@ revert_exact(
 )
 
 # 4. Refuse to remove gnmac modules that are still imported somewhere.
-_GNMAC_IMPORT = re.compile(
-    r"^\s*(?:from|import)\s+gnmac\w*|import_module\(\s*['\"]gnmac", re.MULTILINE
-)
+def _imports_gnmac(source: str, filename: str) -> bool:
+    for node in ast.walk(ast.parse(source, filename)):
+        if isinstance(node, ast.Import):
+            if any(alias.name.startswith("gnmac") for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith("gnmac"):
+            return True
+        elif isinstance(node, ast.Call) and node.args:
+            func = node.func
+            name = getattr(func, "id", None) or getattr(func, "attr", None)
+            arg = node.args[0]
+            if (name in ("import_module", "__import__") and isinstance(arg, ast.Constant)
+                    and isinstance(arg.value, str) and arg.value.startswith("gnmac")):
+                return True
+    return False
 
 
 def _remaining_gnmac_imports() -> list[str]:
@@ -70,11 +85,12 @@ def _remaining_gnmac_imports() -> list[str]:
     candidates.extend(P.glob("*.pth"))
     hits = []
     for f in candidates:
-        try:
-            txt = f.read_text(errors="ignore")
-        except OSError:
-            continue
-        if "gnmac" in txt and _GNMAC_IMPORT.search(txt):
+        with tokenize.open(f) as stream:
+            txt = stream.read()
+        if f.suffix == ".pth":
+            txt = "\n".join(line for line in txt.splitlines()
+                            if line.startswith(("import ", "import\t")))
+        if "gnmac" in txt and _imports_gnmac(txt, str(f)):
             hits.append(str(f))
     return sorted(hits)
 

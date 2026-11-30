@@ -37,5 +37,5 @@ kernels have 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 | MXFP8 Linear (`MarlinMxfp8LinearKernel`) | Upstream vLLM | **Apache-2.0** | Native SM80+ W8A16 Marlin GEMM fallback |
 | MXFP4 MoE (`MarlinExperts`) | Upstream vLLM | **Apache-2.0** | Native SM80+ W4A16 Marlin MoE (fallback for decode shapes outside the enabled HDLAB paths) |
 | PCIe IPC Small AllReduce | FlashInfer | **Apache-2.0** | Handles 1..23 rows below `ce-int8` crossover |
-| `liburing2` | System dynamic library (`-luring`) | **MIT** | Dynamically linked |
+| `liburing-dev` | System build dependency (`-luring`) | **MIT** | Engram uses Linux system calls directly. The v8 linker omits liburing from the extension’s runtime dependencies. |
 | `TileLang` / `Triton` | PyPI runtime dependencies | **MIT** | JIT kernel compilers |
