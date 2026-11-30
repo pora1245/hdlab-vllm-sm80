@@ -5,7 +5,7 @@
 #   Module 1 (Engram):    HDLAB_ENGRAM_MODE=ram|hybrid|balanced|nvme-cache|nvme
 #   Module 2 (PCIe AR):   HDLAB_PCIE_AR_IMPL=auto|off|ce-int8|ce-int8-hier
 #   Module 3 (CPU KV):    HDLAB_KV_OFFLOADING_SIZE=0|auto|<GiB>
-#   Module 4 (Adaptive):  HDLAB_ADAPTIVE_VERIFICATION=true|false
+#   Module 4 (Adaptive):  HDLAB_ADAPTIVE_VERIFICATION=true|false, HDLAB_ADAPTIVE_FASTPATH=1|0
 #   Module 5 (Prefill):   HDLAB_PREFILL_CED_MODE=exact|fast|off (default: exact)
 #
 # Examples:
@@ -247,6 +247,7 @@ ENVS=(
   -e DSV41_PREFILL_CHUNK_REQS="${DSV41_PREFILL_CHUNK_REQS:-1}"
   -e DSV41_INDEXER_BUF_MULT="${DSV41_INDEXER_BUF_MULT:-6}"
   -e HDLAB_PREFILL_CED_MODE="${HDLAB_PREFILL_CED_MODE:-exact}"
+  -e HDLAB_ADAPTIVE_FASTPATH="${HDLAB_ADAPTIVE_FASTPATH:-1}"
 )
 
 if [[ $HDLAB_CAP_SM80_KERNELS != 0 ]]; then
