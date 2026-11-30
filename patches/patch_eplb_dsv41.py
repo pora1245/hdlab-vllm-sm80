@@ -56,10 +56,19 @@ def _record_logical_ids(router, topk_ids):
 
 
 def _routes_through_eplb_hook(router):
-    # Logical-id routing needs every routed id to pass the replaced hook.
-    code = getattr(getattr(type(router), "_select_experts", None), "__code__", None)
-    return (callable(getattr(router, "_apply_eplb_mapping", None)) and code is not None
-            and "_apply_eplb_mapping" in code.co_names)
+    from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+    from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
+
+    # Only the audited template calls the EPLB hook on every native route.
+    return (getattr(type(router), "select_experts", None) is FusedMoERouter.select_experts
+            and getattr(type(router), "_select_experts", None) is BaseRouter._select_experts)
+
+
+def replay_ids(router, ids):
+    """Replay buffers historically hold post-EPLB physical ids."""
+    slots = router.eplb_state.logical_to_physical_map[:, 0]
+    valid = (ids >= 0) & (ids < slots.numel())
+    return slots[ids.clamp(0, slots.numel() - 1).long()].masked_fill(~valid, -1)
 
 
 def composed_expert_maps(placement, begin, local):
@@ -82,6 +91,13 @@ def composed_expert_maps(placement, begin, local):
     return maps
 
 
+def _map_still_bound(model, layer):
+    runner = model.moe_layers[layer]
+    emap = model._hdlab_expert_maps[layer]
+    return (runner.expert_map is emap and runner.routed_experts.expert_map is emap
+            and emap.data_ptr() == model._hdlab_expert_map_ptrs[layer])
+
+
 def fold_expert_maps(model, placement, layers=None):
     """Write the placement into the bound expert maps in place (stable data_ptr)."""
     maps = model._hdlab_expert_maps
@@ -90,7 +106,7 @@ def fold_expert_maps(model, placement, layers=None):
     if composed.shape[0] != len(maps):
         raise ValueError("Bounded EPLB placement and expert maps disagree on the layer count")
     for layer in range(len(maps)) if layers is None else layers:
-        if model.moe_layers[layer].routed_experts.expert_map is not maps[layer]:
+        if not _map_still_bound(model, layer):
             raise RuntimeError("A V4.1 expert_map was replaced after bounded EPLB binding")
         maps[layer].copy_(composed[layer])
 
@@ -105,8 +121,8 @@ def expert_maps_match(model, placement):
         return False
     maps = model._hdlab_expert_maps
     return len(maps) == composed.shape[0] and all(
-        runner.routed_experts.expert_map is emap and torch.equal(emap.cpu(), row)
-        for runner, emap, row in zip(model.moe_layers, maps, composed))
+        _map_still_bound(model, layer) and torch.equal(emap.cpu(), composed[layer])
+        for layer, emap in enumerate(maps))
 
 
 def check_expert_maps(maps, total, device):
@@ -241,6 +257,8 @@ def bind_state(model, expert_load_view, logical_to_physical_map, logical_replica
             raise ValueError("V4.1 bounded EPLB must start from the linear expert placement")
         for runner in model.moe_layers:
             with gpu_sync_allowed():
+                if runner.expert_map is not runner.routed_experts.expert_map:
+                    raise ValueError("Runner and routed experts must share the same expert_map")
                 if runner.expert_map is None or runner.expert_map.tolist() != expected:
                     raise ValueError("V4.1 expert_map disagrees with EP rank and linear slot order")
             rows.append(marlin_expert_rows(runner, local, expert_load_view.device))
@@ -270,6 +288,7 @@ def bind_state(model, expert_load_view, logical_to_physical_map, logical_replica
     model._hdlab_expert_maps = maps if logical_ids else None
     model._hdlab_slot_begin = begin
     if logical_ids:
+        model._hdlab_expert_map_ptrs = [emap.data_ptr() for emap in maps]
         # Install only after every rank agreed, so all ranks route the same way.
         for runner in model.moe_layers:
             runner.router._apply_eplb_mapping = types.MethodType(_record_logical_ids, runner.router)
@@ -456,10 +475,14 @@ def rearrange(state, new, group, is_profile, rank_mapping, logical_load, policy,
         for a, b in swaps:
             new[layer, a] = agreed[layer, b]
             new[layer, b] = agreed[layer, a]
+            # Dummy steps advance the schedule without overwriting a ring row.
+            # Surviving samples must follow their logical expert into its new slot.
+            history = state.expert_load_window[:, layer]
+            saved = history[:, a].clone()
+            history[:, a].copy_(history[:, b])
+            history[:, b].copy_(saved)
     if folded:
-        # Same rebalance step as the row exchange and before the map commit:
-        # no forward pass can see moved rows with an old expert_map.
-        fold_expert_maps(state.model, new, [layer for layer, _ in plan])
+        state._hdlab_moved_layers = [layer for layer, _ in plan]
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     dist.barrier(group)
@@ -657,6 +680,16 @@ def patch_state(s):
                         )"""
     guarded_commit = "                    if not is_profile and (not bounded_model or moved):\n" + commit
     s = replace_once(s, "                    if not is_profile:\n" + commit, guarded_commit)
+    end_commit = """    src = new_replica_count
+    dst = model_state.logical_replica_count
+    dst.copy_(src, non_blocking=True)"""
+    s = replace_once(s, end_commit, end_commit + """
+    if getattr(model_state.model, "_hdlab_expert_maps", None) is not None:
+        from vllm.distributed.eplb.hdlab_dsv41 import fold_expert_maps
+        with gpu_sync_allowed():
+            fold_expert_maps(model_state.model, new_physical_to_logical_map,
+                             getattr(model_state, "_hdlab_moved_layers", None))
+        model_state._hdlab_moved_layers = None""")
     anchor = guarded_commit
     return replace_once(s, anchor, anchor + """
                         if getattr(eplb_model_state.model, "_hdlab_bounded_eplb", False):
@@ -696,6 +729,15 @@ def prepare_outputs(root):
     body = script.split("# BEGIN installed runtime\n", 1)[1].split("# END installed runtime", 1)[0]
     outputs = {runtime: "# SPDX-License-Identifier: Apache-2.0\n" + body,
                state: patch_state(state.read_text())}
+    router = root / "model_executor/layers/fused_moe/router/fused_moe_router.py"
+    replay = "        if self._routing_replay_out is not None:"
+    outputs[router] = replace_once(router.read_text(), replay, replay + """
+            replay_topk_ids = topk_ids
+            if getattr(getattr(self, "eplb_state", None), "hdlab_logical_ids", False):
+                from vllm.distributed.eplb.hdlab_dsv41 import replay_ids
+                replay_topk_ids = replay_ids(self, topk_ids)""")
+    outputs[router] = replace_once(outputs[router], "                topk_ids.to(torch.int16)",
+                                   "                replay_topk_ids.to(torch.int16)")
     policy = state.parent / "policy/default.py"
     outputs[policy] = patch_capacity(policy.read_text())
     for model in models:
