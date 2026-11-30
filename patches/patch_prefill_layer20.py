@@ -517,6 +517,9 @@ _PAGE_METHODS = """    def _hdlab_ced_has_valid_swa_at(self, blocks: KVCacheBloc
             return False
         start = max(0, hit_len - self._hdlab_ced_window)
         for manager, group in zip(managers, blocks.blocks):
+            # Per-request scratch groups (compressor rings) never join prefix hits.
+            if not manager.kv_cache_spec.prefix_cacheable:
+                continue
             bs = manager.block_size
             stop = (hit_len + bs - 1) // bs
             if stop > len(group):
@@ -534,6 +537,8 @@ _PAGE_METHODS = """    def _hdlab_ced_has_valid_swa_at(self, blocks: KVCacheBloc
         valid_from = svf + self._hdlab_ced_swa_warmup if svf else 0
         valid = self._hdlab_ced_valid_swa_hashes
         for manager, group in zip(self.kv_cache_manager.coordinator.single_type_managers, blocks.blocks):
+            if not manager.kv_cache_spec.prefix_cacheable:
+                continue
             bs = manager.block_size
             stop = min((end_pos + bs - 1) // bs, len(group))
             for i in range(start_pos // bs, stop):
@@ -892,10 +897,11 @@ else:
     print("v1/core/sched/scheduler.py already patched for HDLAB_PREFILL_CED")
 
 # Upgrade previously installed schedulers as well as a fresh installation.
-if "def _hdlab_ced_has_valid_swa_at(self, request:" in s_sch:
+if "    def _hdlab_ced_has_valid_swa_at(" in s_sch:
     first = s_sch.index("    def _hdlab_ced_has_valid_swa_at(")
     last = s_sch.index("    def _hdlab_ced_validate_prefix_hit(", first)
-    s_sch = s_sch[:first] + _PAGE_METHODS + s_sch[last:]
+    if s_sch[first:last] != _PAGE_METHODS:
+        s_sch = s_sch[:first] + _PAGE_METHODS + s_sch[last:]
 
 for old, new in (
     ("self._hdlab_ced_has_valid_swa_at(request, total_hit)",
