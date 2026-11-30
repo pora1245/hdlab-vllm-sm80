@@ -68,16 +68,17 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
 
 ## v8 Decode Optimizations
 
-The v8 additions are Apache-2.0 clean-room implementations. The CUDA kernels have 0 B of local-memory spill on `sm_80`.
+The v8 additions are Apache-2.0 clean-room implementations. The CUDA kernels have 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 
 With SM80 kernels enabled, `scripts/run-hdlab.sh` sets `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` and `HDLAB_MHC_SMALL_M=1` by default. The runtime patches use `0` for either variable when it is unset.
 
 - **Graph-safe mid-M grouped MXFP4 MoE** (`M=48..192`, `HDLAB_SM80_MID_M_MOE=1` by default) uses 4-stage `cp.async`, `ldmatrix.x4`, and fused router BM8/BM16 handoff with 0 B of extra capture VRAM. A warp-uniform `__all_sync` scale vote fixes latent divergence in `small_m::dot`. The path preserves `MarlinExperts.moe_sum` and `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`.
 - **Native SM80 paged decode MQA logits** (`HDLAB_PAGED_MQA_CUDA=1` by default) run up to `2.87x` faster than Triton on `B=96` flattened adaptive verification shapes.
 - **Large-M `wo_a` inter-CTA Split-K** (`M >= 48`) uses swapped-MMA shared memory and fixed-order FP32 reduction with one reusable `8 MiB` workspace per device.
-- **Fix #3, piecewise-graph-safe decode inverse RoPE fusion**, fuses inverse GPT-J RoPE into the sparse MLA BF16 store for decode-only batches under `CompilationMode.NONE` and CUDA graph runtime mode `FULL` or `NONE`. Piecewise CUDA graphs retain the separate rotation.
-- **Fix #7, split-token small-M mHC chain**, uses `hdlab_mhc_small_m_split_norm` for eligible post-mapped boundaries at `T ∈ {1, 4, 6, 8}`, followed by deferred Sinkhorn. The split-norm kernel has 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
+- **Piecewise-graph-safe decode inverse RoPE fusion** folds inverse GPT-J RoPE into the sparse MLA BF16 store for decode-only batches under `CompilationMode.NONE` and CUDA graph runtime mode `FULL` or `NONE`. Piecewise CUDA graphs retain the separate rotation.
+- **Split-token small-M mHC chain** uses `hdlab_mhc_small_m_split_norm` for eligible post-mapped boundaries at `T ∈ {1, 4, 6, 8}`, followed by deferred Sinkhorn. The split-norm kernel has 0 B of local-memory spill across `sm_80`, `sm_86`, and `sm_89`.
 - **Fused mHC Split-K mix with register-resident Sinkhorn-24** (`HDLAB_MHC_MIX_SK_FUSED=1` by default) saves 84 launches per step. The **top-K-only small-M router** (`HDLAB_ROUTER_TOPK_ONLY=1` by default) saves 40 launches per step.
+- **Adaptive verification at `M=6`** uses a dedicated CUDA Graph capture bucket. `scripts/run-hdlab.sh` includes `6` in `cudagraph_capture_sizes` under `--compilation-config`, reducing decode latency by `1.71 ms/step` at `c=1`, `K=5` compared with padding to `M=8`.
 - **Bounded DeepSeek-V4.1 EPLB** is opt-in via `--enable-eplb` (`HDLAB_SM_EPLB=on` in the launcher). It uses at most `8 MiB` of pinned host memory for cycle swaps, zero GPU staging, and a per-step move budget. `mxfp8_sm80.cu` also caches SM counts atomically per device. [`patch_eplb_dsv41.py`](patches/patch_eplb_dsv41.py)
 
 ## Build
@@ -142,6 +143,129 @@ HDLAB_PCIE_AR_IMPL=auto \
 
 Non-`ram` Engram modes use Linux `io_uring_setup`, which requires `--security-opt seccomp=unconfined` (added automatically by `scripts/run-hdlab.sh`).
 
+## Using from Another Project
+
+### Build the image and prepare the checkpoint
+
+Run the build from the HDLAB repository root. Replace `<sm80-vllm-base-image>` with your base image tag.
+
+```bash
+docker build --build-arg BASE_IMAGE='<sm80-vllm-base-image>' \
+  --build-arg ENABLE_SM80_PATCHES=1 --build-arg CLEAN_BASE=1 -t hdlab:v8 .
+```
+
+Use `hdlab:v8` for `main`, `hdlab:v8-pm` for `feat/priority-exclusive`, or `hdlab-dsv41f:v8` for the Compose recipe. For NVLink SXM, build with `--build-arg ENABLE_PCIE_AR=0` and tag the image `hdlab:sxm`.
+
+Download `deepseek-ai/DeepSeek-V4.1-Flash-1017` (~476 GiB, 48 shards).
+
+```bash
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir /path/to/DeepSeek-V4.1-Flash-1017
+```
+
+Set `MODEL_DIR` to the resolved checkpoint directory containing the model index and all shards. For a direct Docker launch, bind-mount it read-only with `-v /path/to/DeepSeek-V4.1-Flash-1017:/models/model:ro`. Avoid mounting a wrapper directory containing relative symlinks to an external shard depot. Those links break inside the container's mount namespace because their targets fall outside the bind mount.
+
+### Launch with `scripts/run-hdlab.sh`
+
+This TP4 setup requires four SM80+ GPUs with 80 GiB VRAM each. Choose CPU and memory-node affinities using `nvidia-smi topo -m`. The example assumes CPUs `0-23` are local to the selected GPUs on NUMA node `0` and that the host can spare `160g` of RAM for the container.
+
+```bash
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 GPU_DEVICES=0,1,2,3 \
+  CPUSET_CPUS=0-23 CPUSET_MEMS=0 MEM_LIMIT=160g IMAGE=hdlab:v8 \
+  ./scripts/run-hdlab.sh
+```
+
+#### Core Environment Variables
+
+| Variable | Launcher default | Purpose |
+| :--- | :--- | :--- |
+| `HDLAB_ENGRAM_MODE` | `hybrid` | Engram RAM/NVMe mode |
+| `HDLAB_PCIE_AR_IMPL` | `auto` | Select collectives by GPU topology |
+| `HDLAB_KV_OFFLOADING_SIZE` | `auto` | Size CPU KV offload from host RAM |
+| `HDLAB_PREFILL_CED_MODE` | `exact` | Exact CED prefill |
+| `HDLAB_ADAPTIVE_VERIFICATION` | `true` | Adaptive DSpark verification |
+| `SPEC_TOKENS` | `5` | DSpark draft length |
+| `HDLAB_SM80_MID_M_MOE` | `1` | Enable grouped mid-M MXFP4 MoE |
+| `HDLAB_SM80_MID_M_MIN` / `HDLAB_SM80_MID_M_MAX` | `48` / `192` | Mid-M MoE row bounds |
+| `HDLAB_PAGED_MQA_CUDA` | `1` | Native paged MQA logits |
+| `HDLAB_MLA_DECODE_FUSE_INV_ROPE` | `1` | Fused decode inverse RoPE |
+| `HDLAB_MHC_MIX_SK_FUSED` | `1` | Fused split-K mHC mix and Sinkhorn |
+| `HDLAB_MHC_SMALL_M` | `1` | Small-M mHC kernels |
+| `HDLAB_ROUTER_TOPK_ONLY` | `1` | Top-K-only small-M router |
+| `HDLAB_MXFP8_ASYM_WAVE` | `0` | Asymmetric SM wave tuning |
+| `HDLAB_SM_EPLB` | `auto` | Apply SM weights without forcing EPLB on |
+| `MAX_NUM_BATCHED_TOKENS` | `3072` | Batched token limit |
+| `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` | `128` | Sparse indexer logits cap |
+| `KV_CACHE_MEMORY` | `1200000000` | GPU KV cache bytes per device |
+
+**Required on 80 GiB cards.** Keep `MAX_NUM_BATCHED_TOKENS=3072`, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`, and `KV_CACHE_MEMORY=1200000000`. The `4096`-token / `192 MB` configuration triggers CUDA OOM on these cards.
+
+### Launch with Docker Compose
+
+In `hdlab-dsv41f-recipe` (linked at the top of this README), copy the environment template.
+
+```bash
+cp .env.example .env
+```
+
+Set these values in `.env`. The recipe entrypoint sets the sparse indexer cap to `128` by default.
+
+```dotenv
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017
+IMAGE=hdlab-dsv41f:v8
+GPU_DEVICES=0,1,2,3
+HDLAB_ENGRAM_MODE=hybrid
+HDLAB_PCIE_AR_IMPL=auto
+MAX_NUM_BATCHED_TOKENS=3072
+KV_CACHE_MEMORY=1200000000
+HDLAB_PRIORITY_EXCLUSIVE=1
+HDLAB_PRIORITY_PROXY=1
+```
+
+```bash
+docker compose build && docker compose up -d
+```
+
+### Call the OpenAI-compatible API
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"What is 6 times 7?"}],"max_tokens":128}'
+```
+
+```python
+import json
+from urllib.request import Request, urlopen
+
+payload = {
+    "model": "deepseek-v4.1-flash",
+    "messages": [{"role": "user", "content": "What is 6 times 7?"}],
+    "max_tokens": 128,
+}
+request = Request(
+    "http://127.0.0.1:8000/v1/chat/completions",
+    data=json.dumps(payload).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+with urlopen(request, timeout=60) as response:
+    print(json.load(response)["choices"][0]["message"]["content"])
+```
+
+### Route interactive requests through the priority lane
+
+With `HDLAB_PRIORITY_EXCLUSIVE=1` and `HDLAB_PRIORITY_PROXY=1` in the Compose recipe, send `"model": "deepseek-v4.1-flash-priority"` to the same endpoint. The alias works with both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`. It temporarily pauses lower-priority batch decode while the interactive request runs.
+
+For a standalone `feat/priority-exclusive` build, set `HDLAB_PRIORITY_EXCLUSIVE=1` and `PORT=18000` when launching vLLM, then run `PM_PROXY_PORT=8000 PM_UPSTREAM_PORT=18000 python3 tools/pm_proxy.py` from that branch to expose the same alias.
+
+### Stop the server and troubleshoot
+
+Run `docker stop -t 20 <container> && docker rm -f <container>`, substituting the container name. Before relaunching, wait for `nvidia-smi` to show `0 MiB` used on the dedicated GPUs. Shutdown and pinned Engram host memory release can take about 25–35 seconds.
+
+- **`io_uring` EPERM.** When running Docker directly with non-`ram` Engram, add `--security-opt seccomp=unconfined`. The launcher and Compose recipe already set this option.
+- **Missing shards or broken relative symlinks.** Point `MODEL_DIR` at the resolved directory with the actual shard files and model index, then recreate the container.
+- **NUMA mismatch.** Check `nvidia-smi topo -m` and align `CPUSET_CPUS` and `CPUSET_MEMS` with the selected GPUs when using the launcher.
+- **CUDA OOM on 80 GiB cards.** Restore the three guardrail values above and check that the previous server has released its GPU allocations.
+
 ## Measurements
 
 ### v8 end-to-end serving
@@ -164,6 +288,26 @@ Decode rates are in tok/s. The non-Korean average covers Coding, Math/JSON, and 
 | `NAT_32K` | 14,660.8 tok/s |
 
 GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed at `13,054.9 tok/s`, and all `8/8` 32K quality checks passed. Exact CED recorded `0%` cache pollution (`ALL_PASS=True`). CPU KV offload verification returned `exact=True` and `exact_match=True`. The run recorded `Xid=0` and `OOM=0`.
+
+### Evaluated but Not Adopted / Default-Off / Deferred
+
+| Experiment | Status | Result |
+| :--- | :--- | :--- |
+| 1-hop SM P2P push | Not adopted (cross-reviewed) | Concurrent SM stores to three peers fell to `0.68–0.77 GB/s` across all PTX store/fence variants. Fence-free 1-hop sentinel took `19.5 µs` vs `11.9 µs` for the ring. **Deferred (On Hold)** for the 2-hop sentinel butterfly (`M ≤ 6`), which reached `5.0–5.8 µs` at `M=1` and `10.8–11.1 µs` vs `11.9 µs` for the ring at `M=6` in isolation (`58–88 µs/step` ceiling). Launch-shape sensitivity and untested 4-process IPC integration remain. |
+| Sibling memcpy (q8 AR) | Not adopted (cross-reviewed) | `18–23%`, `26%`, and `51%` slower at `M=48`, `192`, and `1024`, respectively. The senders share the PCIe receiver-port link (`3→1` scales `3.0×`). |
+| Asymmetric SM wave formula (`HDLAB_MXFP8_ASYM_WAVE`) | Default `0` (cross-reviewed) | `+0.104–0.110 ms/step` at `c=32`. Shape-selective per-`(M,N,K)` tuning for the `M=128` bucket (`−0.22 to −0.27 ms/step` on 108 SMs) is **Deferred (On Hold)**. |
+| Stream-K Mid-M MoE | Not adopted (cross-reviewed) | At `M ≥ 96`, measured SM tail idle was `1.3–6.5%` (`13.6–21.2 µs`), less than the `5.3–26 µs` fixup plus `13–111 µs` persistent-grid loss in the measured cases. Dense-tile `BM32/64` weight reuse for skewed routing is **Deferred (On Hold)**. |
+| 2-Microbatch Decode TBO | Not adopted (cross-reviewed) | `+3.13 to +4.84 ms/step` at `M=192` and `+6.75 to +9.08 ms/step` at `M=96`. The weight-bandwidth penalty from splitting compute (`+11.8–14.2 ms`) exceeded the `9.36 ms` of hidden AR. |
+| DSpark `K=4` / fixed verification | Not adopted (`K=5` adaptive kept) | `K=4` reduced throughput by `10.4%` at `c=1` and `1.8%` at `c=32`. `adaptive=false` cost `95.9 tok/s` (`6.3%`) at `c=32`. The checkpoint's `dspark_block_size=5` rejects `K=6..8`. |
+| Bounded EPLB (`HDLAB_SM_EPLB=on`) | Default `auto` (bounded EPLB off). Deferred (On Hold, pending independent cross-review) | A 454-pair ceiling swap across 40 layers reduced `sm_peak` from `1.2049` to `1.0001` (GSM8K `12/12`, `Xid=0`). The corrected `c=32` delta was `+0.21 ms`, and bypassing the router guard cost `27.2 tok/s`. |
+| V2 adaptive offset / uniform indexer patch | Deferred (On Hold) | The `M=6` graph bucket recovered `1.71 ms` of the `1.91 ms` adaptive overhead at `c=1` without patching vLLM runtime internals. |
+
+### Known Limitations
+
+- **Single-request throughput varies by prompt.** Speculative `accept_len` drives variation at `c=1`. With the `M=6` bucket, steady decode took `13.16 ms/step`. Throughput was `271.2 tok/s` in the full-suite non-Korean average and `258.4 tok/s` in the 3-repeat diagnostic median.
+- **Several kernel studies were isolated single-GPU microbenchmarks.** These include the MXFP8 sweep on a 108-SM GPU, the MXFP4 matched W+S RO floor on a 110-SM GPU, and mHC replay across 84 boundaries on a 110-SM GPU.
+- **Four-process validation remains open for deferred work.** The 2-hop butterfly, dense-tile `BM32/64` MoE, and shape-selective `M=128` MXFP8 table still need full-serving validation. Bounded EPLB still needs independent cross-review.
+- **End-to-end results cover one hardware configuration.** Serving measurements used four CMP 170HX GPUs (SM80, 80 GiB each, PCIe Gen4 x16, `NODE` topology). Other SM80+ GPUs, including SM86, SM89, and SM90, have kernel and launcher support (`sm_80`, `sm_86`, `sm_89`, and `compute_89` PTX) and still need end-to-end benchmarks.
 
 ### Historical end-to-end serving (v1–v7)
 
