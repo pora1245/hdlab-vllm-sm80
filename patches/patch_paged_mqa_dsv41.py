@@ -218,6 +218,13 @@ def main():
     path = args.vllm_dir / MODULE
     source = path.read_text(encoding="utf-8")
     patched = patch_source(source)
+    # The companion FP8 prefill hook shares this module. Its C ABI uses zero
+    # strides as contiguous-layout sentinels, so expanded inputs need Triton.
+    if "HDLAB_MQA_TC_CUDA" in patched and "and q.stride(0) > 0" not in patched:
+        anchor = "        and q.stride(2) == 1\n        and q.stride(1) == 128"
+        if patched.count(anchor) != 1:
+            raise RuntimeError("Expected one FP8 prefill stride guard")
+        patched = patched.replace(anchor, "        and q.stride(0) > 0 and k_fp8.stride(0) > 0 and weights.stride(0) > 0\n" + anchor)
     if patched == source:
         print(f"Already patched {path}")
         return

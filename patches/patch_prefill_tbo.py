@@ -1212,4 +1212,13 @@ elif "def _hdlab_swa_prefix_rows(" not in s4:
 else:
     print("nvidia/model.py already patched for TBO")
 
+# A prior layer can leave an unclamped ragged index set in the metadata.
+# Let the normal attention path construct the per-request CED indices.
+edge_gate = '    if _dsv41_os.environ.get("HDLAB_PREFILL_CAUSAL_EDGE4", "1") == "0":'
+clamp_gate = '    if getattr(attn, "_hdlab_swa_min_pos", None) is not None:\n        return None\n'
+if clamp_gate not in s4:
+    _require(s4.count(edge_gate) == 1, "TBO causal gate anchor not found")
+    s4 = s4.replace(edge_gate, clamp_gate + edge_gate)
+    _stage(mdl_p, s4)
+
 _commit()

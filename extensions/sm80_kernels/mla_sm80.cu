@@ -583,14 +583,18 @@ static int mla_ensure_dynamic_smem(int smem_bytes) {
 
 // Shared argument validation of both entry points.
 static bool mla_prefill_args_ok(
-    const void* q_ptr, const void* kv_ptr, const void* indptr_ptr, const void* attn_sink_ptr,
+    const void* q_ptr, const void* kv_ptr, int num_kv, const void* indices_ptr, const void* indptr_ptr, const void* attn_sink_ptr,
     int has_attn_sink, const void* out_ptr,
     int64_t q_stride_t, int64_t q_stride_h, int64_t kv_stride_n,
     int64_t out_stride_t, int64_t out_stride_h, int num_queries, int num_heads) {
     if (num_queries <= 0 || num_heads <= 0 || num_heads > 16) return false;
     // Every query reads its Q row, two indptr entries and writes its output row. KV and indices may
     // be empty (no query has a key), and empty tensors may report a null base pointer.
-    if (q_ptr == nullptr || indptr_ptr == nullptr || out_ptr == nullptr ||
+    if ((num_kv > 0 && kv_ptr == nullptr) ||
+        ((reinterpret_cast<uintptr_t>(indices_ptr) | reinterpret_cast<uintptr_t>(indptr_ptr) |
+          reinterpret_cast<uintptr_t>(attn_sink_ptr)) & 3u) != 0 ||
+        q_stride_t < 0 || q_stride_h < 0 || out_stride_t < 0 || out_stride_h < 0 ||
+        q_ptr == nullptr || indptr_ptr == nullptr || out_ptr == nullptr ||
         (has_attn_sink && attn_sink_ptr == nullptr)) {
         return false;
     }
@@ -633,7 +637,7 @@ extern "C" int hdlab_sparse_mla_prefill_h16_d512(
     float scale,
     int has_attn_sink,
     void* stream_ptr) {
-    if (!mla_prefill_args_ok(q_ptr, kv_ptr, indptr_ptr, attn_sink_ptr, has_attn_sink, out_ptr,
+    if (!mla_prefill_args_ok(q_ptr, kv_ptr, num_kv, indices_ptr, indptr_ptr, attn_sink_ptr, has_attn_sink, out_ptr,
                              q_stride_t, q_stride_h, kv_stride_n,
                              out_stride_t, out_stride_h, num_queries, num_heads)) {
         return -1;
@@ -683,12 +687,12 @@ extern "C" int hdlab_sparse_mla_prefill_h16_d512_inv_rope(
     float scale,
     int has_attn_sink,
     void* stream_ptr) {
-    if (!mla_prefill_args_ok(q_ptr, kv_ptr, indptr_ptr, attn_sink_ptr, has_attn_sink, out_ptr,
+    if (!mla_prefill_args_ok(q_ptr, kv_ptr, num_kv, indices_ptr, indptr_ptr, attn_sink_ptr, has_attn_sink, out_ptr,
                              q_stride_t, q_stride_h, kv_stride_n,
                              out_stride_t, out_stride_h, num_queries, num_heads)) {
         return -1;
     }
-    if (rope_head_dim < 2 || rope_head_dim > MLA_SCS_FLOATS || (rope_head_dim & 1) != 0 ||
+    if (rope_head_dim < 2 || rope_head_dim > MLA_SCS_FLOATS || cos_sin_stride < rope_head_dim || (rope_head_dim & 1) != 0 ||
         positions_ptr == nullptr || cos_sin_cache_ptr == nullptr ||
         ((reinterpret_cast<uintptr_t>(cos_sin_cache_ptr) & 3u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(positions_ptr) & (pos_is_i32 ? 3u : 7u)) != 0u)) {
@@ -1851,6 +1855,15 @@ static int mladec_run(
         return -1;
     }
     if (has_attn_sink && attn_sink_ptr == nullptr) return -1;
+    if (q_stride0 < 0 || q_stride1 < 0 || out_stride0 < 0 || out_stride1 < 0 ||
+        main_cache_stride0 < int64_t(main_block_size) * 584 ||
+        (has_extra && extra_cache_stride0 < int64_t(extra_block_size) * 584)) return -1;
+    uintptr_t scalar_ptrs = reinterpret_cast<uintptr_t>(main_indptr_ptr) |
+                            reinterpret_cast<uintptr_t>(main_indices_ptr);
+    if (has_extra) scalar_ptrs |= reinterpret_cast<uintptr_t>(extra_indptr_ptr) |
+                                  reinterpret_cast<uintptr_t>(extra_indices_ptr);
+    if (has_attn_sink) scalar_ptrs |= reinterpret_cast<uintptr_t>(attn_sink_ptr);
+    if (scalar_ptrs & 3u) return -1;
 
     const uintptr_t q_u = reinterpret_cast<uintptr_t>(q_ptr);
     const uintptr_t mc_u = reinterpret_cast<uintptr_t>(main_cache_ptr);
@@ -1947,7 +1960,7 @@ int64_t sm80_sparse_mla_decode_workspace_bytes(
     int num_queries,
     int has_extra,
     int num_splits) {
-    if (num_queries <= 0) return 0;
+    if (num_queries <= 0 || num_splits < 0 || num_splits > 64) return 0;
     return mladec_workspace_need(num_queries, mladec_pick_splits(num_queries, has_extra, num_splits));
 }
 

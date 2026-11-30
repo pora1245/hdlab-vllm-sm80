@@ -125,7 +125,7 @@ __global__ void hdlab_dequantize_gather_k_sm80_kernel(
     uint16_t* out_batch = out + static_cast<int64_t>(batch_idx) * out_stride0;
     const int64_t scales_base_off = static_cast<int64_t>(cache_block_size) * 576LL;
 
-    for (int i = warp_id; i < gather_len; i += total_warps) {
+    for (int64_t i = warp_id; i < gather_len; i += total_warps) {
         const int pos = start_pos + i;  // 0 <= pos < seq_len
         const int block_in_seq = pos / cache_block_size;
         const int pos_in_block = pos - block_in_seq * cache_block_size;
@@ -137,7 +137,7 @@ __global__ void hdlab_dequantize_gather_k_sm80_kernel(
         }
         phys_blk = __shfl_sync(0xffffffffu, phys_blk, 0);
 
-        uint16_t* out_row = out_batch + static_cast<int64_t>(offset + i) * out_stride1;
+        uint16_t* out_row = out_batch + (static_cast<int64_t>(offset) + i) * out_stride1;
         uint32_t* dst = reinterpret_cast<uint32_t*>(out_row + lane * 16);
         uint32_t o[8];
 
@@ -194,7 +194,10 @@ extern "C" int hdlab_dequantize_gather_k_sm80(
     // gather_lens may be null; one CTA row per request (grid.y <= 65535); block-table rows are
     // addressed with a non-negative stride.
     if (out == nullptr || k_cache == nullptr || seq_lens == nullptr || block_table == nullptr ||
-        num_reqs > 65535 || bt_stride0 < 0) {
+        num_reqs > 65535 || bt_stride0 < 0 || out_stride0 < 0 || out_stride1 < 512 ||
+        block_stride < int64_t(cache_block_size) * 584 ||
+        ((reinterpret_cast<uintptr_t>(seq_lens) | reinterpret_cast<uintptr_t>(gather_lens) |
+          reinterpret_cast<uintptr_t>(block_table)) & 3u) != 0) {
         return -1;
     }
     if (offset < 0 ||
@@ -212,7 +215,7 @@ extern "C" int hdlab_dequantize_gather_k_sm80(
                        (out_stride1 & 7LL) == 0LL;
     constexpr int kThreads = 256;
     constexpr int kWarpsPerCta = kThreads / 32;  // 8 tokens/CTA
-    int grid_x = (max_tokens + kWarpsPerCta - 1) / kWarpsPerCta;
+    int grid_x = 1 + (max_tokens - 1) / kWarpsPerCta;
     if (grid_x > 2048) grid_x = 2048;
     if (grid_x < 1) grid_x = 1;
     dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(num_reqs), 1u);
