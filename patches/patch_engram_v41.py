@@ -10,6 +10,9 @@
      RAM-resident Engram shards during FULL CUDA Graph decode.
   5. TP4 Head Interleaving (VLLM_DSV41_ENGRAM_NVME_INTERLEAVE=auto) for uniform
      NVMe layers, balancing 2/3/4-gram Zipf miss rates across TP ranks.
+  6. v8.2 hardening (also applied when re-run on an already patched tree):
+     264-byte record layout checks for the NVMe reader and the RAM host gather,
+     and a rank-consistent packed-AllGather decision.
 """
 from pathlib import Path
 
@@ -214,6 +217,120 @@ def _apply_cross_chunk_prefetch():
             print("Patched nvidia/model.py for HDLAB Cross-Chunk Engram Prefetch")
 
 
+_V82_HARDENING = [
+    (
+        # The reader streams fixed 264-byte records (256 B fp8 row + 8 B ue8m0
+        # scales); any other table layout would come back as silent garbage.
+        "safetensors layout check",
+        '''    woff = 8 + hlen + int(w_info["data_offsets"][0])
+    soff = 8 + hlen + int(s_info["data_offsets"][0])
+    total_rows = int(w_info["shape"][0])
+    return shard_path, woff, soff, total_rows''',
+        '''    woff = 8 + hlen + int(w_info["data_offsets"][0])
+    soff = 8 + hlen + int(s_info["data_offsets"][0])
+    total_rows = int(w_info["shape"][0])
+    # HDLAB_ENGRAM_LAYOUT_CHECK: libengram_nvme reads fixed 264-byte records
+    # (256 B fp8 row + 8 B ue8m0 scales); refuse any other table layout.
+    w_shape = [int(x) for x in w_info["shape"]]
+    s_shape = [int(x) for x in s_info["shape"]]
+    w_len = int(w_info["data_offsets"][1]) - int(w_info["data_offsets"][0])
+    s_len = int(s_info["data_offsets"][1]) - int(s_info["data_offsets"][0])
+    if (
+        w_shape != [total_rows, 256]
+        or s_shape != [total_rows, 8]
+        or w_len != total_rows * 256
+        or s_len != total_rows * 8
+    ):
+        raise RuntimeError(
+            "Engram NVMe streaming needs [rows, 256] fp8 + [rows, 8] ue8m0 tables; "
+            f"{shard_path} has weight {w_shape} ({w_len} B), "
+            f"scale {s_shape} ({s_len} B)"
+        )
+    return shard_path, woff, soff, total_rows''',
+    ),
+    (
+        "NVMe reader record guard",
+        '''    def _init_nvme_reader(self, model_dir: str, layer_id: int) -> None:
+        lib = _load_engram_nvme_lib()''',
+        '''    def _init_nvme_reader(self, model_dir: str, layer_id: int) -> None:
+        # HDLAB_ENGRAM_RECORD_GUARD: the reader and the packed264 kernels assume
+        # dim=256 / block_size=32 (264-byte records).
+        if self.dim != 256 or self.block_size != 32:
+            raise RuntimeError(
+                "NVMe Engram needs dim=256 and block_size=32 (264-byte records), "
+                f"got dim={self.dim} block_size={self.block_size}"
+            )
+        lib = _load_engram_nvme_lib()''',
+    ),
+    (
+        "RAM host-gather record guard",
+        '''        self._use_ram_host_gather = (
+            (not self._use_nvme)
+            and cpu_offload
+            and dp_size == 1
+            and _engram_ram_host_gather_enabled()
+        )''',
+        '''        self._use_ram_host_gather = (
+            (not self._use_nvme)
+            and cpu_offload
+            and dp_size == 1
+            and _engram_ram_host_gather_enabled()
+            # ram_gather_callback writes 264-byte records (dim=256, block=32)
+            and dim == 256
+            and block_size == 32
+        )''',
+    ),
+    (
+        # `_layer_id` never existed (the attribute is `layer_id`), so the NVMe
+        # half of this test always saw layer None. The test must also agree on
+        # every rank: a RAM rank stages packed rows only when its table is in
+        # pinned host memory (the configured cpu_offload, which NVMe ranks
+        # override locally and therefore cannot be read back from them).
+        "packed all-gather rank agreement",
+        '''        _lid = getattr(self.embed_tokens, "_layer_id", None)
+        _tps = self.embed_tokens.tp_size
+        _all_ranks_packed = _engram_ram_host_gather_enabled() or all(
+            _engram_layer_uses_nvme(_lid, _r, _tps) for _r in range(_tps)
+        )''',
+        '''        # Every rank must agree: a rank stages packed rows iff its layer is on
+        # NVMe, or its table is in pinned host memory with host gather on.
+        _lid = getattr(self.embed_tokens, "layer_id", None)
+        _tps = self.embed_tokens.tp_size
+        _cfg_cpu_offload = engram_config.cpu_offload if engram_config else True
+        _all_ranks_packed = (
+            _engram_ram_host_gather_enabled() and bool(_cfg_cpu_offload)
+        ) or all(_engram_layer_uses_nvme(_lid, _r, _tps) for _r in range(_tps))''',
+    ),
+]
+
+
+def _apply_v82_hardening(strict: bool) -> None:
+    """Idempotent v8.2 hardening of an HDLAB-patched engram.py. `strict` (fresh
+    patch) requires every anchor; on an older patched tree a missing anchor is
+    reported and that one edit is skipped."""
+    ep = Path(
+        "/usr/local/lib/python3.12/dist-packages/"
+        "vllm/models/deepseek_v4_1/common/engram.py"
+    )
+    esrc = ep.read_text()
+    applied = []
+    for label, old, new in _V82_HARDENING:
+        if new in esrc:
+            continue
+        n = esrc.count(old)
+        if n != 1:
+            msg = f"engram.py v8.2 hardening anchor not found: {label} (count={n})"
+            if strict:
+                raise SystemExit(msg)
+            print("WARNING: " + msg)
+            continue
+        esrc = esrc.replace(old, new, 1)
+        applied.append(label)
+    if applied:
+        ep.write_text(esrc)
+        print("Hardened engram.py: " + ", ".join(applied))
+
+
 if "def _engram_mode()" in src:
     changed = False
     old_cap = "self._max_staging_tokens = max(512, min(int(max_tokens), 2048))"
@@ -231,6 +348,7 @@ if "def _engram_mode()" in src:
         print("engram.py upgraded to dynamic staging & capture-safe NVMe host_cb")
     else:
         print("engram.py base already patched")
+    _apply_v82_hardening(strict=False)
     _apply_cross_chunk_prefetch()
     raise SystemExit(0)
 
@@ -1431,4 +1549,5 @@ src = src.replace(a10, new10, 1)
 
 p.write_text(src)
 print("Patched vllm/models/deepseek_v4_1/common/engram.py cleanly!")
+_apply_v82_hardening(strict=True)
 _apply_cross_chunk_prefetch()

@@ -205,8 +205,11 @@ def can_use_tp_local_greedy(runner, input_batch, grammar_output) -> bool:
         return False
     return True
 '''
-helper_p.write_text(helper_src)
-print("Wrote", helper_p)
+if not helper_p.exists() or helper_p.read_text() != helper_src:
+    helper_p.write_text(helper_src)
+    print("Wrote", helper_p)
+else:
+    print(helper_p, "already up to date")
 
 # ---------------------------------------------------------------------------
 # 2. Patch V2 model_runner.py sample() to use TP-local greedy argmax
@@ -404,3 +407,30 @@ if "HDLAB_V2_GREEDY_ARGMAX" not in s_ds:
     print("Patched dspark/speculator.py for TP-local greedy draft argmax")
 else:
     print("dspark/speculator.py already patched")
+
+# v8.2: the TP-local draft replaces logits_processor(markov_w2, embed) with a plain
+# F.linear on the weight slice; take that path only when the processor adds
+# nothing (scale 1, no soft cap, head in the weight dtype). Applied to fresh and
+# to already patched trees alike.
+_DRAFT_GUARD_OLD = """            and hasattr(self.model, "logits_processor")
+            and getattr(self.model, "draft_id_to_target_id", None) is None
+        )
+        confidence_markov_embeds = []"""
+_DRAFT_GUARD_NEW = """            and hasattr(self.model, "logits_processor")
+            and getattr(self.model, "draft_id_to_target_id", None) is None
+            # HDLAB_TP_DRAFT_HEAD_GUARD: the local bias below is a plain F.linear
+            # in the weight dtype, so the head path it replaces must add nothing.
+            and getattr(self.model.logits_processor, "scale", 1.0) == 1.0
+            and getattr(self.model.logits_processor, "soft_cap", None) is None
+            and not getattr(self.model.logits_processor, "logits_as_input", False)
+            and getattr(self.model.logits_processor, "head_dtype", None)
+            in (None, _w2_weight.dtype)
+        )
+        confidence_markov_embeds = []"""
+s_ds = ds_p.read_text()
+if "HDLAB_TP_DRAFT_HEAD_GUARD" not in s_ds:
+    if s_ds.count(_DRAFT_GUARD_OLD) == 1:
+        ds_p.write_text(s_ds.replace(_DRAFT_GUARD_OLD, _DRAFT_GUARD_NEW, 1))
+        print("Added the TP-local draft head guard to dspark/speculator.py")
+    else:
+        print("WARNING: dspark/speculator.py draft head guard anchor not found; left as is")
