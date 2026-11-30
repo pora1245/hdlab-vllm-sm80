@@ -227,29 +227,29 @@ def patch_attention(s):
 
 _GATE_HEAD = "self._hdlab_decode_inv_rope = ("
 _GATE_REQUIRED = (
+    "num_prefills == 0",
+    "num_decode_tokens == output.shape[0]",
     'os.environ.get("HDLAB_MLA_DECODE_FUSE_INV_ROPE", "0") == "1"',
     'getattr(self, "_hdlab_uncompiled", False)',
     'getattr(forward_context, "cudagraph_runtime_mode", None) in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)',
 )
-# Direct reads raise AttributeError mid-decode on a subclass or forward context
-# that lacks the attribute; the gate must fail closed (no fusion) instead.
-_GATE_FORBIDDEN = ("self._hdlab_uncompiled", "forward_context.cudagraph_runtime_mode")
 
 
 def _check_gate(source):
     if source.count(_GATE_HEAD) != 1:
         raise RuntimeError("Decode inverse RoPE: expected one decode fusion gate")
-    start = source.index(_GATE_HEAD)
-    end = source.find("else None", start)
-    if end < 0:
-        raise RuntimeError("Decode inverse RoPE: unterminated decode fusion gate")
-    gate = source[start:end]
-    missing = [term for term in _GATE_REQUIRED if term not in gate]
-    unsafe = [term for term in _GATE_FORBIDDEN if term in gate]
-    if missing or unsafe:
-        raise RuntimeError(
-            f"Decode inverse RoPE: unsafe decode fusion gate (missing={missing}, direct={unsafe})"
-        )
+    # Check the actual Boolean expression. A comment, an OR, or a negated
+    # condition can contain every required string and still enable unsafe fusion.
+    expected = ast.parse(" and ".join(_GATE_REQUIRED), mode="eval").body
+    for node in ast.walk(ast.parse(source)):
+        if (isinstance(node, ast.Assign)
+                and any(ast.unparse(target) == "self._hdlab_decode_inv_rope" for target in node.targets)
+                and isinstance(node.value, ast.IfExp)
+                and ast.dump(node.value.test) == ast.dump(expected)
+                and isinstance(node.value.orelse, ast.Constant)
+                and node.value.orelse.value is None):
+            return
+    raise RuntimeError("Decode inverse RoPE: unsafe decode fusion gate")
 
 
 def _check_signatures(source):

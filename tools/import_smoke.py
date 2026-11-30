@@ -133,7 +133,7 @@ def main() -> int:
     args = parser.parse_args()
 
     # Never let a smoke check grab a device, even when one happens to be visible.
-    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
     caps = None if args.all else read_capabilities(args.capabilities)
     failures = []
     started = time.monotonic()

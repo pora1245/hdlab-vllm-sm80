@@ -147,6 +147,9 @@ class DecodeInvRopeInstallerTest(unittest.TestCase):
             self.installer._check_gate(
                 rocm.replace('and os.environ.get("HDLAB_MLA_DECODE_FUSE_INV_ROPE", "0") == "1"\n', "")
             )
+        for term in ("num_prefills == 0", "num_decode_tokens == output.shape[0]"):
+            with self.subTest(term=term), self.assertRaisesRegex(RuntimeError, "unsafe decode fusion gate"):
+                self.installer._check_gate(rocm.replace(term, f"({term} or True)"))
         with self.assertRaisesRegex(RuntimeError, "expected one"):
             self.installer._check_gate(rocm + "\n" + self.installer._GATE_HEAD)
 
