@@ -67,7 +67,9 @@ RUN if [ "$ENABLE_ADAPTIVE_VERIFY_SM80" = "1" ]; then \
       python3 -m py_compile \
         /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/indexer.py \
         /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py; \
+        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/model_runner.py; \
     fi && rm -f /tmp/patch_adaptive_verify_sm80.py
 
 # Module 3: Native CPU RAM KV Offloading for DeepSeek-V4.1 (CircularBufferSpec + replicated MLA)

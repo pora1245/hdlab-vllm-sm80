@@ -41,7 +41,7 @@ For a ready-to-run, from-source Docker Compose serving recipe for DeepSeek-V4.1-
 ### 4. SM80 Adaptive Verification & Custom Compute Kernels — [`extensions/sm80_kernels/`](extensions/sm80_kernels/README.md)
 - **What it solves**: Upstream vLLM disables DSpark adaptive verification on SM80, routes MXFP8/MXFP4/MLA/WoA/Router ops through generic or Triton fallbacks, redundantly gathers `[M, 129280]` logits across PCIe during greedy sampling and DSpark drafting, and hits wave-quantization stragglers on asymmetric SM counts (`128/126/110/108` on CMP 170HX).
 - **What it does**:
-  - `patches/patch_adaptive_verify_sm80.py`: enables SM80 flattened device query lengths in `indexer.py`, computes `req_id_per_token` on GPU via sync-free `torch.searchsorted` in `rocm_aiter_mla_sparse.py`, and enables `AttentionCGSupport.ALWAYS` on Ampere sparse MLA/SWA metadata builders.
+  - `patches/patch_adaptive_verify_sm80.py`: enables SM80 flattened device query lengths in `indexer.py`, computes `req_id_per_token` on GPU via sync-free `torch.searchsorted` in `rocm_aiter_mla_sparse.py`, and enables `AttentionCGSupport.ALWAYS` on Ampere sparse MLA/SWA metadata builders. With `HDLAB_ADAPTIVE_FASTPATH=1` (default), a draft budget that the CPU fully determines (every scheduled draft, none, or a single verifying request) reuses exact host offsets in one upload and skips the device ranker, and those steps keep the sparse indexer's uniform preparation kernel, including padded CUDA Graph buckets such as `(6, 6)` at `c=1` and `(192, 32)` at `c=32`.
   - `extensions/sm80_kernels/` (`libsm80_kernels.so`, 8 `.cu` modules + `sm80_common.cuh`) + `patches/patch_sm80_kernels.py`:
     - `mxfp4_moe_sm80.cu`: Prefill Adaptive-16 `BM=128` MXFP4 MoE (`1.21x–1.29x` faster than Marlin at `M=1536..3072`) + small-M `chunk=8` persistent decode MXFP4 MoE (`M <= 16`, `4.39 ms` vs `4.53 ms` Marlin on 108-SM GPU, `0 B` spill).
     - `mxfp8_sm80.cu`: Zero-LUT XOR-swizzled Marlin MXFP8 → BF16 unrepack+dequant into cuBLAS (`M >= 768`, BF16 subnormal & E4M3FN/E8M0 NaN-preserving) + single-launch SM80 MXFP8 decode GEMM covering all 6 DeepSeek-V4.1 linear shapes including Engram `6144->25600` with 108/110-SM wave-aligned schedules (`9.74 -> 5.92 ms` across 208 calls on 108-SM GPU at `M=192`, `0 B` spill).
@@ -183,6 +183,7 @@ MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017 GPU_DEVICES=0,1,2,3 \
 | `HDLAB_KV_OFFLOADING_SIZE` | `auto` | Size CPU KV offload from host RAM |
 | `HDLAB_PREFILL_CED_MODE` | `exact` | Exact CED prefill |
 | `HDLAB_ADAPTIVE_VERIFICATION` | `true` | Adaptive DSpark verification |
+| `HDLAB_ADAPTIVE_FASTPATH` | `1` | Exact host offsets and uniform indexer preparation for CPU-determined adaptive budgets (`0` restores the previous runtime path) |
 | `SPEC_TOKENS` | `5` | DSpark draft length |
 | `HDLAB_SM80_MID_M_MOE` | `1` | Enable grouped mid-M MXFP4 MoE |
 | `HDLAB_SM80_MID_M_MIN` / `HDLAB_SM80_MID_M_MAX` | `48` / `192` | Mid-M MoE row bounds |
@@ -300,7 +301,7 @@ GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed
 | 2-Microbatch Decode TBO | Not adopted (cross-reviewed) | `+3.13 to +4.84 ms/step` at `M=192` and `+6.75 to +9.08 ms/step` at `M=96`. The weight-bandwidth penalty from splitting compute (`+11.8–14.2 ms`) exceeded the `9.36 ms` of hidden AR. |
 | DSpark `K=4` / fixed verification | Not adopted (`K=5` adaptive kept) | `K=4` reduced throughput by `10.4%` at `c=1` and `1.8%` at `c=32`. `adaptive=false` cost `95.9 tok/s` (`6.3%`) at `c=32`. The checkpoint's `dspark_block_size=5` rejects `K=6..8`. |
 | Bounded EPLB (`HDLAB_SM_EPLB=on`) | Default `auto` (bounded EPLB off). Deferred (On Hold, pending independent cross-review) | A 454-pair ceiling swap across 40 layers reduced `sm_peak` from `1.2049` to `1.0001` (GSM8K `12/12`, `Xid=0`). The corrected `c=32` delta was `+0.21 ms`, and bypassing the router guard cost `27.2 tok/s`. |
-| V2 adaptive offset / uniform indexer patch | Deferred (On Hold) | The `M=6` graph bucket recovered `1.71 ms` of the `1.91 ms` adaptive overhead at `c=1` without patching vLLM runtime internals. |
+| V2 adaptive offset / uniform indexer patch | Implemented, default on (`HDLAB_ADAPTIVE_FASTPATH=1`). GPU A/B pending | The `M=6` graph bucket recovered `1.71 ms` of the `1.91 ms` adaptive overhead at `c=1`. The remaining offset uploads, device offset arithmetic, ranker and lost uniform indexer preparation are removed only where the CPU knows every admitted draft count. CPU checks against the stock v8 sources found identical offsets and indexer metadata buffers in every tested configuration. Throughput has not been measured. |
 
 ### Known Limitations
 
