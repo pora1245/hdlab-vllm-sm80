@@ -1,9 +1,11 @@
 """Single-node TP4 CUDA IPC collectives. A workspace has one collective order."""
 import ctypes as C
 from functools import lru_cache
+import logging
 import os
 from pathlib import Path
 import socket
+import threading
 
 import torch
 import torch.distributed as dist
@@ -22,6 +24,12 @@ MOE_IDS_I64 = 1
 MOE_MAP_I64 = 2
 MOE_ACC_BF16 = 4
 MOE_MAX_TOPK = 32
+# 2-hop sentinel butterfly (butterfly.cuh): rows compiled into libpcie_ar.so (bfly::max_rows)
+# and HDLAB_PCIE_AR_BUTTERFLY_GRID -> threads per CTA. Every geometry launches 1024 threads.
+BUTTERFLY_MAX_ROWS = 8
+BUTTERFLY_GRIDS = {"16x64": 64, "8x128": 128, "4x256": 256}
+BUTTERFLY_SYMBOLS = ("pcie_ar_butterfly", "pcie_ar_butterfly_prepare", "pcie_stream_capture_id")
+logger = logging.getLogger("vllm.hdlab.pcie_ar")
 # Symbols added after the first libpcie_ar.so ABI. A library built before them still loads;
 # the features that need them simply report themselves as unavailable.
 OPTIONAL_SYMBOLS = frozenset({
@@ -30,6 +38,10 @@ OPTIONAL_SYMBOLS = frozenset({
     "pcie_ar_q8_from_moe_start",
     "pcie_ar_q8_from_moe",
     "pcie_ar_q8_from_moe_split",
+    "pcie_ar_butterfly",
+    "pcie_ar_butterfly_prepare",
+    "pcie_ar_butterfly_layout",
+    "pcie_stream_capture_id",
 })
 
 
@@ -102,6 +114,10 @@ def library():
         "pcie_gap": (Int, Pointer, Int, Pointer),
         "pcie_small_f32_ar": (Int, C.POINTER(Pointer), Int, Int, Pointer, Pointer, Pointer),
         "pcie_small_ag_lastdim": (Int, C.POINTER(Pointer), Int, Int, Int, Pointer, Pointer, Pointer),
+        "pcie_ar_butterfly": (Int, C.POINTER(Pointer), Int, Int, Pointer, Pointer, Int, Pointer),
+        "pcie_ar_butterfly_prepare": (Int, Int, C.POINTER(Int), Int),
+        "pcie_ar_butterfly_layout": (Int, C.POINTER(C.c_longlong), Int),
+        "pcie_stream_capture_id": (Int, Pointer, C.POINTER(Int), C.POINTER(C.c_ulonglong)),
     }
     for name, (result, *arguments) in signatures.items():
         function = getattr(lib, name, None)
@@ -129,6 +145,30 @@ def call(name, *args):
 def ce_fanout_enabled():
     """HDLAB_PCIE_CE_FANOUT=1: run the 3 CE copies of each q8 phase on 3 parallel streams."""
     return os.environ.get("HDLAB_PCIE_CE_FANOUT", "0").strip() == "1"
+
+
+def butterfly_settings():
+    """Parse the opt-in 2-hop butterfly AllReduce settings.
+
+    HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS: largest M sent through the butterfly (0 = off, default;
+    at most BUTTERFLY_MAX_ROWS). HDLAB_PCIE_AR_BUTTERFLY_GRID: 16x64 (default), 8x128 or 4x256.
+    Returns (max_rows, threads_per_cta, problem). Never raises: a bad value only turns the
+    butterfly off and is reported, so it cannot disable the CE AllReduce with it.
+    """
+    raw_rows = os.environ.get("HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS", "").strip()
+    raw_grid = os.environ.get("HDLAB_PCIE_AR_BUTTERFLY_GRID", "").strip().lower() or "16x64"
+    try:
+        rows = int(raw_rows) if raw_rows else 0
+    except ValueError:
+        rows = -1
+    if not 0 <= rows <= BUTTERFLY_MAX_ROWS:
+        return 0, 64, (f"HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS={raw_rows!r} must be an integer "
+                       f"in 0..{BUTTERFLY_MAX_ROWS}")
+    threads = BUTTERFLY_GRIDS.get(raw_grid)
+    if threads is None:
+        return 0, 64, (f"HDLAB_PCIE_AR_BUTTERFLY_GRID={raw_grid!r} must be one of "
+                       f"{', '.join(BUTTERFLY_GRIDS)}")
+    return rows, threads, None
 
 
 def moe_epilogue_enabled():
@@ -311,6 +351,128 @@ class Collective:
         if failures:
             raise RuntimeError(f"PCIe extension initialization failed: {failures}")
         self.arena = IpcArena(group, device, size)
+
+        # Opt-in 2-hop sentinel butterfly for tiny BF16 AllReduces (all_reduce_butterfly).
+        self._bfly_rows = 0
+        self._bfly_threads = 64
+        self._bfly_events = None
+        self._bfly_lock = threading.Lock()
+        self._bfly_eager_stream = None  # stream handle of the last eager butterfly call
+        self._bfly_capture = None       # (capture id, stream handle) of the last captured call
+        self.butterfly_status = self._init_butterfly(group)
+
+    def _init_butterfly(self, group):
+        """Agree on the butterfly configuration on all ranks. Disables it instead of raising."""
+        rows, threads, problem = butterfly_settings()
+        events = None
+        if rows and problem is None:
+            try:
+                if not has(*BUTTERFLY_SYMBOLS):
+                    raise RuntimeError("libpcie_ar.so predates pcie_ar_butterfly")
+                info = (Int * 5)()
+                with torch.cuda.device(self.device):
+                    # Also loads the kernel, so the first call may come inside a graph capture.
+                    call("pcie_ar_butterfly_prepare", threads, info, 5)
+                    ctas, per_sm, sms, local_bytes, _ = list(info)
+                    if per_sm * sms < ctas:
+                        raise RuntimeError(f"{ctas} CTAs exceed residency ({per_sm}/SM x {sms} SMs)")
+                    if local_bytes:
+                        raise RuntimeError(f"kernel uses {local_bytes} B of local memory")
+                    events = (torch.cuda.Event(), torch.cuda.Event())
+                    for event in events:
+                        event.record()  # materialize the CUDA events before any capture
+            except Exception as error:
+                problem = f"rank {self.arena.rank}: {error}"
+        votes = gather(group, (rows, threads, problem))
+        problems = [message for _, _, message in votes if message]
+        if not problems and len({vote[:2] for vote in votes}) != 1:
+            problems = ["ranks disagree on HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS/_GRID"]
+        if problems:
+            status = "off (" + "; ".join(problems) + ")"
+            logger.warning("PCIe butterfly AllReduce disabled: %s", status)
+            return status
+        if not rows:
+            return "off"
+        self._bfly_rows, self._bfly_threads, self._bfly_events = rows, threads, events
+        status = f"on: 1 <= M <= {rows}, grid {1024 // threads}x{threads}"
+        logger.info("PCIe butterfly AllReduce %s", status)
+        return status
+
+    def supports_butterfly(self, value):
+        """Whether `all_reduce_butterfly` takes `value`: [M, 5120] BF16, 1 <= M <= the gate.
+
+        Depends only on shape and dtype, so every rank makes the same choice. Alignment and
+        contiguity are fixed up locally by the call and never change the answer.
+        """
+        rows = self._bfly_rows
+        return (rows > 0 and not self.arena.closed and isinstance(value, torch.Tensor)
+                and value.dtype == torch.bfloat16 and value.ndim == 2
+                and value.shape[1] == HIDDEN and 1 <= value.shape[0] <= rows)
+
+    def all_reduce_butterfly(self, value, out=None):
+        """2-hop sentinel butterfly AllReduce of a small [M, 5120] BF16 tensor (opt-in).
+
+        Exchanges with rank ^ 1, then rank ^ 2; every 16 B packet carries its own arrival marker,
+        so there is no fence or flag on the data path. The result is bit-identical on all four
+        ranks: RN(RN(x0 + x1) + RN(x2 + x3)) with FP32 additions and BF16 round-to-nearest-even
+        per hop. Like every collective here, all ranks must issue the same sequence of calls.
+
+        Calls on this workspace must never overlap on the device. Eager calls that switch stream
+        wait on an event recorded after the previous eager call; calls that switch stream inside
+        one CUDA graph capture wait on an event captured after the previous call. Across a capture
+        boundary the caller orders graph replays against eager calls (same stream, or a sync),
+        as vLLM does for all of its graphs.
+        """
+        if not self.supports_butterfly(value):
+            raise ValueError("unsupported tensor for the butterfly AllReduce")
+        if value.device != self.device:
+            raise ValueError(f"input is on {value.device} but the workspace on {self.device}")
+        source = value.contiguous()
+        if source.data_ptr() % 16:
+            source = source.clone()
+        if out is None:
+            out = torch.empty(source.shape, device=self.device, dtype=source.dtype)
+        elif (out.device != self.device or out.shape != source.shape or out.dtype != source.dtype
+              or not out.is_contiguous() or out.data_ptr() % 16
+              or out.untyped_storage().data_ptr() == value.untyped_storage().data_ptr()):
+            raise ValueError("output must be contiguous, aligned and independent of the input")
+        with torch.cuda.device(self.device):
+            stream = torch.cuda.current_stream(self.device)
+            with self._bfly_lock:
+                capture = self._bfly_capture_id(stream)
+                self._bfly_order(stream, capture)
+                call("pcie_ar_butterfly", self.arena.pointers, self.arena.rank, source.shape[0],
+                     source.data_ptr(), out.data_ptr(), self._bfly_threads, stream.cuda_stream)
+                self._bfly_mark(stream, capture)
+        return out
+
+    def _bfly_capture_id(self, stream):
+        """None outside stream capture, else the id of the capture sequence `stream` is in."""
+        if not torch.cuda.is_current_stream_capturing():
+            return None
+        status, sequence = Int(), C.c_ulonglong()
+        call("pcie_stream_capture_id", stream.cuda_stream, C.byref(status), C.byref(sequence))
+        if status.value != 1:
+            raise RuntimeError("butterfly AllReduce issued into an invalidated stream capture")
+        return sequence.value
+
+    def _bfly_order(self, stream, capture):
+        """Make this call start after the previous one when the stream changed."""
+        handle = stream.cuda_stream
+        if capture is None:
+            if self._bfly_eager_stream not in (None, handle):
+                stream.wait_event(self._bfly_events[0])
+        elif self._bfly_capture is not None and self._bfly_capture[0] == capture \
+                and self._bfly_capture[1] != handle:
+            stream.wait_event(self._bfly_events[1])
+
+    def _bfly_mark(self, stream, capture):
+        if capture is None:
+            self._bfly_events[0].record(stream)
+            self._bfly_eager_stream = stream.cuda_stream
+        else:
+            self._bfly_events[1].record(stream)
+            self._bfly_capture = (capture, stream.cuda_stream)
 
     def supports(self, value):
         max_rows = 4096 if self.impl in ("ce-int8", "ce-fp8") else MAX_ROWS

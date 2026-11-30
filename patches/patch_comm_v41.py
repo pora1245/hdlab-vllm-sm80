@@ -15,7 +15,11 @@ that code would run moe_sum on `moe_out` [M, topk, 5120] into `output` [M, 5120]
 None when every top-k slot is summed). `output` must reach `comm.all_reduce` untouched: no
 copy and no in-place update in between. A `+ shared_out` on the way goes through
 `pcie.moe_epilogue_add_shared(comm, output, shared_out)` (True = skip the add); anything else
-that needs the dense sum first calls `pcie.moe_epilogue_flush(comm)`."""
+that needs the dense sum first calls `pcie.moe_epilogue_flush(comm)`.
+
+Opt-in 2-hop butterfly (HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS > 0, default 0): BF16 [M, 5120] with
+M <= that gate is reduced by `pcie_ce.all_reduce_butterfly` after the defer and gather-only
+hooks and before the CE window and the FlashInfer PCIe IPC ring, which handles it otherwise."""
 from pathlib import Path
 
 p = Path(
@@ -31,6 +35,14 @@ moe_hook = moe_anchor + """        if getattr(self, "_hdlab_moe_epilogue", None)
             _hdlab_moe_out = self.pcie_ce_ar_comm.moe_epilogue_dispatch(self, input_)
             if _hdlab_moe_out is not None:
                 return _hdlab_moe_out
+"""
+
+# The butterfly decision depends on shape and dtype only, so every rank takes the same branch.
+ce_anchor = """            if pcie_ce.supports(input_):
+                return pcie_ce.all_reduce(input_)
+"""
+bfly_dispatch = """            if pcie_ce.supports_butterfly(input_):
+                return pcie_ce.all_reduce_butterfly(input_)
 """
 
 if "pcie_ce_ar_comm" in src:
@@ -72,9 +84,14 @@ if "pcie_ce_ar_comm" in src:
         assert src.count(moe_anchor) == 1, "all_reduce anchor not found"
         src = src.replace(moe_anchor, moe_hook, 1)
         changed = True
+    if "supports_butterfly" not in src:
+        assert src.count(ce_anchor) == 1, "pcie_ce.supports dispatch anchor not found"
+        src = src.replace(ce_anchor, bfly_dispatch + ce_anchor, 1)
+        changed = True
     if changed:
         p.write_text(src)
-        print("Patched existing cuda_communicator.py with HDLAB defer/gather-only/MoE-epilogue AR hooks!")
+        print("Patched existing cuda_communicator.py with HDLAB defer/gather-only/MoE-epilogue/"
+              "butterfly AR hooks!")
     else:
         print("cuda_communicator.py already patched")
     raise SystemExit(0)
@@ -161,9 +178,7 @@ ar_dispatch = """        pcie_ce = self.pcie_ce_ar_comm
                 return pcie_ce.all_reduce_gather_only(input_)
             if getattr(self, "_hdlab_gather_only_fired", False):
                 raise RuntimeError("Unexpected second AllReduce before fused q8_unpack consumed pending gather buffer")
-            if pcie_ce.supports(input_):
-                return pcie_ce.all_reduce(input_)
-            if pcie_ce.supports_small_f32(input_):
+""" + bfly_dispatch + ce_anchor + """            if pcie_ce.supports_small_f32(input_):
                 return pcie_ce.all_reduce_small_f32(input_)
 """
 src = src.replace(a3, ar_dispatch + a3, 1)

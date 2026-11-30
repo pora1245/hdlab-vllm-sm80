@@ -293,7 +293,7 @@ GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed
 
 | Experiment | Status | Result |
 | :--- | :--- | :--- |
-| 1-hop SM P2P push | Not adopted (cross-reviewed) | Concurrent SM stores to three peers fell to `0.68–0.77 GB/s` across all PTX store/fence variants. Fence-free 1-hop sentinel took `19.5 µs` vs `11.9 µs` for the ring. **Deferred (On Hold)** for the 2-hop sentinel butterfly (`M ≤ 6`), which reached `5.0–5.8 µs` at `M=1` and `10.8–11.1 µs` vs `11.9 µs` for the ring at `M=6` in isolation (`58–88 µs/step` ceiling). Launch-shape sensitivity and untested 4-process IPC integration remain. |
+| 1-hop SM P2P push | Not adopted (cross-reviewed) | Concurrent SM stores to three peers fell to `0.68–0.77 GB/s` across all PTX store/fence variants. Fence-free 1-hop sentinel took `19.5 µs` vs `11.9 µs` for the ring. The 2-hop sentinel butterfly (`M ≤ 6`), which reached `5.0–5.8 µs` at `M=1` and `10.8–11.1 µs` vs `11.9 µs` for the ring at `M=6` in isolation (`58–88 µs/step` ceiling), is now available opt-in (`HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS`, default `0`) with a grid barrier between the hops. It stays off until 4-process serving validation. |
 | Sibling memcpy (q8 AR) | Not adopted (cross-reviewed) | `18–23%`, `26%`, and `51%` slower at `M=48`, `192`, and `1024`, respectively. The senders share the PCIe receiver-port link (`3→1` scales `3.0×`). |
 | Asymmetric SM wave formula (`HDLAB_MXFP8_ASYM_WAVE`) | Default `0` (cross-reviewed) | `+0.104–0.110 ms/step` at `c=32`. Shape-selective per-`(M,N,K)` tuning for the `M=128` bucket (`−0.22 to −0.27 ms/step` on 108 SMs) is **Deferred (On Hold)**. |
 | Stream-K Mid-M MoE | Not adopted (cross-reviewed) | At `M ≥ 96`, measured SM tail idle was `1.3–6.5%` (`13.6–21.2 µs`), less than the `5.3–26 µs` fixup plus `13–111 µs` persistent-grid loss in the measured cases. Dense-tile `BM32/64` weight reuse for skewed routing is **Deferred (On Hold)**. |
@@ -306,7 +306,7 @@ GSM8K passed `12/12` at `c=1` and `24/24` at `c=24`. The 32K Needle check passed
 
 - **Single-request throughput varies by prompt.** Speculative `accept_len` drives variation at `c=1`. With the `M=6` bucket, steady decode took `13.16 ms/step`. Throughput was `271.2 tok/s` in the full-suite non-Korean average and `258.4 tok/s` in the 3-repeat diagnostic median.
 - **Several kernel studies were isolated single-GPU microbenchmarks.** These include the MXFP8 sweep on a 108-SM GPU, the MXFP4 matched W+S RO floor on a 110-SM GPU, and mHC replay across 84 boundaries on a 110-SM GPU.
-- **Four-process validation remains open for deferred work.** The 2-hop butterfly, dense-tile `BM32/64` MoE, and shape-selective `M=128` MXFP8 table still need full-serving validation. Bounded EPLB still needs independent cross-review.
+- **Four-process validation remains open for deferred work.** The opt-in 2-hop butterfly, dense-tile `BM32/64` MoE, and shape-selective `M=128` MXFP8 table still need full-serving validation. Bounded EPLB still needs independent cross-review.
 - **End-to-end results cover one hardware configuration.** Serving measurements used four CMP 170HX GPUs (SM80, 80 GiB each, PCIe Gen4 x16, `NODE` topology). Other SM80+ GPUs, including SM86, SM89, and SM90, have kernel and launcher support (`sm_80`, `sm_86`, `sm_89`, and `compute_89` PTX) and still need end-to-end benchmarks.
 
 ### Historical end-to-end serving (v1–v7)
