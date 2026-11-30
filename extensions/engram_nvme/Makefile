@@ -1,5 +1,5 @@
 CXX ?= g++
-CXXFLAGS ?= -O3 -std=c++20 -fPIC -shared -pthread
+CXXFLAGS ?= -O3 -std=c++20 -fPIC -shared -pthread -Wall -Wextra
 LDFLAGS ?= -luring -ldl
 TARGET ?= libengram_nvme.so
 

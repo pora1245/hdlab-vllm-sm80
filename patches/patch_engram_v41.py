@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Idempotently patch vllm/models/deepseek_v4_1/common/engram.py to add:
   1. Exact-size pinned host allocation (cudaHostAllocMapped, avoiding PyTorch
      power-of-2 allocator rounding on 23.6 GiB shards).
@@ -10,6 +11,9 @@
      RAM-resident Engram shards during FULL CUDA Graph decode.
   5. TP4 Head Interleaving (VLLM_DSV41_ENGRAM_NVME_INTERLEAVE=auto) for uniform
      NVMe layers, balancing 2/3/4-gram Zipf miss rates across TP ranks.
+  6. v8.2 hardening (also applied when re-run on an already patched tree):
+     264-byte record layout checks for the NVMe reader and the RAM host gather,
+     and a rank-consistent packed-AllGather decision.
 """
 from pathlib import Path
 
@@ -41,7 +45,8 @@ def _apply_cross_chunk_prefetch():
                 _ctypes.c_size_t,
             ]
             lib.es_launch_prefetch_cb.restype = _ctypes.c_int"""
-        assert esrc.count(old_lib) == 1, "engram.py es_launch_host_cb anchor not found"
+        if esrc.count(old_lib) != 1:
+            raise SystemExit("engram.py es_launch_host_cb anchor not found")
         esrc = esrc.replace(old_lib, new_lib, 1)
 
         old_prep = """            self._pending = True
@@ -135,7 +140,8 @@ def _apply_cross_chunk_prefetch():
             T,
             int(self.embed_tokens._valid_heads),
         )"""
-        assert esrc.count(old_prep) == 1, "engram.py prepare_embeddings anchor not found"
+        if esrc.count(old_prep) != 1:
+            raise SystemExit("engram.py prepare_embeddings anchor not found")
         esrc = esrc.replace(old_prep, new_prep, 1)
         ep.write_text(esrc)
         print("Patched engram.py for HDLAB Cross-Chunk NVMe Prefetch")
@@ -177,7 +183,8 @@ def _apply_cross_chunk_prefetch():
                         break
             _inner._hdlab_next_engram_chunk = _nxt
         return buf.copy_to_gpu()"""
-            assert gsrc.count(old_g) == 1, "gpu_model_runner.py lookback anchor not found"
+            if gsrc.count(old_g) != 1:
+                raise SystemExit("gpu_model_runner.py lookback anchor not found")
             gp.write_text(gsrc.replace(old_g, new_g, 1))
             print("Patched gpu_model_runner.py for HDLAB Cross-Chunk Engram Prefetch")
 
@@ -209,9 +216,181 @@ def _apply_cross_chunk_prefetch():
                             _eg = getattr(_elayer, "engram", None)
                             if _eg is not None and hasattr(_eg, "schedule_next_chunk_prefetch"):
                                 _eg.schedule_next_chunk_prefetch(self.engram_hash, _nxt_eg)"""
-            assert msrc.count(old_m) == 1, "nvidia/model.py prepare_embeddings anchor not found"
+            if msrc.count(old_m) != 1:
+                raise SystemExit("nvidia/model.py prepare_embeddings anchor not found")
             mp.write_text(msrc.replace(old_m, new_m, 1))
             print("Patched nvidia/model.py for HDLAB Cross-Chunk Engram Prefetch")
+
+
+    state = mp.with_name("model_state.py")
+    state_src = state.read_text()
+    anchor = "    def prepare_inputs("
+    methods = """    def add_request(self, req_index, new_req_data):
+        super().add_request(req_index, new_req_data)
+        import os
+        if (self.lookback_token_ids is not None
+                and os.environ.get("VLLM_DSV41_ENGRAM_MODE", "ram").strip().lower()
+                in ("hybrid", "balanced", "nvme-cache")
+                and os.environ.get("HDLAB_ENGRAM_CROSS_CHUNK_PREFETCH", "1") != "0"):
+            if not hasattr(self, "_engram_prompts"):
+                self._engram_prompts = {}
+            self._engram_prompts[new_req_data.req_id] = new_req_data.prompt_token_ids
+
+    def remove_request(self, req_id):
+        if hasattr(self, "_engram_prompts"):
+            self._engram_prompts.pop(req_id, None)
+        super().remove_request(req_id)
+
+    def _stage_next_engram_chunk(self, batch, depth):
+        import numpy as np
+        lm = getattr(self.model, "language_model", self.model)
+        inner = getattr(lm, "model", None)
+        if inner is None or not hasattr(self, "_engram_prompts"):
+            return
+        inner._hdlab_next_engram_chunk = None
+        if not batch.has_prefill:
+            return
+        for i, req_id in enumerate(batch.req_ids):
+            ids = self._engram_prompts.get(req_id)
+            size = int(batch.num_scheduled_tokens[i])
+            start = int(batch.num_computed_prefill_tokens_np[i]) + size
+            if ids is None or size < 512 or start >= len(ids):
+                continue
+            end = min(start + self.max_num_tokens, len(ids))
+            lo = max(0, start - depth)
+            inner._hdlab_next_engram_chunk = (
+                np.asarray(ids[lo:end], dtype=np.int32), start, end, start - lo
+            )
+            break
+
+"""
+    gather = "        depth = window.shape[1]"
+    if "def _stage_next_engram_chunk(" in state_src and methods not in state_src:
+        raise SystemExit("unexpected V2 Engram prefetch implementation")
+    for old, new in ((anchor, methods + anchor),
+                     (gather, gather + "\n        self._stage_next_engram_chunk(input_batch, depth)")):
+        if state_src.count(old) != 1:
+            raise SystemExit(f"model_state.py missing or duplicate anchor: {old}")
+        if new not in state_src:
+            state_src = state_src.replace(old, new)
+    if state_src != state.read_text():
+        state.write_text(state_src)
+
+
+_V82_HARDENING = [
+    (
+        # The reader streams fixed 264-byte records (256 B fp8 row + 8 B ue8m0
+        # scales); any other table layout would come back as silent garbage.
+        "safetensors layout check",
+        '''    woff = 8 + hlen + int(w_info["data_offsets"][0])
+    soff = 8 + hlen + int(s_info["data_offsets"][0])
+    total_rows = int(w_info["shape"][0])''',
+        '''    woff = 8 + hlen + int(w_info["data_offsets"][0])
+    soff = 8 + hlen + int(s_info["data_offsets"][0])
+    total_rows = int(w_info["shape"][0])
+    # HDLAB_ENGRAM_LAYOUT_CHECK: libengram_nvme reads fixed 264-byte records
+    # (256 B fp8 row + 8 B ue8m0 scales); refuse any other table layout.
+    w_shape = [int(x) for x in w_info["shape"]]
+    s_shape = [int(x) for x in s_info["shape"]]
+    w_len = int(w_info["data_offsets"][1]) - int(w_info["data_offsets"][0])
+    s_len = int(s_info["data_offsets"][1]) - int(s_info["data_offsets"][0])
+    if (
+        w_shape != [total_rows, 256]
+        or s_shape != [total_rows, 8]
+        or w_len != total_rows * 256
+        or s_len != total_rows * 8
+    ):
+        raise RuntimeError(
+            "Engram NVMe streaming needs [rows, 256] fp8 + [rows, 8] ue8m0 tables; "
+            f"{shard_path} has weight {w_shape} ({w_len} B), "
+            f"scale {s_shape} ({s_len} B)"
+        )''',
+    ),
+    (
+        "NVMe reader record guard",
+        '''    def _init_nvme_reader(self, model_dir: str, layer_id: int) -> None:
+        lib = _load_engram_nvme_lib()''',
+        '''    def _init_nvme_reader(self, model_dir: str, layer_id: int) -> None:
+        # HDLAB_ENGRAM_RECORD_GUARD: the reader and the packed264 kernels assume
+        # dim=256 / block_size=32 (264-byte records).
+        if self.dim != 256 or self.block_size != 32:
+            raise RuntimeError(
+                "NVMe Engram needs dim=256 and block_size=32 (264-byte records), "
+                f"got dim={self.dim} block_size={self.block_size}"
+            )
+        lib = _load_engram_nvme_lib()''',
+    ),
+    (
+        "RAM host-gather record guard",
+        '''        self._use_ram_host_gather = (
+            (not self._use_nvme)
+            and cpu_offload
+            and dp_size == 1
+            and _engram_ram_host_gather_enabled()
+        )''',
+        '''        self._use_ram_host_gather = (
+            (not self._use_nvme)
+            and cpu_offload
+            and dp_size == 1
+            and _engram_ram_host_gather_enabled()
+            # ram_gather_callback writes 264-byte records (dim=256, block=32)
+            and dim == 256
+            and block_size == 32
+        )''',
+    ),
+    (
+        # `_layer_id` never existed (the attribute is `layer_id`), so the NVMe
+        # half of this test always saw layer None. The test must also agree on
+        # every rank: a RAM rank stages packed rows only when its table is in
+        # pinned host memory (the configured cpu_offload, which NVMe ranks
+        # override locally and therefore cannot be read back from them).
+        "packed all-gather rank agreement",
+        '''        _lid = getattr(self.embed_tokens, "_layer_id", None)
+        _tps = self.embed_tokens.tp_size
+        _all_ranks_packed = _engram_ram_host_gather_enabled() or all(
+            _engram_layer_uses_nvme(_lid, _r, _tps) for _r in range(_tps)
+        )''',
+        '''        # Every rank must agree: a rank stages packed rows iff its layer is on
+        # NVMe, or its table is in pinned host memory with host gather on.
+        _lid = getattr(self.embed_tokens, "layer_id", None)
+        _tps = self.embed_tokens.tp_size
+        _cfg_cpu_offload = engram_config.cpu_offload if engram_config else True
+        _all_ranks_packed = (
+            _engram_ram_host_gather_enabled() and bool(_cfg_cpu_offload)
+        ) or all(_engram_layer_uses_nvme(_lid, _r, _tps) for _r in range(_tps))''',
+    ),
+]
+
+
+def _apply_v82_hardening() -> None:
+    ep = Path(
+        "/usr/local/lib/python3.12/dist-packages/"
+        "vllm/models/deepseek_v4_1/common/engram.py"
+    )
+    esrc = ep.read_text()
+    applied = []
+    for label, old, new in _V82_HARDENING:
+        if esrc.count(new) == 1 and old not in esrc.replace(new, "", 1):
+            continue
+        n = esrc.count(old)
+        if n != 1 or new in esrc:
+            raise SystemExit(f"ambiguous or missing engram.py anchor: {label} (count={n})")
+        esrc = esrc.replace(old, new, 1)
+        applied.append(label)
+    old_bounds = "    return shard_path, woff, soff, total_rows"
+    new_bounds = """    if (total_rows <= 0 or min(woff, soff) < 8 + hlen
+            or max(woff + w_len, soff + s_len) > _Path(shard_path).stat().st_size
+            or not (woff + w_len <= soff or soff + s_len <= woff)):
+        raise RuntimeError("Invalid Engram safetensors byte ranges")
+"""
+    if new_bounds not in esrc:
+        if esrc.count(old_bounds) != 1:
+            raise SystemExit("missing or ambiguous safetensors byte range anchor")
+        esrc = esrc.replace(old_bounds, new_bounds + old_bounds)
+        applied.append("safetensors byte ranges")
+    if applied:
+        ep.write_text(esrc)
+        print("Hardened engram.py: " + ", ".join(applied))
 
 
 if "def _engram_mode()" in src:
@@ -231,6 +410,7 @@ if "def _engram_mode()" in src:
         print("engram.py upgraded to dynamic staging & capture-safe NVMe host_cb")
     else:
         print("engram.py base already patched")
+    _apply_v82_hardening()
     _apply_cross_chunk_prefetch()
     raise SystemExit(0)
 
@@ -240,7 +420,8 @@ if "def _engram_mode()" in src:
 a1 = '''def _engram_storage() -> str:
     return _os.environ.get("DSV41_ENGRAM_STORAGE", "host").strip().lower()
 '''
-assert src.count(a1) == 1, "anchor1 not found"
+if src.count(a1) != 1:
+    raise SystemExit("anchor1 not found")
 
 helpers = a1 + '''
 import ctypes as _ctypes
@@ -641,7 +822,8 @@ a2 = '''def _engram_head_shard_weight_loader(
         f"engram shard {tuple(shard.shape)} does not fit param {tuple(param.shape)}"
     )
     param.data.copy_(shard)'''
-assert src.count(a2) == 1, "anchor2 not found"
+if src.count(a2) != 1:
+    raise SystemExit("anchor2 not found")
 
 new2 = '''def _engram_head_shard_weight_loader(
     param: torch.nn.Parameter, loaded_weight: torch.Tensor
@@ -682,7 +864,8 @@ def _engram_lookup_kernel(
     BLOCK_R: tl.constexpr,
     GRID: tl.constexpr,
 ):'''
-assert src.count(a3) == 1, "anchor3 not found"
+if src.count(a3) != 1:
+    raise SystemExit("anchor3 not found")
 
 new3 = '''@triton.jit(do_not_specialize=["num_rows", "GRID"])
 def _engram_lookup_kernel(
@@ -797,7 +980,8 @@ a4 = '''    def __init__(
                 dim,
                 self.part_num_embeddings * (dim + dim // block_size) / 1024**3,
             )'''
-assert src.count(a4) == 1, "anchor4 not found"
+if src.count(a4) != 1:
+    raise SystemExit("anchor4 not found")
 
 new4 = '''    def __init__(
         self,
@@ -1100,7 +1284,8 @@ a5 = '''        if self._view_src != src:
                 get_accelerator_view_from_cpu_tensor(self.weight.data),
                 get_accelerator_view_from_cpu_tensor(self.weight_scale_inv.data),
             )'''
-assert src.count(a5) == 1, "anchor5 not found"
+if src.count(a5) != 1:
+    raise SystemExit("anchor5 not found")
 new5 = '''        if self._view_src != src:
             self._views = (
                 _uva_device_view(self.weight.data),
@@ -1145,7 +1330,8 @@ a6 = '''    def lookup(
             BLOCK_R=16,
             GRID=grid,
         )'''
-assert src.count(a6) == 1, "anchor6 not found"
+if src.count(a6) != 1:
+    raise SystemExit("anchor6 not found")
 
 new6 = '''    def _extract_local_ids_i32(self, indices: torch.Tensor) -> torch.Tensor:
         if self._interleave:
@@ -1307,7 +1493,8 @@ a7 = '''        engram_config = get_current_vllm_config().engram_config
             tuple(size for order in layout.primes[layer_hash_index] for size in order),
             cpu_offload=engram_config.cpu_offload if engram_config else True,
         )'''
-assert src.count(a7) == 1, "anchor7 not found"
+if src.count(a7) != 1:
+    raise SystemExit("anchor7 not found")
 
 new7 = '''        vllm_config = get_current_vllm_config()
         engram_config = vllm_config.engram_config
@@ -1334,7 +1521,8 @@ a8 = '''        # dsv41: SSD lookups on a side stream, joined in `embed` (patch_
             and vllm_config.parallel_config.num_ubatches <= 1  # 0 when DBO is off
             and _os.environ.get("DSV41_ENGRAM_ASYNC", "1") != "0"
         )'''
-assert src.count(a8) == 1, "anchor8 not found"
+if src.count(a8) != 1:
+    raise SystemExit("anchor8 not found")
 
 new8 = '''        # Async side-stream host-node lookup for both NVMe and RAM_HOST_GATHER
         self._async_ssd = (
@@ -1368,7 +1556,8 @@ a9 = '''            with torch.cuda.stream(side):
             self._pending = True
             return
         self.embed_tokens.lookup(hash_ids, rows)'''
-assert src.count(a9) == 1, "anchor9 not found"
+if src.count(a9) != 1:
+    raise SystemExit("anchor9 not found")
 
 new9 = '''            _max_pt = min(
                 self.embed_tokens._max_staging_tokens,
@@ -1390,7 +1579,8 @@ src = src.replace(a9, new9, 1)
 
 a10 = '''        rows = tensor_model_parallel_all_gather(rows, dim=1)
         return rows[:, : self.embed_tokens.n_hash_cols]'''
-assert src.count(a10) == 1, "anchor10 not found"
+if src.count(a10) != 1:
+    raise SystemExit("anchor10 not found")
 
 new10 = '''        if getattr(self, "_last_packed_ag", False):
             self._last_packed_ag = False
@@ -1431,4 +1621,5 @@ src = src.replace(a10, new10, 1)
 
 p.write_text(src)
 print("Patched vllm/models/deepseek_v4_1/common/engram.py cleanly!")
+_apply_v82_hardening()
 _apply_cross_chunk_prefetch()
