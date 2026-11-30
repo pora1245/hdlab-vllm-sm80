@@ -35,7 +35,6 @@ from pathlib import Path
 
 DEFAULT_VLLM = Path("/usr/local/lib/python3.12/dist-packages/vllm")
 SM80_MARKER = "HDLAB_SM80_ADAPTIVE_VERIFY"
-FASTPATH_MARKER = "HDLAB_ADAPTIVE_FASTPATH"
 
 INDEXER = "v1/attention/backends/mla/indexer.py"
 MLA_SPARSE = "v1/attention/backends/mla/rocm_aiter_mla_sparse.py"
@@ -562,8 +561,95 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 ]
 
 
+# The AITER metadata cache can use host lengths only for fixed layouts.
+# Adaptive compaction may assign a different partition to the same host batch.
+AITER_CACHE_EDITS = [(
+    "persistent metadata key",
+    """            num_reqs = common_attn_metadata.num_reqs
+            clamped_seq_lens = np.minimum(
+                common_attn_metadata.seq_lens_cpu[:num_reqs].numpy(),
+                self.topk_tokens,
+            )
+            clamped_context_lens = np.minimum(
+                common_attn_metadata.seq_lens_cpu[:num_reqs].numpy() - seg_lengths,
+                self.topk_tokens,
+            )
+            metadata_key = (
+                num_tokens,
+                int(common_attn_metadata.max_query_len),
+                self._num_attention_heads,
+                clamped_seq_lens.tobytes(),
+                clamped_context_lens.tobytes(),
+                seg_lengths.tobytes(),
+            )
+            if metadata_key != self._prev_metadata_key:
+""",
+    """            spec = self.vllm_config.speculative_config
+            metadata_key = None
+            if not (spec and spec.enable_adaptive_verification):
+                num_reqs = common_attn_metadata.num_reqs
+                seg_lengths = np.diff(
+                    common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].numpy()
+                )
+                clamped_seq_lens = np.minimum(
+                    common_attn_metadata.seq_lens_cpu[:num_reqs].numpy(),
+                    self.topk_tokens,
+                )
+                clamped_context_lens = np.minimum(
+                    common_attn_metadata.seq_lens_cpu[:num_reqs].numpy() - seg_lengths,
+                    self.topk_tokens,
+                )
+                metadata_key = (
+                    num_tokens,
+                    int(common_attn_metadata.max_query_len),
+                    self._num_attention_heads,
+                    clamped_seq_lens.tobytes(),
+                    clamped_context_lens.tobytes(),
+                    seg_lengths.tobytes(),
+                )
+            if metadata_key is None or metadata_key != self._prev_metadata_key:
+""",
+)]
+
+
+RUNNER_GUARD_EDITS = [
+    (
+        "step cleanup",
+        "class GPUModelRunner(LoRAModelRunnerMixin):",
+        """def _hdlab_adaptive_step(fn):
+    @functools.wraps(fn)
+    def run(self, *args, **kwargs):
+        manager = self.adaptive_verification
+        if manager is None:
+            return fn(self, *args, **kwargs)
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            # Dispatch can exit before reallocation. Preparation can also raise
+            # after staging an upload or publishing an exact-length certificate.
+            if manager._batch_budget is not None:
+                manager._batch_budget = None
+            manager._hdlab_staged = None
+            manager._hdlab_last_exact = False
+            manager.hdlab_clear_query_lens()
+
+    return run
+
+
+class GPUModelRunner(LoRAModelRunnerMixin):""",
+    ),
+    (
+        "execute_model cleanup",
+        "    @torch.inference_mode()\n    def execute_model(",
+        "    @torch.inference_mode()\n    @_hdlab_adaptive_step\n    def execute_model(",
+    ),
+]
+
+
 def _apply_group(src: str, edits, rel: str) -> str:
     for what, old, new in edits:
+        if src.count(new) == 1:
+            continue
         src = _replace_once(src, old, new, f"{rel} {what}")
     return src
 
@@ -597,11 +683,10 @@ def plan(vllm: Path) -> tuple[dict[Path, str], list[str]]:
         log.append("indexer.py already patched")
     if not fastpath:
         log.append("indexer.py: no V2 adaptive verification runtime; fast path skipped")
-    elif FASTPATH_MARKER not in new_idx:
-        new_idx = _apply_group(new_idx, INDEXER_FASTPATH_EDITS, INDEXER)
-        log.append("Patched indexer.py for HDLAB_ADAPTIVE_FASTPATH uniform prep")
     else:
-        log.append("indexer.py already has HDLAB_ADAPTIVE_FASTPATH")
+        new_idx = _apply_group(new_idx, INDEXER_FASTPATH_EDITS, INDEXER)
+        if new_idx != idx_src:
+            log.append("Patched indexer.py for HDLAB_ADAPTIVE_FASTPATH uniform prep")
     if new_idx != idx_src:
         writes[idx_p] = new_idx
 
@@ -617,6 +702,10 @@ def plan(vllm: Path) -> tuple[dict[Path, str], list[str]]:
         )
     else:
         log.append("rocm_aiter_mla_sparse.py already patched")
+
+    repaired_sparse = _apply_group(writes.get(sparse_p, sparse_src), AITER_CACHE_EDITS, MLA_SPARSE)
+    if repaired_sparse != sparse_src:
+        writes[sparse_p] = repaired_sparse
 
     # ampere_sparse.py (3), only where the DeepSeek-V4.1 Ampere backend exists.
     amp_p = vllm / AMPERE
@@ -636,16 +725,14 @@ def plan(vllm: Path) -> tuple[dict[Path, str], list[str]]:
     if fastpath:
         mgr_p, mgr_src = read(MANAGER)
         run_p, run_src = read(RUNNER)
-        if FASTPATH_MARKER not in mgr_src:
-            writes[mgr_p] = _apply_group(mgr_src, MANAGER_EDITS, MANAGER)
-            log.append("Patched adaptive_verification.py for HDLAB_ADAPTIVE_FASTPATH")
-        else:
-            log.append("adaptive_verification.py already has HDLAB_ADAPTIVE_FASTPATH")
-        if FASTPATH_MARKER not in run_src:
-            writes[run_p] = _apply_group(run_src, RUNNER_EDITS, RUNNER)
-            log.append("Patched model_runner.py for HDLAB_ADAPTIVE_FASTPATH")
-        else:
-            log.append("model_runner.py already has HDLAB_ADAPTIVE_FASTPATH")
+        for path, source, edits, rel in (
+            (mgr_p, mgr_src, MANAGER_EDITS, MANAGER),
+            (run_p, run_src, RUNNER_EDITS + RUNNER_GUARD_EDITS, RUNNER),
+        ):
+            result = _apply_group(source, edits, rel)
+            if source != result:
+                writes[path] = result
+                log.append(f"Patched {rel} for HDLAB_ADAPTIVE_FASTPATH")
     return writes, log
 
 
