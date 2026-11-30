@@ -1920,7 +1920,7 @@ constexpr ShapePlans tuned_shapes[] = {
                   {31, 1, 31}, {32, 1, 32}, {31, 1, 31}, {33, 1, 33}}, nullptr},
 };
 
-// Explicit M ranges for small-SM ranks (100-119 SMs, i.e. the 108/110-SM partitions),
+// Explicit M ranges for the 108/110-SM ranks,
 // checked before tuned_shapes. Each row is the winner of paired CUDA Graph replays on a
 // native 108-SM GPU against the plan it replaces (three processes of 31 trials, outputs
 // within 2e-2 of the replaced plan). Within a range, the new tile and the replaced tile
@@ -1994,7 +1994,7 @@ static const DecodePlan* small_sm_range_plan(int m, int n, int k) {
 
 static const DecodePlan* tuned_plan(int m, int n, int k, int sm_count) {
     if (m <= 0 || m > 192) return nullptr;
-    if (sm_count >= 100 && sm_count < 120) {
+    if (sm_count == 108 || sm_count == 110) {
         if (const DecodePlan* plan = small_sm_range_plan(m, n, k)) return plan;
     }
     for (const auto& shape : tuned_shapes) {

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # HDLAB — Modular Generic Launcher for vLLM PCIe Multi-GPU & Host RAM Tiering
 #
 # Pick only the modules matching your hardware:
