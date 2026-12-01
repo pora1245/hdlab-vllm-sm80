@@ -535,7 +535,8 @@ class CedPrefixCacheTest(unittest.TestCase):
 
             if PM_PATCH.is_file() and "PM exclusive" not in snap1:
                 res = subprocess.run(
-                    ["patch", "-p1", "-d", str(tmp), "--dry-run", "-i", str(PM_PATCH)],
+                    ["patch", "-p2", "-t", "-C", "-N", "-d", str(tmp), "-i", str(PM_PATCH)],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     check=False,
