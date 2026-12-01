@@ -10,11 +10,14 @@ import tempfile
 import textwrap
 import unittest
 from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace as NS
+from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
 PATCH_SCRIPT = REPO / "patches/patch_prefill_layer20.py"
+OFFLOAD_PATCH_SCRIPT = REPO / "patches/patch_offload_dsv41.py"
 PM_PATCH = REPO / "patches/pm-exclusive.patch"
 
 CED_METHODS = (
@@ -209,25 +212,73 @@ def _run_installer_on_tree(vllm_root: Path):
     exec(compile(src, str(PATCH_SCRIPT), "exec"), ns)
 
 
+def _has_offload_targets(vllm_root: Path) -> bool:
+    return all(
+        (vllm_root / rel).is_file()
+        for rel in (
+            "distributed/kv_transfer/kv_connector/v1/offloading/config.py",
+            "distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py",
+            "v1/core/single_type_kv_cache_manager.py",
+        )
+    )
+
+
+def _run_offload_installer_on_tree(vllm_root: Path):
+    src = OFFLOAD_PATCH_SCRIPT.read_text(encoding="utf-8")
+    old_env = os.environ.get("HDLAB_VLLM_ROOT")
+    os.environ["HDLAB_VLLM_ROOT"] = str(vllm_root)
+    try:
+        ns = {"__file__": str(OFFLOAD_PATCH_SCRIPT), "__name__": "patch_offload_dsv41_test"}
+        exec(compile(src, str(OFFLOAD_PATCH_SCRIPT), "exec"), ns)
+    finally:
+        if old_env is None:
+            os.environ.pop("HDLAB_VLLM_ROOT", None)
+        else:
+            os.environ["HDLAB_VLLM_ROOT"] = old_env
+
+
+def _extract_patched_sliding_window_lookup():
+    src = OFFLOAD_PATCH_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(OFFLOAD_PATCH_SCRIPT))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value
+            if "def _sliding_window_lookup(" in val and "drop_eagle_chunk" in val:
+                dedented = textwrap.dedent(val)
+                class _LookupResult:
+                    HIT = "HIT"
+                    HIT_PENDING = "HIT_PENDING"
+                    RETRY = "RETRY"
+                    MISS = "MISS"
+                ns = {"LookupResult": _LookupResult, "Sequence": Sequence, "OffloadKey": Any, "ReqContext": Any}
+                exec(compile(ast.parse(dedented), str(OFFLOAD_PATCH_SCRIPT), "exec"), ns)
+                return ns["_sliding_window_lookup"], _LookupResult
+    raise AssertionError("Patched _sliding_window_lookup snippet not found in patch_offload_dsv41.py")
+
+
 class CedPrefixCacheTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fixture_root = _resolve_vllm_root()
         if cls.fixture_root is not None:
-            cls.patched_tmp = Path(tempfile.mkdtemp(prefix="ced_test_tree_"))
-            shutil.copytree(cls.fixture_root, cls.patched_tmp, dirs_exist_ok=True)
+            cls.patched_parent = Path(tempfile.mkdtemp(prefix="ced_test_tree_"))
+            cls.patched_tmp = cls.patched_parent / "vllm"
+            shutil.copytree(cls.fixture_root, cls.patched_tmp, dirs_exist_ok=True, symlinks=True)
             _run_installer_on_tree(cls.patched_tmp)
+            if _has_offload_targets(cls.patched_tmp):
+                _run_offload_installer_on_tree(cls.patched_tmp)
             cls.patched_sch_path = cls.patched_tmp / "v1/core/sched/scheduler.py"
             cls.sch_cls = _extract_ced_cls_from_scheduler(cls.patched_sch_path)
         else:
+            cls.patched_parent = None
             cls.patched_tmp = None
             cls.patched_sch_path = None
             cls.sch_cls = _extract_ced_cls_from_patch_script()
 
     @classmethod
     def tearDownClass(cls):
-        if getattr(cls, "patched_tmp", None) is not None:
-            shutil.rmtree(cls.patched_tmp, ignore_errors=True)
+        if getattr(cls, "patched_parent", None) is not None:
+            shutil.rmtree(cls.patched_parent, ignore_errors=True)
 
     def test_ced_ledger_compat_assertions(self):
         full = NS(block_size=64, kv_cache_spec=NS(prefix_cacheable=True))
@@ -525,17 +576,43 @@ class CedPrefixCacheTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="ced_idem_") as td:
             tmp = Path(td)
-            shutil.copytree(self.fixture_root, tmp, dirs_exist_ok=True)
+            shutil.copytree(self.fixture_root, tmp, dirs_exist_ok=True, symlinks=True)
             _run_installer_on_tree(tmp)
+            if _has_offload_targets(tmp):
+                _run_offload_installer_on_tree(tmp)
             snap1 = (tmp / "v1/core/sched/scheduler.py").read_text(encoding="utf-8")
             compile(snap1, "scheduler.py", "exec")
+            off1 = (
+                (tmp / "v1/core/single_type_kv_cache_manager.py").read_text(encoding="utf-8"),
+                (tmp / "distributed/kv_transfer/kv_connector/v1/offloading/config.py").read_text(encoding="utf-8"),
+                (tmp / "distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py").read_text(encoding="utf-8"),
+            ) if _has_offload_targets(tmp) else None
             _run_installer_on_tree(tmp)
+            if _has_offload_targets(tmp):
+                _run_offload_installer_on_tree(tmp)
             snap2 = (tmp / "v1/core/sched/scheduler.py").read_text(encoding="utf-8")
             self.assertEqual(snap1, snap2, "2nd installer pass modified scheduler.py")
+            if off1 is not None:
+                off2 = (
+                    (tmp / "v1/core/single_type_kv_cache_manager.py").read_text(encoding="utf-8"),
+                    (tmp / "distributed/kv_transfer/kv_connector/v1/offloading/config.py").read_text(encoding="utf-8"),
+                    (tmp / "distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py").read_text(encoding="utf-8"),
+                )
+                self.assertEqual(off1, off2, "2nd offload installer pass modified files")
+                for label, code in zip(("st", "cfg", "off_sch"), off1):
+                    compile(code, label, "exec")
 
             if PM_PATCH.is_file() and "PM exclusive" not in snap1:
+                help_out = subprocess.run(
+                    ["patch", "--help"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout
+                dry_flag = "--dry-run" if "--dry-run" in help_out else "-C"
                 res = subprocess.run(
-                    ["patch", "-p2", "-t", "-C", "-N", "-d", str(tmp), "-i", str(PM_PATCH)],
+                    ["patch", "-p2", "-t", dry_flag, "-N", "-d", str(tmp), "-i", str(PM_PATCH)],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -546,6 +623,196 @@ class CedPrefixCacheTest(unittest.TestCase):
                     0,
                     f"pm-exclusive.patch dry-run failed on patched scheduler:\n{res.stdout}\n{res.stderr}",
                 )
+
+    def test_offload_sliding_window_lookup_enforces_alignment(self):
+        fn, LR = _extract_patched_sliding_window_lookup()
+
+        class _Mgr:
+            def __init__(self, cached_keys, states=None):
+                self.cached = set(cached_keys)
+                self.states = states or {}
+
+            def lookup(self, key, _ctx):
+                if key in self.states:
+                    return self.states[key]
+                return LR.HIT if key in self.cached else LR.MISS
+
+        # Chunks 1204..1211 cached (e.g. DOC_A stored [1204..1211] for EAGLE draft group):
+        # With drop_eagle_chunk=True and align=128, must NOT return 1212 (38752 unaligned),
+        # must land on 1209 -> caller pops 1 -> 1208 (38656).
+        keys = [f"k{i}" for i in range(1212)]
+        sched = NS(manager=_Mgr(keys[1204:1212]))
+        self.assertEqual(
+            fn(sched, keys, 5, None, start_chunk_idx=0, tokens_per_chunk=32, alignment_tokens=128, drop_eagle_chunk=True),
+            1209,
+        )
+        # Non-eagle group at chunks 0..1211 retains 1208..1211 -> returns 1212 (38784),
+        # and at 0..1207 returns 1208 (38656).
+        self.assertEqual(
+            fn(sched, keys[:1208], 4, None, start_chunk_idx=0, tokens_per_chunk=32, alignment_tokens=128, drop_eagle_chunk=False),
+            1208,
+        )
+        # Fallthrough alignment at start of prompt (keys=[0..4] for non-eagle, keys=[0..3] for eagle).
+        sched2 = NS(manager=_Mgr(keys[:5]))
+        self.assertEqual(
+            fn(sched2, keys[:5], 6, None, start_chunk_idx=0, tokens_per_chunk=32, alignment_tokens=128, drop_eagle_chunk=False),
+            4,
+        )
+        sched3 = NS(manager=_Mgr(keys[:4]))
+        self.assertEqual(
+            fn(sched3, keys[:4], 5, None, start_chunk_idx=0, tokens_per_chunk=32, alignment_tokens=128, drop_eagle_chunk=True),
+            0,
+        )
+        # Deferred lookup propagates None.
+        sched_def = NS(manager=_Mgr([], {"k4": LR.HIT_PENDING, "k3": LR.HIT, "k2": LR.HIT, "k1": LR.HIT, "k0": LR.HIT}))
+        self.assertIsNone(
+            fn(sched_def, keys[:5], 5, None, start_chunk_idx=0, tokens_per_chunk=32, alignment_tokens=128, drop_eagle_chunk=True)
+        )
+
+    def test_hybrid_swa_eagle_cliff_and_offload_parity_when_vllm_available(self):
+        if self.patched_tmp is None or not _has_offload_targets(self.patched_tmp):
+            self.skipTest("Full vLLM tree required for HybridKVCacheCoordinator + Offloading simulation")
+        # Import only the needed pure-python modules from patched_tmp or run isolated python check.
+        script = textwrap.dedent("""
+            import dataclasses
+            from types import SimpleNamespace as NS
+            import vllm.v1.kv_cache_interface as kvi
+            from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
+            from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+            from vllm.utils.hashing import get_hash_fn_by_name
+            from vllm.v1.request import Request
+            from vllm.sampling_params import SamplingParams
+            from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+                OffloadingConnectorScheduler, SchedulerOffloadConfig, GroupOffloadConfig,
+                RequestOffloadState, RequestGroupState, LookupResult,
+            )
+            from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+            from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+            import torch
+
+            g0 = kvi.KVCacheGroupSpec(["l0"], kvi.MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=512, dtype=torch.uint8, tokens_per_state=2))
+            g1 = kvi.KVCacheGroupSpec(["l1"], kvi.SlidingWindowMLASpec(block_size=32, num_kv_heads=1, head_size=512, dtype=torch.uint8, sliding_window=128))
+            g2 = kvi.KVCacheGroupSpec(["l2"], kvi.SlidingWindowMLASpec(block_size=32, num_kv_heads=1, head_size=512, dtype=torch.uint8, sliding_window=128), is_eagle_group=True)
+            g3 = kvi.KVCacheGroupSpec(["l3"], kvi.CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=512, head_size_v=0, dtype=torch.bfloat16))
+
+            cfg = kvi.KVCacheConfig(num_blocks=6000, kv_cache_tensors=[], kv_cache_groups=[g0, g1, g2, g3], prefix_cache_retention_interval=0)
+            coord = get_kv_cache_coordinator(
+                kv_cache_config=cfg, max_model_len=131072, max_in_flight_tokens=3072,
+                use_eagle=True, enable_caching=True, enable_kv_cache_events=False,
+                dcp_world_size=1, pcp_world_size=1, scheduler_block_size=128, hash_block_size=32,
+                num_prefill_lookahead=1,
+            )
+            hfn = get_hash_fn_by_name("sha256")
+            init_none_hash(hfn)
+            hasher = get_request_block_hasher(32, hfn)
+
+            expected = {
+                255: 128, 256: 128, 257: 128, 286: 128, 287: 128, 288: 128,
+                289: 256, 290: 256, 387: 256, 512: 384, 513: 384,
+                543: 384, 544: 384, 545: 512, 38787: 38656,
+            }
+            for pt, exp in expected.items():
+                toks = list(range(100000 + pt * 100000, 100000 + pt * 100000 + pt))
+                r1 = Request(request_id=f"r1_{pt}", prompt_token_ids=toks, sampling_params=SamplingParams(max_tokens=1), pooling_params=None, block_hasher=hasher)
+                coord.allocate_new_blocks(r1.request_id, pt + 1, pt)
+                coord.cache_blocks(r1, pt)
+                r2 = Request(request_id=f"r2_{pt}", prompt_token_ids=toks, sampling_params=SamplingParams(max_tokens=1), pooling_params=None, block_hasher=hasher)
+                _, hit_len, _ = coord.find_longest_cache_hit(r2.block_hashes, pt - 1)
+                assert hit_len == exp, f"pt={pt}: got {hit_len}, expected {exp}"
+
+            # Multi-turn continuation pt=288 -> pt=320 must still hit 256
+            toks_288 = list(range(99000000, 99000000 + 288))
+            toks_320 = toks_288 + list(range(99900000, 99900000 + 32))
+            r_cont = Request(request_id="r_cont", prompt_token_ids=toks_320, sampling_params=SamplingParams(max_tokens=1), pooling_params=None, block_hasher=hasher)
+            # seed r1_288 prefix
+            r_288 = Request(request_id="r_288", prompt_token_ids=toks_288, sampling_params=SamplingParams(max_tokens=1), pooling_params=None, block_hasher=hasher)
+            coord.allocate_new_blocks(r_288.request_id, 289, 288)
+            coord.cache_blocks(r_288, 288)
+            _, cont_hit, _ = coord.find_longest_cache_hit(r_cont.block_hashes, 319)
+            assert cont_hit == 256, f"continuation hit={cont_hit}"
+
+            # OffloadingConnectorScheduler store/lookup parity on DOC_A (pt=38787) and cliff pts
+            for pt, exp in ((287, 128), (288, 256), (289, 256), (37027, 36992), (38752, 38656), (38787, 38656)):
+                req = Request(request_id=f"off_{pt}", prompt_token_ids=list(range(pt)), sampling_params=SamplingParams(max_tokens=1), pooling_params=None, block_hasher=hasher)
+                req.num_computed_tokens = 0
+                gcfg = (
+                    GroupOffloadConfig(
+                        group_idx=0, tokens_per_block=128, tokens_per_chunk=128, hashes_per_chunk=4,
+                        kv_event_group_spec=NS(), sliding_window_size_in_chunks=None,
+                        kv_cache_spec=g0.kv_cache_spec, manager_cls=coord.single_type_managers[0].__class__,
+                        is_eagle_group=False, skip_offload=False,
+                    ),
+                    GroupOffloadConfig(
+                        group_idx=1, tokens_per_block=32, tokens_per_chunk=32, hashes_per_chunk=1,
+                        kv_event_group_spec=NS(), sliding_window_size_in_chunks=4,
+                        kv_cache_spec=g1.kv_cache_spec, manager_cls=SlidingWindowManager,
+                        is_eagle_group=False, skip_offload=False,
+                    ),
+                    GroupOffloadConfig(
+                        group_idx=2, tokens_per_block=32, tokens_per_chunk=32, hashes_per_chunk=1,
+                        kv_event_group_spec=NS(), sliding_window_size_in_chunks=4,
+                        kv_cache_spec=g2.kv_cache_spec, manager_cls=SlidingWindowManager,
+                        is_eagle_group=True, skip_offload=False,
+                    ),
+                    GroupOffloadConfig(
+                        group_idx=3, tokens_per_block=8, tokens_per_chunk=8, hashes_per_chunk=0,
+                        kv_event_group_spec=NS(), sliding_window_size_in_chunks=0,
+                        kv_cache_spec=g3.kv_cache_spec, manager_cls=coord.single_type_managers[3].__class__,
+                        is_eagle_group=False, skip_offload=True,
+                    ),
+                )
+                scfg = SchedulerOffloadConfig(
+                    num_workers=4, kv_group_configs=gcfg, blocks_per_chunk=1, tokens_per_hash=32,
+                    offload_prompt_only=False, supports_partial_tail=False, alignment_tokens=128,
+                    retention_interval=0, dcp_world_size=1,
+                )
+                # Compute stored keys using exact _build_store_jobs mask logic for g1 and g2
+                boundaries = (pt - 1,)
+                eagle_replay_margin = 32
+                stored = set()
+                hashes_128 = [req.block_hashes[i * 4 + 3] for i in range(pt // 128)]
+                for i, h in enumerate(hashes_128):
+                    stored.add((0, i, h))
+                for gid, is_eagle in ((1, False), (2, True)):
+                    n_chunks = pt // 32
+                    gb = boundaries if is_eagle else tuple(b2 for b in boundaries for b2 in ((b, b - eagle_replay_margin) if b >= eagle_replay_margin else (b,)))
+                    mask = SlidingWindowManager.reachable_block_mask(0, n_chunks, 128, g1.kv_cache_spec, use_eagle=is_eagle, retention_interval=0, reachable_boundaries=gb)
+                    for i in range(n_chunks):
+                        if mask is None or mask[i]:
+                            stored.add((gid, i, req.block_hashes[i]))
+
+                class _BeMgr:
+                    def lookup(self, key, _ctx):
+                        return LookupResult.HIT if key in stored else LookupResult.MISS
+                fake_sched = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+                fake_sched.config = scfg
+                fake_sched.manager = _BeMgr()
+                fake_sched._lookup_groups = (0, 1, 2)
+                fake_sched._sliding_window_groups = (1, 2)
+                fake_sched._mamba_align_size = None
+                fake_sched._chunks_being_loaded = set()
+                fake_sched._events_tracker = NS(record_lookup=lambda *a: None)
+
+                st_g0 = RequestGroupState(offload_keys=[(0, i, hashes_128[i]) for i in range(len(hashes_128))], block_ids=[], next_stored_chunk_idx=0)
+                st_g1 = RequestGroupState(offload_keys=[(1, i, req.block_hashes[i]) for i in range(pt // 32)], block_ids=[], next_stored_chunk_idx=0)
+                st_g2 = RequestGroupState(offload_keys=[(2, i, req.block_hashes[i]) for i in range(pt // 32)], block_ids=[], next_stored_chunk_idx=0)
+                st_g3 = RequestGroupState(offload_keys=[], block_ids=[], next_stored_chunk_idx=0)
+                rstat = NS(req=req, num_locally_computed_tokens=0, req_context=None, group_states=[st_g0, st_g1, st_g2, st_g3])
+                hits = fake_sched._lookup_complete_chunks(rstat)
+                assert hits == exp, f"offload pt={pt}: got {hits}, expected {exp}"
+        """)
+        env = dict(os.environ)
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(self.patched_parent) + (":" + prev_pp if prev_pp else "")
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        res = subprocess.run(
+            ["python3", "-B", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"Hybrid/Offload simulation failed:\n{res.stdout}\n{res.stderr}")
 
 
 if __name__ == "__main__":

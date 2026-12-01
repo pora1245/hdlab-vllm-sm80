@@ -21,9 +21,12 @@ This clean-room Apache-2.0 patch makes two minimal changes:
      skip them in lookup, touch, key generation, and store/load block collection while
      keeping group_sizes / block_indices aligned with len(kv_cache_groups).
 """
+import os
 from pathlib import Path
 
-VLLM = Path("/usr/local/lib/python3.12/dist-packages/vllm")
+VLLM = Path(
+    os.environ.get("HDLAB_VLLM_ROOT", "/usr/local/lib/python3.12/dist-packages/vllm")
+)
 
 # ---------------------------------------------------------------------------
 # 1. offloading/config.py
@@ -486,6 +489,177 @@ def get_sliding_window_size_in_chunks(
                 )""",
             "_build_store_jobs emit skip",
         ),
+        (
+            """    def _sliding_window_lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        sliding_window_size: int,
+        req_context: ReqContext,
+    ) -> int | None:
+        \"\"\"Return the end index (in `keys`) of the last run of
+        `sliding_window_size` consecutive hits, scanning from the end.
+        Returns 0 on miss, None if the backend deferred a lookup.\"\"\"
+        defer_lookup = False
+        consecutive_hits = 0
+        for idx in range(len(keys) - 1, -1, -1):
+            match self.manager.lookup(keys[idx], req_context):
+                case LookupResult.HIT:
+                    consecutive_hits += 1
+                case LookupResult.HIT_PENDING:
+                    # Block is in cache, just not readable yet — counts
+                    # as hit for the consecutive streak. Don't break:
+                    # keep scanning to let manager kick off async lookups.
+                    defer_lookup = True
+                    consecutive_hits += 1
+                case LookupResult.RETRY:
+                    # Block location uncertain — does not count as hit.
+                    # Don't break: keep scanning to let manager kick off
+                    # async lookups.
+                    defer_lookup = True
+                    consecutive_hits = 0
+                case LookupResult.MISS:
+                    consecutive_hits = 0
+            if consecutive_hits == sliding_window_size:
+                return idx + sliding_window_size if not defer_lookup else None
+        return consecutive_hits if not defer_lookup else None""",
+            """    def _sliding_window_lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        sliding_window_size: int,
+        req_context: ReqContext,
+        start_chunk_idx: int = 0,
+        tokens_per_chunk: int = 0,
+        alignment_tokens: int | None = None,
+        drop_eagle_chunk: bool = False,
+    ) -> int | None:
+        \"\"\"Return the end index (in `keys`) of the last run of
+        `sliding_window_size` consecutive hits, scanning from the end.
+        Returns 0 on miss, None if the backend deferred a lookup.\"\"\"
+        align = (
+            alignment_tokens
+            if alignment_tokens and tokens_per_chunk and tokens_per_chunk != alignment_tokens
+            else 0
+        )
+        defer_lookup = False
+        consecutive_hits = 0
+        for idx in range(len(keys) - 1, -1, -1):
+            if consecutive_hits == 0 and align:
+                post_pop_chunks = start_chunk_idx + (
+                    idx if drop_eagle_chunk else idx + 1
+                )
+                if (post_pop_chunks * tokens_per_chunk) % align != 0:
+                    continue
+            match self.manager.lookup(keys[idx], req_context):
+                case LookupResult.HIT:
+                    consecutive_hits += 1
+                case LookupResult.HIT_PENDING:
+                    # Block is in cache, just not readable yet — counts
+                    # as hit for the consecutive streak. Don't break:
+                    # keep scanning to let manager kick off async lookups.
+                    defer_lookup = True
+                    consecutive_hits += 1
+                case LookupResult.RETRY:
+                    # Block location uncertain — does not count as hit.
+                    # Don't break: keep scanning to let manager kick off
+                    # async lookups.
+                    defer_lookup = True
+                    consecutive_hits = 0
+                case LookupResult.MISS:
+                    consecutive_hits = 0
+            if consecutive_hits == sliding_window_size:
+                return idx + sliding_window_size if not defer_lookup else None
+        if defer_lookup:
+            return None
+        if align and consecutive_hits > 0:
+            post_pop = start_chunk_idx + (
+                consecutive_hits - 1 if drop_eagle_chunk else consecutive_hits
+            )
+            rem = (post_pop * tokens_per_chunk) % align
+            if rem:
+                consecutive_hits = max(0, consecutive_hits - rem // tokens_per_chunk)
+            if drop_eagle_chunk and consecutive_hits <= 1:
+                consecutive_hits = 0
+        return consecutive_hits""",
+            "_sliding_window_lookup alignment",
+        ),
+        (
+            """                    num_hit_chunks = self._sliding_window_lookup(
+                        offload_keys,
+                        required_window,
+                        req_status.req_context,
+                    )""",
+            """                    num_hit_chunks = self._sliding_window_lookup(
+                        offload_keys,
+                        required_window,
+                        req_status.req_context,
+                        start_chunk_idx=start_chunk_idx,
+                        tokens_per_chunk=tokens_per_chunk,
+                        alignment_tokens=self.config.alignment_tokens,
+                        drop_eagle_chunk=is_eagle_unverified,
+                    )""",
+            "_lookup_complete_chunks swa align args",
+        ),
+        (
+            """            reachable_boundaries: tuple[int, ...] = ()
+            if self.config.retention_interval is not None:
+                reachable_boundaries = (req.num_prompt_tokens - 1,)
+                if req.shared_prefix_boundary:
+                    reachable_boundaries += (req.shared_prefix_boundary,)""",
+            """            reachable_boundaries: tuple[int, ...] = ()
+            eagle_replay_margin = 0
+            if self.config.retention_interval is not None:
+                reachable_boundaries = (req.num_prompt_tokens - 1,)
+                if req.shared_prefix_boundary:
+                    reachable_boundaries += (req.shared_prefix_boundary,)
+                eagle_replay_margin = max(
+                    (
+                        g.tokens_per_chunk
+                        for g in self.config.kv_group_configs
+                        if g.is_eagle_group and not g.skip_offload
+                    ),
+                    default=0,
+                )""",
+            "_build_store_jobs eagle_replay_margin",
+        ),
+        (
+            """                block_mask = group_config.manager_cls.reachable_block_mask(
+                    start_block=start_chunk_idx * blocks_per_chunk,
+                    end_block=num_chunks * blocks_per_chunk,
+                    alignment_tokens=self.config.alignment_tokens,
+                    kv_cache_spec=group_config.kv_cache_spec,
+                    use_eagle=group_config.is_eagle_group,
+                    retention_interval=self.config.retention_interval,
+                    reachable_boundaries=reachable_boundaries,
+                    dcp_world_size=self.config.dcp_world_size,
+                )""",
+            """                group_boundaries = reachable_boundaries
+                if (
+                    eagle_replay_margin > 0
+                    and not group_config.is_eagle_group
+                    and self.config.retention_interval is not None
+                ):
+                    group_boundaries = tuple(
+                        b2
+                        for b in reachable_boundaries
+                        for b2 in (
+                            (b, b - eagle_replay_margin)
+                            if b >= eagle_replay_margin
+                            else (b,)
+                        )
+                    )
+
+                block_mask = group_config.manager_cls.reachable_block_mask(
+                    start_block=start_chunk_idx * blocks_per_chunk,
+                    end_block=num_chunks * blocks_per_chunk,
+                    alignment_tokens=self.config.alignment_tokens,
+                    kv_cache_spec=group_config.kv_cache_spec,
+                    use_eagle=group_config.is_eagle_group,
+                    retention_interval=self.config.retention_interval,
+                    reachable_boundaries=group_boundaries,
+                    dcp_world_size=self.config.dcp_world_size,
+                )""",
+            "_build_store_jobs reachable_boundaries non-eagle",
+        ),
     ]
 for old, new, label in replacements:
     if s.count(new) == 1 and old not in s.replace(new, "", 1):
@@ -497,3 +671,41 @@ if cfg_p.read_text() != src:
     cfg_p.write_text(src)
 if s != sch_p.read_text():
     sch_p.write_text(s)
+
+# ---------------------------------------------------------------------------
+# 3. v1/core/single_type_kv_cache_manager.py (EAGLE sparse-retention boundary)
+# ---------------------------------------------------------------------------
+st_p = VLLM / "v1/core/single_type_kv_cache_manager.py"
+st_src = st_p.read_text()
+old_mask = """        if retention_interval is not None:
+            for boundary_tokens in reachable_boundaries:
+                aligned = boundary_tokens // alignment_tokens * alignment_tokens
+                end = aligned // block_size + shift
+                for j in range(max(start_block, end - need), min(end_block, end)):
+                    mask[j - start_block] = True"""
+new_mask = """        # HDLAB_DSV41_OFFLOAD: retain EAGLE exact-replay boundary when shift > 0
+        if retention_interval is not None:
+            for boundary_tokens in reachable_boundaries:
+                aligned = boundary_tokens // alignment_tokens * alignment_tokens
+                end = aligned // block_size + shift
+                for j in range(max(start_block, end - need), min(end_block, end)):
+                    mask[j - start_block] = True
+                if shift and boundary_tokens >= shift * block_size:
+                    aligned_replay = (
+                        (boundary_tokens - shift * block_size)
+                        // alignment_tokens
+                        * alignment_tokens
+                    )
+                    if aligned_replay > 0 and aligned_replay != aligned:
+                        end_replay = aligned_replay // block_size + shift
+                        for j in range(
+                            max(start_block, end_replay - need),
+                            min(end_block, end_replay),
+                        ):
+                            mask[j - start_block] = True"""
+if new_mask not in st_src:
+    if st_src.count(old_mask) != 1:
+        raise SystemExit("single_type_kv_cache_manager.py reachable_block_mask anchor not found")
+    st_src = st_src.replace(old_mask, new_mask, 1)
+    st_p.write_text(st_src)
+    print("Patched single_type_kv_cache_manager.py for EAGLE sparse-retention replay boundary")
